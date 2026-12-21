@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 from contextlib import redirect_stdout
 import hashlib
 import io
@@ -14,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import capture_console
+import console_filter
 import runtimes
 import workload
 import workload_v2 as driver
@@ -241,12 +243,13 @@ sys.exit(int(sys.argv[1]))
                     workload.report_console(snapshot(self.tmp, True, rc == 0), "test", rc)
                     lines = out.getvalue().splitlines()
                     # One in-window line is suppressed by a secret known only to the controller.
-                    self.assertEqual(sum(line.startswith("driver stdout |") for line in lines), 9 if rc else 999)
-                    self.assertEqual(sum(line.startswith("driver stderr |") for line in lines), 10 if rc else 1000)
+                    self.assertEqual(sum(line.startswith("driver stdout |") for line in lines), 79 if rc else 999)
+                    self.assertEqual(sum(line.startswith("driver stderr |") for line in lines), 80 if rc else 1000)
                     self.assertIn("driver stdout | [INFO] Compiling module 1101", lines)
                     self.assertIn("driver stderr | job counter 1101", lines)
                     self.assertEqual("driver diagnostics | Memory ECC errors: three" in lines, bool(rc))
-                    self.assertEqual(out.getvalue().count("::group::"), 0 if rc else 2)
+                    self.assertEqual(out.getvalue().count("::group::"), 2)
+                    self.assertEqual(out.getvalue().count("::endgroup::"), 2)
                     stops = [s.split("::")[-1] for s in lines if s.startswith("::stop-commands::")]
                     self.assertEqual(len(set(stops)), 3 if rc else 2)
                     self.assertTrue(all(f"::{s}::" in lines for s in stops))
@@ -842,6 +845,535 @@ sys.exit(int(sys.argv[1]))
             self.assertEqual(driver.fallback_modes_for(
                 "TARGETED", ["array_test.py::test_a"], src,
                 env={"TEST_TYPE": "pre-commit", "DB_TEST_LAYOUT": "timed", "LOCAL_JAR_PATH": "/tmp/jars"}), ("CI_PART1",))
+
+    def test_capture_pytest_failures_and_short_summary_survive_truncation(self):
+        receipt = self.tmp / "console.json"
+        program = """import sys
+print('=========================== FAILURES ===========================')
+for i in range(25):
+    print(f'___________________________ test_case_{i} ___________________________')
+    print(f'    def test_case_{i}():')
+    for j in range(18):
+        print(f'        step_{j} = compute({i}, {j})  # context padding ' + 'x' * 40)
+    print(f'E       AssertionError: row mismatch in case {i}: 1 != 2')
+    print(f'integration_tests/src/main/python/foo_test.py:{100 + i}: AssertionError')
+print('=================== short test summary info ====================')
+for i in range(25):
+    print(f'FAILED integration_tests/src/main/python/foo_test.py::test_case_{i} - AssertionError: row mismatch in case {i}')
+print('================ 25 failed, 100 passed in 45.12s ===============')
+print('unrelated trailing noise after summary')
+sys.exit(1)
+"""
+        self.assertEqual(capture_console.capture(receipt, [sys.executable, "-c", program]), 1)
+        snap = snapshot(self.tmp, True, False)
+        with redirect_stdout(io.StringIO()) as out:
+            workload.report_console(snap, "test", 1)
+        text = out.getvalue()
+        self.assertIn("driver diagnostics | =========================== FAILURES ===========================", text)
+        self.assertIn("driver diagnostics | E       AssertionError: row mismatch in case 0: 1 != 2", text)
+        self.assertIn("driver diagnostics | =================== short test summary info ====================", text)
+        self.assertIn("driver diagnostics | FAILED integration_tests/src/main/python/foo_test.py::test_case_24 - AssertionError: row mismatch in case 24", text)
+        self.assertIn("driver diagnostics | ================ 25 failed, 100 passed in 45.12s ===============", text)
+        self.assertNotIn("driver diagnostics | unrelated trailing noise after summary", text)
+
+        # Collection errors without === FAILURES === still capture ERROR collecting and short summary.
+        collect_program = """import sys
+print('ERROR collecting integration_tests/src/main/python/broken_test.py')
+print('ImportError while importing test module broken_test.py')
+print('ModuleNotFoundError: No module named missing_dep')
+print('=================== short test summary info ====================')
+print('ERROR integration_tests/src/main/python/broken_test.py')
+print('======================= 1 error in 0.42s =======================')
+sys.exit(2)
+"""
+        self.assertEqual(capture_console.capture(receipt, [sys.executable, "-c", collect_program]), 2)
+        snap = snapshot(self.tmp, True, False)
+        diag = "\n".join(snap["diagnostics"])
+        self.assertIn("ERROR collecting integration_tests/src/main/python/broken_test.py", diag)
+        self.assertIn("ModuleNotFoundError: No module named missing_dep", diag)
+        self.assertIn("ERROR integration_tests/src/main/python/broken_test.py", diag)
+
+    def test_capture_scalatest_parallel_runner_context_and_isolation(self):
+        receipt = self.tmp / "console.json"
+        program = """import sys
+print('password:')
+print('orphan-colon-secret')
+print('secret:')
+print('[INFO] orphan-encoded-token')
+print('Parallel unit tests failed: wave-1 NativeExpressionOptInSuite failed in worker-2')
+print('secret: |')
+print('  orphan-yaml-secret')
+print('Authorization:')
+print('  orphan-header-secret')
+print('<password>')
+print('orphan-xml-secret')
+print('</password>')
+print('-----BEGIN PRIVATE KEY-----')
+print('orphan-pem-secret')
+print('-----END PRIVATE KEY-----')
+print('[wave-1-worker-2] START com.nvidia.spark.rapids.NativeExpressionOptInSuite')
+print('[wave-1-worker-2] - opt-in expression should match CPU *** FAILED ***')
+for i in range(6):
+    print(f'[wave-1-worker-3] PASS com.nvidia.spark.rapids.OtherSuite{i}')
+print('[wave-1-worker-2]   1 did not equal 2 (NativeExpressionOptInSuite.scala:142)')
+print('[wave-1-worker-2]   org.scalatest.exceptions.TestFailedException: 1 did not equal 2')
+print('[wave-1-worker-2]   Cause: java.lang.IllegalStateException: unexpected fallback')
+print('[wave-1-worker-2]     at com.nvidia.spark.rapids.NativeExpressionOptInSuite.run(NativeExpressionOptInSuite.scala:142)')
+print('[wave-1-worker-2] PASS com.nvidia.spark.rapids.NextSuite')
+print('+ /usr/local/bin/mvn -B -f scala2.13/pom.xml package', file=sys.stderr)
+print('Exception in thread "main" java.lang.IllegalStateException: Parallel unit tests failed: wave-1 NativeExpressionOptInSuite failed in worker-2', file=sys.stderr)
+print('    at com.nvidia.spark.rapids.ParallelUnitTestRunner$.run(ParallelUnitTestRunner.scala:184)', file=sys.stderr)
+sys.exit(1)
+"""
+        self.assertEqual(capture_console.capture(receipt, [sys.executable, "-c", program]), 1)
+        snap = snapshot(self.tmp, True, False)
+        with redirect_stdout(io.StringIO()) as out:
+            workload.report_console(snap, "build", 1)
+        text = out.getvalue()
+        for leak in ("orphan-colon-secret", "orphan-encoded-token", "orphan-yaml-secret",
+                     "orphan-header-secret", "orphan-xml-secret", "orphan-pem-secret"):
+            self.assertNotIn(leak, text)
+        self.assertIn("driver diagnostics | [wave-1-worker-2] - opt-in expression should match CPU *** FAILED ***", text)
+        self.assertIn("driver diagnostics | [wave-1-worker-2]   Cause: java.lang.IllegalStateException: unexpected fallback", text)
+        self.assertIn("driver diagnostics | [wave-1-worker-2]     at com.nvidia.spark.rapids.NativeExpressionOptInSuite.run(NativeExpressionOptInSuite.scala:142)", text)
+        self.assertNotIn("driver diagnostics | [wave-1-worker-3] PASS", text)
+        self.assertNotIn("driver diagnostics | [wave-1-worker-2] PASS com.nvidia.spark.rapids.NextSuite", text)
+        self.assertIn("driver diagnostics | Exception in thread \"main\" java.lang.IllegalStateException: Parallel unit tests failed:", text)
+
+        # Interleaved multi-worker failures, worker-prefixed JVM errors, and unprefixed jstack thread dumps
+        # after a worker-prefixed header all survive small chunk splits.
+        stream = capture_console.Stream()
+        interleaved = (
+            b"[wave-1-worker-1] - caseA *** FAILED ***\n"
+            b"[wave-1-worker-2] - caseB *** FAILED ***\n"
+            b"[wave-1-worker-1]   Cause: worker_1_root_cause\n"
+            b"[wave-1-worker-2]   Cause: worker_2_root_cause\n"
+            b"[wave-1-worker-1] PASS NextSuiteA\n"
+            b"[wave-1-worker-3] Exception in thread \"main\" java.lang.NoClassDefFoundError: engine\n"
+            b"[wave-1-worker-3] Caused by: java.lang.ClassNotFoundException: engine\n"
+            b"[wave-1-worker-1] thread dump of the hung test JVM (also saved to /tmp/dump.txt):\n"
+            b"Full thread dump OpenJDK 64-Bit Server VM:\n"
+            b"   java.lang.Thread.State: WAITING\n"
+            b"\tat com.nvidia.spark.rapids.HungSuite.wait(HungSuite.scala:99)\n"
+            b"[INFO] ------------------------------------------------------------------------\n"
+            b"unrelated trailing maven line after rule\n"
+        )
+        for offset in range(0, len(interleaved), 7):
+            stream.feed(interleaved[offset:offset + 7])
+        interleaved_diag = stream.diagnostics.value().decode("utf-8")
+        for expected in ("worker_1_root_cause", "worker_2_root_cause",
+                         "NoClassDefFoundError: engine", "ClassNotFoundException: engine",
+                         "Full thread dump OpenJDK 64-Bit Server VM:",
+                         "java.lang.Thread.State: WAITING",
+                         "at com.nvidia.spark.rapids.HungSuite.wait(HungSuite.scala:99)"):
+            self.assertIn(expected, interleaved_diag)
+        self.assertNotIn("PASS NextSuiteA", interleaved_diag)
+        self.assertNotIn("unrelated trailing maven line after rule", interleaved_diag)
+
+    def test_junit_failure_summary_for_scala_ut_and_pytest_it(self):
+        source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
+        cap = Path(capture_console.__file__).read_text()
+
+        # 1. Build phase with 32 Scala UT failures, a suite-level abort, a non-tests module report,
+        #    and secrets/commands inside case 1 that must be redacted without clipping cases 2..32.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, work, dbr = root / "home", root / "work", root / "DBR_VERSION"
+            src = home / "spark-rapids"
+            home.mkdir()
+            work.mkdir()
+            dbr.write_text("17.3\n")
+
+            def fake_checkout(manifest, destination):
+                destination.mkdir(parents=True)
+
+            def fake_stage(rev, phase, dest):
+                cases = []
+                for i in range(1, 33):
+                    secret_lines = (
+                        "password:\norphan-secret-case1\nsecret: |\n  yaml-secret-case1\n"
+                        "::error::forged-cmd\n10.20.30.40\ncontroller-only-secret\n"
+                        if i == 1 else ""
+                    )
+                    cases.append(
+                        f'<testcase classname="com.nvidia.spark.rapids.BatchSuite" name="case_{i}">'
+                        f'<failure type="org.scalatest.exceptions.TestFailedException" message="expected {i} got {i + 1}">'
+                        f'{secret_lines}'
+                        f'org.scalatest.exceptions.TestFailedException: expected {i} got {i + 1}\n'
+                        f'  at com.nvidia.spark.rapids.BatchSuite.check(BatchSuite.scala:{10 + i})\n'
+                        f'Caused by: java.lang.IllegalArgumentException: bad column {i}\n'
+                        f'  at com.nvidia.spark.rapids.GpuExpr.eval(GpuExpr.scala:{20 + i})\n'
+                        f'</failure></testcase>'
+                    )
+                wave_xml = (
+                    '<testsuite name="com.nvidia.spark.rapids.BatchSuite" tests="32" failures="32" errors="0">'
+                    '<properties><property name="env.SHOULD_NOT_APPEAR" value="prop-secret-val"/></properties>'
+                    + "".join(cases) + "</testsuite>"
+                )
+                abort_xml = (
+                    '<testsuite name="com.nvidia.spark.rapids.AbortedSuite" tests="0" failures="0" errors="1">'
+                    '<system-err>java.lang.ExceptionInInitializerError: suite setup exploded\n'
+                    '  at com.nvidia.spark.rapids.AbortedSuite.&lt;init&gt;(AbortedSuite.scala:12)</system-err>'
+                    '</testsuite>'
+                )
+                plugin_xml = (
+                    '<testsuite name="com.nvidia.spark.rapids.PluginUnitSuite" tests="1" failures="1" errors="0">'
+                    '<testcase classname="com.nvidia.spark.rapids.PluginUnitSuite" name="plugin_check">'
+                    '<failure type="java.lang.AssertionError" message="plugin mismatch">'
+                    'java.lang.AssertionError: plugin mismatch\n'
+                    '  at com.nvidia.spark.rapids.PluginUnitSuite.run(PluginUnitSuite.scala:55)'
+                    '</failure></testcase></testsuite>'
+                )
+                (dest / "build.sh").write_text(
+                    "set -e\n"
+                    "mkdir -p scala2.13/tests/target/spark400db173/surefire-reports/wave-1 "
+                    "scala2.13/sql-plugin/target/spark400db173/surefire-reports\n"
+                    "touch scala2.13/sql-plugin/pom.xml\n"
+                    f"cat <<'EOF' > scala2.13/tests/target/spark400db173/surefire-reports/wave-1/TEST-BatchSuite.xml\n{wave_xml}\nEOF\n"
+                    f"cat <<'EOF' > scala2.13/tests/target/spark400db173/surefire-reports/TEST-AbortedSuite.xml\n{abort_xml}\nEOF\n"
+                    f"cat <<'EOF' > scala2.13/sql-plugin/target/spark400db173/surefire-reports/TEST-PluginUnitSuite.xml\n{plugin_xml}\nEOF\n"
+                    "echo '[ERROR] Failed to execute goal parallel-unit-tests'\n"
+                    "exit 1\n"
+                )
+
+            plan = dict(source=source, runtime="17.3", spark="4.0.0", mode="CI_PART1", phase="build", reduced=False)
+            with (patch.object(driver, "HOME", home), patch.object(driver, "SOURCE", src),
+                  patch.object(driver, "DBR_VERSION", dbr), patch.object(driver, "checkout", fake_checkout),
+                  patch.object(driver, "stage_launchers", fake_stage),
+                  patch.dict(os.environ, {"aws2": "controller-only-secret"})):
+                result = driver.run_phase(plan, {"capture.py": cap}, work)
+                self.assertEqual(result["exit"], 1)
+                self.assertTrue((work / "junit_failures.txt").is_file())
+                self.assertLessEqual((work / "junit_failures.txt").stat().st_size, 64 * 1024)
+                snap = snapshot(work, True, False)
+                with redirect_stdout(io.StringIO()) as out:
+                    workload.report_console(snap, "build", 1)
+                rendered = out.getvalue()
+                self.assertIn("=== Databricks failure summary: Scala unit tests (34 failed) ===", rendered)
+                self.assertIn("com.nvidia.spark.rapids.BatchSuite::case_1 [failure]", rendered)
+                for idx in (2, 16, 32):
+                    self.assertIn(f"com.nvidia.spark.rapids.BatchSuite::case_{idx} [failure]", rendered)
+                    self.assertIn(f"Caused by: java.lang.IllegalArgumentException: bad column {idx}", rendered)
+                self.assertIn("com.nvidia.spark.rapids.AbortedSuite [suite error]", rendered)
+                self.assertIn("java.lang.ExceptionInInitializerError: suite setup exploded", rendered)
+                self.assertIn("com.nvidia.spark.rapids.PluginUnitSuite::plugin_check [failure]", rendered)
+                for secret in ("orphan-secret-case1", "yaml-secret-case1", "forged-cmd", "10.20.30.40",
+                               "controller-only-secret", "prop-secret-val", "SHOULD_NOT_APPEAR"):
+                    self.assertNotIn(secret, rendered)
+
+        # 2. Failed build without JUnit XMLs (normal -DskipTests) writes no junit_failures.txt.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, work, dbr = root / "home", root / "work", root / "DBR_VERSION"
+            src = home / "spark-rapids"
+            home.mkdir()
+            work.mkdir()
+            dbr.write_text("17.3\n")
+            plan = dict(source=source, runtime="17.3", spark="4.0.0", mode="BUILD_ONLY", phase="build", reduced=False)
+            with (patch.object(driver, "HOME", home), patch.object(driver, "SOURCE", src),
+                  patch.object(driver, "DBR_VERSION", dbr),
+                  patch.object(driver, "checkout", lambda m, d: d.mkdir(parents=True)),
+                  patch.object(driver, "stage_launchers",
+                               lambda r, p, d: (d / "build.sh").write_text("echo '[ERROR] compile failed'\nexit 1\n"))):
+                result = driver.run_phase(plan, {"capture.py": cap}, work)
+                self.assertEqual(result["exit"], 1)
+                self.assertFalse((work / "junit_failures.txt").exists())
+
+        # 3. Targeted IT fallback failure summarizes only the failed fallback pass XMLs (excluding prior_xmls)
+        #    and stale-XML rejection in test-inputs does NOT emit junit_failures.txt.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, work, markers, dbr = root / "home", root / "work", root / "markers", root / "DBR_VERSION"
+            src = home / "spark-rapids"
+            reports = src / "scala2.13/integration_tests/target"
+            test_file = src / "integration_tests/src/main/python/delta_test.py"
+            test_file.parent.mkdir(parents=True)
+            test_file.write_text("def test_a(): pass\n")
+            reports.mkdir(parents=True)
+            work.mkdir()
+            dbr.write_text("17.3\n")
+            (src / "jenkins/databricks").mkdir(parents=True)
+            (src / "jenkins/databricks/premerge-part2-modules.txt").write_text("")
+
+            stale_dir = reports / "run_dir_stale"
+            stale_dir.mkdir()
+            (stale_dir / "TEST-pytest-stale.xml").write_text(
+                '<testsuite><testcase classname="stale" name="t"><failure message="stale"/></testcase></testsuite>'
+            )
+            plan = dict(source=source, runtime="17.3", spark="4.0.0", mode="TARGETED", phase="test",
+                        reduced=False, test_type="pre-commit", targets=["delta_test.py::test_a"])
+            with (patch.object(driver, "HOME", home), patch.object(driver, "SOURCE", src),
+                  patch.object(driver, "MARKERS", markers), patch.object(driver, "DBR_VERSION", dbr),
+                  patch.object(driver, "verify_checkout", lambda s, d: None)):
+                res_stale = driver.run_phase(plan, {"capture.py": cap}, work)
+                self.assertEqual(res_stale["stage"], "test-inputs")
+                self.assertFalse((work / "junit_failures.txt").exists())
+
+            (stale_dir / "TEST-pytest-stale.xml").unlink()
+            work2 = root / "work2"
+            work2.mkdir()
+
+            def stage_fallback(rev, phase, dest):
+                (dest / "run-test-command.sh").write_text('exec "$@"\n')
+                (dest / "spark_readiness.sh").write_text("exit 0\n")
+                (dest / "test.sh").write_text(
+                    'if [ -n "${DB_TARGET_TESTS:-}" ]; then\n'
+                    f'  mkdir -p "{reports}/run_dir_1"\n'
+                    f'  cat <<\'EOF\' > "{reports}/run_dir_1/TEST-pytest-1.xml"\n'
+                    '<testsuite><testcase classname="delta_test" name="test_a"><skipped message="db skip"/></testcase></testsuite>\n'
+                    'EOF\n'
+                    f'  printf \'{{"phase":"READY","runtime":"databricks"}}\' > "{markers}/spark-readiness-databricks.json"\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    f'mkdir -p "{reports}/run_dir_2"\n'
+                    f'cat <<\'EOF\' > "{reports}/run_dir_2/TEST-pytest-2.xml"\n'
+                    '<testsuites><testsuite name="pytest" tests="2" failures="1" errors="0">'
+                    '<testcase classname="delta_test" name="test_full_case">'
+                    '<failure message="AssertionError: GPU != CPU">'
+                    'def test_full_case():\n'
+                    '    res = run_query()\n'
+                    'E   AssertionError: GPU != CPU\n'
+                    'E     assert [1, 2] == [1, 3]\n'
+                    'integration_tests/src/main/python/delta_test.py:44: AssertionError'
+                    '</failure></testcase></testsuite></testsuites>\n'
+                    'EOF\n'
+                    'exit 1\n'
+                )
+
+            with (patch.object(driver, "HOME", home), patch.object(driver, "SOURCE", src),
+                  patch.object(driver, "MARKERS", markers), patch.object(driver, "DBR_VERSION", dbr),
+                  patch.object(driver, "verify_checkout", lambda s, d: None),
+                  patch.object(driver, "stage_launchers", stage_fallback)):
+                res_fb = driver.run_phase(plan, {"capture.py": cap}, work2)
+                self.assertEqual(res_fb["exit"], 1)
+                snap = snapshot(work2, True, False)
+                diag = "\n".join(snap["diagnostics"])
+                self.assertIn("=== Databricks failure summary: pytest fallback (CI_PART1) (1 failed) ===", diag)
+                self.assertIn("delta_test::test_full_case [failure]", diag)
+                self.assertIn("E     assert [1, 2] == [1, 3]", diag)
+                self.assertIn("integration_tests/src/main/python/delta_test.py:44: AssertionError", diag)
+
+    def test_snapshot_junit_failures_guards_and_transport_page_cap(self):
+        receipt = self.tmp / "console.json"
+        self.assertEqual(capture_console.capture(receipt, [sys.executable, "-c", "print('[ERROR] boom')"]), 0)
+        junit_file = self.tmp / "junit_failures.txt"
+
+        # Symlink, hardlink (st_nlink > 1), and oversized (> 64 KiB) junit_failures.txt are ignored safely.
+        target = self.tmp / "outside.txt"
+        target.write_text("=== Databricks failure summary: leaked (1 failed) ===\n")
+        junit_file.symlink_to(target)
+        self.assertNotIn("leaked", "\n".join(snapshot(self.tmp, True, False)["diagnostics"]))
+        junit_file.unlink()
+
+        os.link(target, junit_file)
+        self.assertNotIn("leaked", "\n".join(snapshot(self.tmp, True, False)["diagnostics"]))
+        junit_file.unlink()
+
+        junit_file.write_bytes(b"=== Databricks failure summary: huge (1 failed) ===\n" + b"x" * (64 * 1024))
+        self.assertNotIn("huge", "\n".join(snapshot(self.tmp, True, False)["diagnostics"]))
+
+        # Worst-case non-BMP Unicode output stays strictly within https_transport_v2's 32-page limit.
+        emoji_line = "\U0001f680" * 450
+        junit_file.write_text(
+            "=== Databricks failure summary: unicode (1 failed) ===\n"
+            + "\n".join(f"[JUnit] {i} {emoji_line}" for i in range(30))
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertLessEqual(junit_file.stat().st_size, 64 * 1024)
+        big_chunks = [
+            base64.b64encode("\n".join(f"[INFO] {i} {emoji_line}" for i in range(60)).encode("utf-8")).decode("ascii"),
+            base64.b64encode("\n".join(f"[ERROR] {i} {emoji_line}" for i in range(60)).encode("utf-8")).decode("ascii"),
+            base64.b64encode("\n".join(f"[ERROR] d{i} {emoji_line}" for i in range(15)).encode("utf-8")).decode("ascii"),
+            base64.b64encode(b"").decode("ascii"),
+        ]
+        receipt.write_text(json.dumps(big_chunks), encoding="ascii")
+        for ok in (True, False):
+            snap = snapshot(self.tmp, True, ok)
+            for channel in ("stdout", "stderr", "diagnostics"):
+                self.assertLessEqual(console_filter._page_count(snap[channel]), 28)
+
+        # End-to-end verification through real https_transport_v2.run_driver paging!
+        driver_code = (
+            "import json\n"
+            "from pathlib import Path\n"
+            "Path('console.json').write_text(" + repr(receipt.read_text(encoding="ascii")) + ", encoding='ascii')\n"
+            "Path('junit_failures.txt').write_text(" + repr(junit_file.read_text(encoding="utf-8")) + ", encoding='utf-8')\n"
+            "print(json.dumps({'ok': False, 'exit': 1, 'stage': 'test', 'junit': [1, 0, 1], 'ready': [], 'detail': None}))\n"
+        )
+        ns = {}
+
+        def fake_query(code, timeout=None):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                exec(code, ns)
+            return json.loads(buf.getvalue())
+
+        try:
+            with (redirect_stdout(io.StringIO()),
+                  patch.object(transport.time, "sleep", side_effect=lambda _: None)):
+                report, received = transport.run_driver(
+                    fake_query, driver_code, hashlib.sha256(driver_code.encode()).hexdigest(),
+                    Path(console_filter.__file__).read_text(), deadline_seconds=30, label="test",
+                )
+        finally:
+            if "_ci_proc" in ns:
+                ns["_ci_proc"].wait(timeout=10)
+            if "_ci_dir" in ns and ns["_ci_dir"].exists():
+                import shutil
+                shutil.rmtree(ns["_ci_dir"], ignore_errors=True)
+        self.assertEqual(report["exit"], 1)
+        self.assertTrue(any("Databricks failure summary: unicode" in line for line in received["diagnostics"]))
+        self.assertTrue(received["stdout"])
+        self.assertTrue(received["stderr"])
+
+        # Hard timeout without console.json still returns filtered junit_failures.txt when ok=False.
+        with tempfile.TemporaryDirectory() as td_timeout:
+            tdir = Path(td_timeout)
+            (tdir / "junit_failures.txt").write_text(
+                "=== Databricks failure summary: Scala unit tests (1 failed) ===\n"
+                "[JUnit]   1. com.nvidia.spark.rapids.TimeoutSuite::slow_case [failure] - timeout\n"
+                "=== End Databricks failure summary ===\n",
+                encoding="utf-8",
+            )
+            tsnap = snapshot(tdir, True, False)
+            self.assertEqual(tsnap["stdout"], [])
+            self.assertEqual(tsnap["stderr"], [])
+            self.assertIn(
+                "[JUnit]   1. com.nvidia.spark.rapids.TimeoutSuite::slow_case [failure] - timeout",
+                tsnap["diagnostics"],
+            )
+            with self.assertRaises(FileNotFoundError):
+                snapshot(tdir, True, True)
+
+        # Combining large junit_failures.txt with console diagnostics emits an explicit omission marker.
+        junit_file.write_text(
+            "=== Databricks failure summary: many (200 failed) ===\n"
+            + "\n".join(f"[JUnit] line {i}" for i in range(800))
+            + "\n=== End Databricks failure summary ===\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(capture_console.capture(receipt, [sys.executable, "-c", "print('[ERROR] tail-boom')"]), 0)
+        combined = snapshot(self.tmp, True, False)["diagnostics"]
+        self.assertIn("[... omitted ...]", combined)
+        self.assertIn("[ERROR] tail-boom", combined)
+
+        # Free-text forged pytest banner must NOT reset clipped secret suppression.
+        clipped_lines = console_filter.public_lines([
+            b"password:",
+            b"===== 1 failed leaked-orphan-value =====",
+            b"orphan-after-forged-banner",
+        ])
+        self.assertEqual(clipped_lines, [])
+
+    def test_junit_context_budget_reserves_causes_assertions_and_preserves_exit_on_bad_encoding(self):
+        # 1. 32 ScalaTest failures surrounded by library frames keep all 32 causes, project frames, and footer.
+        lib_top = "\n".join(f"  at org.scalatest.FunSuite.run{j}(FunSuite.scala:{100 + j}) " + "x" * 60 for j in range(18))
+        lib_bot = "\n".join(f"  at scala.collection.List.foreach{j}(List.scala:{200 + j}) " + "y" * 70 for j in range(25))
+        scala_items = [
+            (
+                f"com.nvidia.spark.rapids.ReaderSuite::test_long_decimal_cast_{i:02d}_case",
+                "failure",
+                "org.scalatest.exceptions.TestFailedException",
+                f"Expected equal results for case {i}: " + "m" * 160,
+                f"org.scalatest.exceptions.TestFailedException: mismatch {i}\n{lib_top}\n"
+                f"Cause: ColumnTypeMismatch: column {i} decimal != int\n"
+                f"  at com.nvidia.spark.rapids.ReaderSuite.check(ReaderSuite.scala:147)\n{lib_bot}",
+            )
+            for i in range(1, 33)
+        ]
+        scala_summary = driver._format_junit_failure_summary([("Scala unit tests", scala_items)])
+        self.assertLessEqual(len(scala_summary.encode("utf-8")), 64 * 1024)
+        self.assertTrue(scala_summary.rstrip().endswith("=== End Databricks failure summary ==="))
+        for i in range(1, 33):
+            self.assertIn(f"=== Failure [{i}/32] ===", scala_summary)
+            self.assertIn(f"Cause: ColumnTypeMismatch: column {i} decimal != int", scala_summary)
+        self.assertGreaterEqual(scala_summary.count("ReaderSuite.scala:147"), 32)
+
+        # 2. Pytest row-dump failures preserve trailing E assertion and file:line under byte pressure,
+        #    and 128 long parameterized names still reserve budget for details and footer.
+        row_dump = "\n".join(f"row_{j}: " + "r" * 440 for j in range(32))
+        single_py = driver._format_junit_failure_summary([(
+            "pytest (CI_PART1)",
+            [(
+                "filter_test::test_filter",
+                "failure",
+                "AssertionError",
+                "actual != expected",
+                f"def test_filter():\n{row_dump}\nE       AssertionError: actual != expected\n"
+                "integration_tests/src/main/python/filter_test.py:32: AssertionError",
+            )],
+        )])
+        self.assertIn("E       AssertionError: actual != expected", single_py)
+        self.assertIn("filter_test.py:32: AssertionError", single_py)
+
+        # 32 pytest failures with bulky multibyte UTF-8 rows still keep all 32 E assertions and locations.
+        cjk_rows = "\n".join("row = " + ("\u6c34" * 445) for _ in range(32))
+        cjk_items = [
+            (
+                f"filter_test::test_nested_{i:03d}[" + ("x" * 260) + "]",
+                "failure",
+                "AssertionError",
+                "AssertionError: result mismatch",
+                f"{cjk_rows}\nE      assert <actual-{i}> == <expected-{i}>\nfilter_test.py:20: AssertionError",
+            )
+            for i in range(32)
+        ]
+        cjk_summary = driver._format_junit_failure_summary([("pytest (CI_PART1)", cjk_items)])
+        self.assertLessEqual(len(cjk_summary.encode("utf-8")), 64 * 1024)
+        self.assertTrue(cjk_summary.rstrip().endswith("=== End Databricks failure summary ==="))
+        for i in range(32):
+            self.assertIn(f"E      assert <actual-{i}> == <expected-{i}>", cjk_summary)
+        self.assertGreaterEqual(cjk_summary.count("filter_test.py:20: AssertionError"), 32)
+
+        long_items = [
+            (f"integration_tests.src.main.python.parquet_test::test_param_{i}_" + "p" * 260,
+             "failure", "AssertionError", "Mismatch " + "d" * 160, "def test():\nE   AssertionError: boom")
+            for i in range(1, 129)
+        ]
+        long_summary = driver._format_junit_failure_summary([("pytest (CI_PART1)", long_items)])
+        self.assertLessEqual(len(long_summary.encode("utf-8")), 64 * 1024)
+        self.assertIn("more failed cases omitted", long_summary)
+        self.assertIn("=== Failure [1/128] ===", long_summary)
+        self.assertTrue(long_summary.rstrip().endswith("=== End Databricks failure summary ==="))
+
+        # 3. Unknown XML encoding (LookupError) preserves build exit code 42, and empty <failure/> falls back
+        #    once per suite to testsuite <system-err>.
+        source = {"revision": "a" * 40, "submodules": dict.fromkeys(workload.SUBMODULES, "b" * 40)}
+        cap = Path(capture_console.__file__).read_text()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home, work, dbr = root / "home", root / "work", root / "DBR_VERSION"
+            src = home / "spark-rapids"
+            home.mkdir()
+            work.mkdir()
+            dbr.write_text("17.3\n")
+
+            def fake_stage(rev, phase, dest):
+                (dest / "build.sh").write_text(
+                    "set -e\n"
+                    "mkdir -p scala2.13/tests/target/spark400db173/surefire-reports\n"
+                    "printf '<?xml version=\"1.0\" encoding=\"not-a-codec\"?><testsuite/>' "
+                    "> scala2.13/tests/target/spark400db173/surefire-reports/TEST-BadEnc.xml\n"
+                    "cat <<'EOF' > scala2.13/tests/target/spark400db173/surefire-reports/TEST-EmptyFail.xml\n"
+                    '<testsuite name="EmptyFailSuite" failures="1">'
+                    '<testcase classname="com.nvidia.spark.rapids.EmptyFailSuite" name="only_suite_log"><failure/></testcase>'
+                    '<system-err>suite-level context line</system-err></testsuite>\n'
+                    "EOF\n"
+                    "exit 42\n"
+                )
+
+            plan = dict(source=source, runtime="17.3", spark="4.0.0", mode="CI_PART1", phase="build", reduced=False)
+            with (patch.object(driver, "HOME", home), patch.object(driver, "SOURCE", src),
+                  patch.object(driver, "DBR_VERSION", dbr),
+                  patch.object(driver, "checkout", lambda m, d: d.mkdir(parents=True)),
+                  patch.object(driver, "stage_launchers", fake_stage)):
+                res = driver.run_phase(plan, {"capture.py": cap}, work)
+                self.assertEqual(res["exit"], 42)
+                snap = snapshot(work, True, False)
+                diag = "\n".join(snap["diagnostics"])
+                self.assertIn("com.nvidia.spark.rapids.EmptyFailSuite::only_suite_log [failure]", diag)
+                self.assertIn("suite-level context line", diag)
 
 
 if __name__ == "__main__":

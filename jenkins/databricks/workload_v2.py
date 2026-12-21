@@ -228,6 +228,420 @@ def junit_targeted(root, targets, test_root, *, exclude=()):
     return [total, skipped, failed], empty_xml, missing, skipped_only
 
 
+_JUNIT_FAILURE_SUMMARY_BYTES = 64 * 1024
+_JUNIT_FAILURE_INDEX_BYTES = 18 * 1024
+_JUNIT_FAILURE_MAX_INDEX = 128
+_JUNIT_FAILURE_MAX_CASE_LINES = 80
+_JUNIT_FAILURE_MAX_CASE_BYTES = 8192
+_JUNIT_FAILURE_MAX_DETAIL_LINES = 520
+_JUNIT_BUILD_DISCOVERY_MAX_FILES = 2000
+_JUNIT_BUILD_DISCOVERY_MAX_BYTES = 64 * 1024 * 1024
+_JUNIT_CAUSE_RE = re.compile(r"^\s*(?:Caused by:|Cause:)")
+_JUNIT_ASSERT_RE = re.compile(
+    r"^\s*(?:E\s+|AssertionError\b|org\.scalatest\.exceptions\.|TestFailedException\b|SparkException\b)"
+)
+_JUNIT_PROJECT_RE = re.compile(
+    r"(?:com\.nvidia\.spark\.rapids\.|org\.apache\.spark\.sql\.rapids\.|_test\.py:\d+:|Suite\.scala:\d+)"
+)
+
+
+def _utf8_line_bytes(line):
+    """Return the UTF-8 byte length of a single line including its trailing newline."""
+    return len(line.encode("utf-8")) + 1
+
+
+def _truncate_utf8(text, max_bytes):
+    """Truncate text to at most max_bytes UTF-8 bytes without splitting multibyte characters."""
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", "ignore")
+    return encoded[:max_bytes - 3].decode("utf-8", "ignore") + "..."
+
+
+def _safe_xml_bytes(path, root_dir, max_bytes=64 * 1024 * 1024):
+    """Read a regular, non-symlink XML file strictly inside root_dir without following links."""
+    try:
+        if path.is_symlink():
+            return None
+        resolved_root = root_dir.resolve()
+        resolved = path.resolve()
+        resolved.relative_to(resolved_root)
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        return None
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > max_bytes:
+                return None
+            data = stream.read(max_bytes + 1)
+    except OSError:
+        return None
+    return data if len(data) <= max_bytes else None
+
+
+def _compact_one_line(text, limit=180):
+    """Collapse whitespace for a concise single-line failure summary."""
+    cleaned = " ".join((text or "").split())
+    return cleaned if len(cleaned) <= limit else cleaned[:limit - 3] + "..."
+
+
+def _select_context_lines(text, *, max_lines, max_bytes, line_prefix=""):
+    """Select diagnostic context lines prioritizing causes, assertions, and project frames under line and byte caps."""
+    raw_lines = [line.rstrip() for line in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    while raw_lines and not raw_lines[0].strip():
+        raw_lines.pop(0)
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    if not raw_lines or max_lines <= 0 or max_bytes <= 0:
+        return []
+
+    prefix_bytes = len(line_prefix.encode("utf-8"))
+    trimmed = [_truncate_utf8(line, 450) for line in raw_lines]
+    costs = [prefix_bytes + _utf8_line_bytes(line) for line in trimmed]
+
+    def gap_line(skipped):
+        return f"  (... {skipped} lines omitted ...)"
+
+    def rendered_stats(indices):
+        n_lines = len(indices)
+        n_bytes = sum(costs[i] for i in indices)
+        for a, b in zip(indices, indices[1:]):
+            if b > a + 1:
+                n_lines += 1
+                n_bytes += prefix_bytes + _utf8_line_bytes(gap_line(b - a - 1))
+        return n_lines, n_bytes
+
+    if len(trimmed) <= max_lines and sum(costs) <= max_bytes:
+        return trimmed
+
+    def try_add(chosen, idx):
+        if idx in chosen or not (0 <= idx < len(trimmed)):
+            return False
+        candidate = sorted(chosen | {idx})
+        n_lines, n_bytes = rendered_stats(candidate)
+        if n_lines <= max_lines and n_bytes <= max_bytes:
+            chosen.add(idx)
+            return True
+        return False
+
+    chosen = set()
+    # Prioritize deepest causes (+ immediate frame), assertions, and project frames BEFORE bulky head/tail.
+    causes = [i for i in range(len(trimmed) - 1, -1, -1) if _JUNIT_CAUSE_RE.search(trimmed[i])]
+    asserts = [i for i in range(len(trimmed)) if _JUNIT_ASSERT_RE.search(trimmed[i])]
+    project = [i for i in range(len(trimmed)) if _JUNIT_PROJECT_RE.search(trimmed[i])]
+    priority = []
+    for idx in causes:
+        priority.append(idx)
+        if idx + 1 < len(trimmed):
+            priority.append(idx + 1)
+    priority.extend(asserts)
+    priority.extend(project)
+    key_limit = max(2, max_lines // 2)
+    added_keys = 0
+    for idx in priority:
+        if added_keys >= key_limit:
+            break
+        if try_add(chosen, idx):
+            added_keys += 1
+    if len(trimmed) > 1:
+        try_add(chosen, len(trimmed) - 1)
+    try_add(chosen, 0)
+    head_i, tail_i = 1, len(trimmed) - 2
+    while head_i <= tail_i:
+        progressed = False
+        if try_add(chosen, head_i):
+            progressed = True
+        head_i += 1
+        if head_i <= tail_i and try_add(chosen, tail_i):
+            progressed = True
+        tail_i -= 1
+        if not progressed:
+            break
+    if not chosen:
+        avail = max_bytes - prefix_bytes - 1
+        return [_truncate_utf8(trimmed[0], avail)] if avail > 0 else []
+    selected = []
+    prev = None
+    for idx in sorted(chosen):
+        if prev is not None and idx > prev + 1:
+            selected.append(gap_line(idx - prev - 1))
+        selected.append(trimmed[idx])
+        prev = idx
+    return selected
+
+
+def _extract_junit_failures(reports, root_dir):
+    """Extract failing/errored testcases and suite-level errors with context from JUnit XML reports."""
+    failures = []
+    seen_bytes = 0
+    for path in reports:
+        if seen_bytes >= _JUNIT_BUILD_DISCOVERY_MAX_BYTES:
+            break
+        remaining = _JUNIT_BUILD_DISCOVERY_MAX_BYTES - seen_bytes
+        if remaining <= 0:
+            break
+        data = _safe_xml_bytes(path, root_dir, max_bytes=remaining)
+        if data is None:
+            continue
+        seen_bytes += len(data)
+        try:
+            root = ET.fromstring(data)
+        except (ET.ParseError, LookupError, ValueError):
+            continue
+        suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+        if not suites:
+            suites = [root]
+        for suite in suites:
+            suite_name = (suite.get("name") or path.stem).strip()
+            suite_stream_text = ""
+            for tag in ("system-err", "system-out"):
+                extra = suite.find(tag)
+                if extra is not None and (extra.text or "").strip():
+                    suite_stream_text = extra.text.strip()
+                    break
+            suite_stream_used = False
+            suite_case_failures = 0
+            for case in suite.iter("testcase"):
+                prob = case.find("failure")
+                kind = "failure"
+                if prob is None:
+                    prob = case.find("error")
+                    kind = "error"
+                if prob is None:
+                    continue
+                suite_case_failures += 1
+                classname = (case.get("classname") or "").strip()
+                name = (case.get("name") or "").strip()
+                if classname and name:
+                    ident = f"{classname}::{name}"
+                else:
+                    ident = classname or name or suite_name
+                exc_type = (prob.get("type") or "").strip()
+                message = (prob.get("message") or "").strip()
+                body = (prob.text or "").strip()
+                if not body:
+                    for tag in ("system-err", "system-out"):
+                        extra = case.find(tag)
+                        if extra is not None and (extra.text or "").strip():
+                            body = extra.text.strip()
+                            break
+                if not message and not body and suite_stream_text and not suite_stream_used:
+                    body = suite_stream_text
+                    suite_stream_used = True
+                failures.append((ident, kind, exc_type, message, body))
+            try:
+                suite_errors = int(suite.get("errors") or 0)
+                reported = suite_errors + int(suite.get("failures") or 0)
+            except ValueError:
+                suite_errors = reported = 0
+            if reported > suite_case_failures:
+                prob = suite.find("error")
+                if prob is not None:
+                    kind = "suite error"
+                else:
+                    prob = suite.find("failure")
+                    if prob is not None:
+                        kind = "suite failure"
+                    else:
+                        kind = "suite error" if suite_errors > 0 else "suite failure"
+                exc_type = (prob.get("type") or "").strip() if prob is not None else ""
+                message = (prob.get("message") or "").strip() if prob is not None else ""
+                body = (prob.text or "").strip() if prob is not None else ""
+                if not body and suite_stream_text:
+                    body = suite_stream_text
+                if not message and not body:
+                    message = f"testsuite reported errors={suite.get('errors', '0')}, failures={suite.get('failures', '0')}"
+                failures.append((suite_name, kind, exc_type, message, body))
+    return failures
+
+
+def _discover_build_junit_reports(source_root):
+    """Best-effort, symlink-safe discovery of Scala unit-test JUnit XMLs under scala2.13."""
+    project = source_root / "scala2.13"
+    if project.is_symlink() or not project.is_dir():
+        return []
+    found = []
+
+    def collect(surefire_dir):
+        if surefire_dir.is_symlink() or not surefire_dir.is_dir():
+            return
+        for entry in sorted(surefire_dir.iterdir()):
+            if len(found) >= _JUNIT_BUILD_DISCOVERY_MAX_FILES:
+                return
+            if entry.is_symlink():
+                continue
+            if entry.is_file() and entry.name.startswith("TEST-") and entry.name.endswith(".xml"):
+                found.append(entry)
+            elif entry.is_dir():
+                for child in sorted(entry.iterdir()):
+                    if len(found) >= _JUNIT_BUILD_DISCOVERY_MAX_FILES:
+                        return
+                    if (not child.is_symlink() and child.is_file()
+                            and child.name.startswith("TEST-") and child.name.endswith(".xml")):
+                        found.append(child)
+
+    def scan_target(target_dir):
+        if target_dir.is_symlink() or not target_dir.is_dir():
+            return
+        for child in sorted(target_dir.iterdir()):
+            if len(found) >= _JUNIT_BUILD_DISCOVERY_MAX_FILES:
+                return
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if child.name == "surefire-reports":
+                collect(child)
+            elif child.name.startswith("spark"):
+                collect(child / "surefire-reports")
+
+    scan_target(project / "tests" / "target")
+    excluded = {"tests", "target", "thirdparty", "integration_tests"}
+    for child in sorted(project.iterdir()):
+        if len(found) >= _JUNIT_BUILD_DISCOVERY_MAX_FILES:
+            break
+        if child.name.startswith(".") or child.name in excluded or child.is_symlink() or not child.is_dir():
+            continue
+        candidates = [child]
+        for nested in sorted(child.iterdir()):
+            if nested.name.startswith(".") or nested.name in ("target", "src") or nested.is_symlink() or not nested.is_dir():
+                continue
+            candidates.append(nested)
+        for mod in candidates:
+            if len(found) >= _JUNIT_BUILD_DISCOVERY_MAX_FILES:
+                break
+            if not (mod / "pom.xml").is_symlink() and (mod / "pom.xml").is_file():
+                scan_target(mod / "target")
+    return found
+
+
+def _format_junit_failure_summary(sections):
+    """Render a bounded, human-readable JUnit failure summary with per-case context."""
+    non_empty = [(label, items) for label, items in sections if items]
+    if not non_empty:
+        return ""
+    total_failed = sum(len(items) for _, items in non_empty)
+    title = non_empty[0][0] if len(non_empty) == 1 else "test passes"
+    header = f"=== Databricks failure summary: {title} ({total_failed} failed) ==="
+    footer = "=== End Databricks failure summary ==="
+    lines = [header, "[JUnit] Failed cases:"]
+    numbered = []
+    for label, items in non_empty:
+        prefix = f"[{label}] " if len(non_empty) > 1 else ""
+        for item in items:
+            numbered.append((prefix, item))
+    index_used = sum(_utf8_line_bytes(line) for line in lines)
+    omitted_reserve = _utf8_line_bytes(f"[JUnit]   ... and {total_failed} more failed cases omitted")
+    listed = 0
+    for idx, (prefix, (ident, kind, exc_type, message, body)) in enumerate(numbered[:_JUNIT_FAILURE_MAX_INDEX], 1):
+        short_id = _compact_one_line(ident, 200)
+        short_type = _compact_one_line(exc_type, 100)
+        brief = _compact_one_line(message or (body.splitlines()[0] if body else ""), 140)
+        if short_type and short_type not in brief:
+            brief = f"{short_type}: {brief}" if brief else short_type
+        suffix = f" - {brief}" if brief else ""
+        entry = f"[JUnit]   {idx}. {prefix}{short_id} [{kind}]{suffix}"
+        entry_bytes = _utf8_line_bytes(entry)
+        more_left = idx < len(numbered)
+        if listed > 0 and index_used + entry_bytes + (omitted_reserve if more_left else 0) > _JUNIT_FAILURE_INDEX_BYTES:
+            break
+        lines.append(entry)
+        index_used += entry_bytes
+        listed += 1
+    if listed < len(numbered):
+        lines.append(f"[JUnit]   ... and {len(numbered) - listed} more failed cases omitted")
+    lines.append("")
+    lines.append("[JUnit] Failure details (with context):")
+
+    omit_details_reserve = _utf8_line_bytes(f"[JUnit] (... details omitted for remaining {total_failed} failed cases ...)")
+    used_bytes = sum(_utf8_line_bytes(line) for line in lines) + _utf8_line_bytes(footer) + omit_details_reserve
+    avail_bytes = max(0, _JUNIT_FAILURE_SUMMARY_BYTES - used_bytes)
+    detail_items = numbered[:_JUNIT_FAILURE_MAX_INDEX]
+    count = max(1, len(detail_items))
+    per_case_lines = max(8, min(_JUNIT_FAILURE_MAX_CASE_LINES, _JUNIT_FAILURE_MAX_DETAIL_LINES // count))
+    per_case_bytes = max(384, min(_JUNIT_FAILURE_MAX_CASE_BYTES, avail_bytes // count))
+    rendered = 0
+    for idx, (prefix, (ident, kind, exc_type, message, body)) in enumerate(detail_items, 1):
+        block = [
+            f"=== Failure [{idx}/{total_failed}] ===",
+            f"Case: {prefix}{_compact_one_line(ident, 320)} [{kind}]",
+        ]
+        if exc_type:
+            block.append(f"Type: {_compact_one_line(exc_type, 200)}")
+        header_bytes = sum(_utf8_line_bytes(line) for line in block) + 1
+        msg_budget = max(128, min(1024, (per_case_bytes - header_bytes) // 3))
+        if message:
+            for i, mline in enumerate(
+                _select_context_lines(message, max_lines=4, max_bytes=msg_budget, line_prefix="Message: ")
+            ):
+                block.append(f"Message: {mline}" if i == 0 else f"  {mline}")
+        body_text = body
+        if body_text and message and body_text.strip() == message.strip():
+            body_text = ""
+        header_bytes = sum(_utf8_line_bytes(line) for line in block) + 1
+        if body_text:
+            body_lines = max(4, per_case_lines - len(block))
+            body_bytes = max(128, per_case_bytes - header_bytes)
+            for cline in _select_context_lines(body_text, max_lines=body_lines, max_bytes=body_bytes, line_prefix="  "):
+                block.append(f"  {cline}")
+        block.append("")
+        block_bytes = sum(_utf8_line_bytes(line) for line in block)
+        if block_bytes > avail_bytes:
+            if rendered == 0 and avail_bytes > 128:
+                trimmed = []
+                for line in block:
+                    n = _utf8_line_bytes(line)
+                    if n > avail_bytes:
+                        break
+                    trimmed.append(line)
+                    avail_bytes -= n
+                lines.extend(trimmed)
+                rendered += 1
+            remaining = len(numbered) - rendered
+            if remaining > 0:
+                lines.append(f"[JUnit] (... details omitted for remaining {remaining} failed cases ...)")
+            break
+        lines.extend(block)
+        avail_bytes -= block_bytes
+        rendered += 1
+    else:
+        if len(numbered) > rendered:
+            lines.append(f"[JUnit] (... details omitted for remaining {len(numbered) - rendered} failed cases ...)")
+    lines.append(footer)
+    return "\n".join(lines) + "\n"
+
+
+def _write_optional_text(destination, text, cap=_JUNIT_FAILURE_SUMMARY_BYTES):
+    """Atomically write bounded best-effort UTF-8 diagnostics without following symlinks."""
+    if not text:
+        return
+    data = text.encode("utf-8")
+    if len(data) > cap:
+        data = data[:cap].rpartition(b"\n")[0] + b"\n"
+    tmp = destination.with_name(f".{destination.name}.tmp.{os.getpid()}")
+    try:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, destination)
+    except OSError:
+        pass
+
+
 def verify_readiness(required_names):
     """Verify each required Spark readiness marker exists with exact READY payload."""
     verified = []
@@ -365,6 +779,10 @@ def run_phase(plan, files, work):
     validate_source(plan["source"])
     rc, counts, ready, stage, detail = 0, None, [], "runtime", None
     targeted_skipped_ok = False
+    executed = False
+    failed_junit_sections = []
+    active_junit_pass = None
+    reports = SOURCE / "scala2.13/integration_tests/target"
     try:
         if DBR_VERSION.read_text().strip() != runtime:
             raise ValueError("Unexpected Databricks runtime")
@@ -377,7 +795,6 @@ def run_phase(plan, files, work):
         command = ["bash", str(work / (phase + ".sh"))]
         logs = work / "console.json"
         capture = ["/usr/bin/python3", "-I", str(work / "capture.py"), str(logs)]
-        reports = SOURCE / "scala2.13/integration_tests/target"
         test_root = SOURCE / "integration_tests/src/main/python"
         if phase == "build":
             stage = "checkout"
@@ -402,6 +819,9 @@ def run_phase(plan, files, work):
         stage = phase
         budget_seconds = (75 if phase == "build" else 270) * 60
         deadline = time.monotonic() + budget_seconds
+        executed = True
+        if phase == "test":
+            active_junit_pass = (f"pytest ({mode})" if targets is None else f"pytest targeted ({mode})", frozenset())
         rc = subprocess.run(capture + command, cwd=SOURCE if phase == "build" else HOME,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             env=env, timeout=budget_seconds).returncode
@@ -415,6 +835,9 @@ def run_phase(plan, files, work):
             stage = phase if failed_command else "junit"
             if targets is None:
                 counts, empty_report = junit(reports)
+                if failed_command or counts[2]:
+                    failed_junit_sections.append((active_junit_pass[0], sorted(reports.glob("run_dir*/TEST-pytest-*.xml"))))
+                active_junit_pass = None
                 if empty_report and not failed_command:
                     detail = "pytest report had no executed cases"
                 if empty_report or counts[0] <= counts[1] or counts[2]:
@@ -423,6 +846,9 @@ def run_phase(plan, files, work):
                 ready = verify_readiness(["databricks", "upstream"] if mode == "CI_PART1" else ["databricks"])
             else:
                 counts, empty_xml, missing, skipped_only = junit_targeted(reports, targets, test_root)
+                if failed_command or counts[2]:
+                    failed_junit_sections.append((active_junit_pass[0], sorted(reports.glob("run_dir*/TEST-pytest-*.xml"))))
+                active_junit_pass = None
                 if empty_xml and not failed_command:
                     detail = "pytest report had no executed cases"
                 if failed_command or empty_xml or counts[2] or missing:
@@ -451,6 +877,8 @@ def run_phase(plan, files, work):
                                 if remaining <= 0:
                                     raise subprocess.TimeoutExpired(command, budget_seconds)
                                 stage = phase
+                                pass_prior = frozenset(prior_xmls)
+                                active_junit_pass = (f"pytest fallback ({fb_mode})", pass_prior)
                                 try:
                                     rc = subprocess.run(fb_capture + command, cwd=HOME,
                                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -464,8 +892,12 @@ def run_phase(plan, files, work):
                                 rc = rc if rc >= 0 else 128 - rc
                                 failed_command = bool(rc)
                                 stage = phase if failed_command else "junit"
-                                fb_counts, fb_empty = junit(reports, exclude=prior_xmls)
-                                prior_xmls |= set(reports.glob("run_dir*/TEST-pytest-*.xml"))
+                                fb_counts, fb_empty = junit(reports, exclude=pass_prior)
+                                pass_xmls = sorted(p for p in reports.glob("run_dir*/TEST-pytest-*.xml") if p not in pass_prior)
+                                if failed_command or fb_counts[2]:
+                                    failed_junit_sections.append((active_junit_pass[0], pass_xmls))
+                                active_junit_pass = None
+                                prior_xmls |= set(pass_xmls)
                                 fb_total += fb_counts[0]
                                 fb_skipped += fb_counts[1]
                                 fb_failed += fb_counts[2]
@@ -486,10 +918,32 @@ def run_phase(plan, files, work):
     except subprocess.CalledProcessError as exc:
         rc = rc or max(1, min(255, exc.returncode))
         detail = "subprocess"
-    except (OSError, ValueError, ET.ParseError) as exc:
+    except (OSError, ValueError, ET.ParseError, LookupError) as exc:
         rc = rc or 1
         if detail is None:
             detail = f"errno {exc.errno}" if isinstance(exc, OSError) and exc.errno is not None else "invalid evidence"
+    if rc and executed:
+        try:
+            sections = []
+            if phase == "test":
+                if not failed_junit_sections and active_junit_pass is not None:
+                    label, excluded = active_junit_pass
+                    failed_junit_sections.append((label, sorted(
+                        p for p in reports.glob("run_dir*/TEST-pytest-*.xml") if p not in excluded
+                    )))
+                for label, xmls in failed_junit_sections:
+                    items = _extract_junit_failures(xmls, reports)
+                    if items:
+                        sections.append((label, items))
+            else:
+                items = _extract_junit_failures(_discover_build_junit_reports(SOURCE), SOURCE)
+                if items:
+                    sections.append(("Scala unit tests", items))
+            summary = _format_junit_failure_summary(sections)
+            if summary:
+                _write_optional_text(work / "junit_failures.txt", summary)
+        except (OSError, ValueError, ET.ParseError, LookupError):
+            pass  # Best-effort diagnostics must never mask the phase exit or receipt.
     result = {"ok": rc == 0, "exit": rc, "stage": stage, "junit": counts, "ready": ready, "detail": detail}
     if targeted_skipped_ok:
         result["targeted_skipped_ok"] = True
