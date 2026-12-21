@@ -163,6 +163,15 @@ EXPECTED_VALID_PREFIX_VALUES = {
     "plain_binary": [bytearray(b"v0"), bytearray(b"v1"), bytearray(b"v2"), bytearray(b"v3")],
 }
 
+EXPECTED_VALID_SMALL_VALUES = {
+    "delta_binary_packed": [99],
+    "plain_int32": [99],
+    "rle": [True],
+    "delta_byte_array": [bytearray(b"s")],
+    "delta_length_byte_array": [bytearray(b"s")],
+    "plain_binary": [bytearray(b"s")],
+}
+
 
 def _has_spark_parquet_page_hardening():
     version = spark_version_tuple()
@@ -187,6 +196,13 @@ def _expected_valid_values(case_name):
     raise AssertionError(f"No expected valid prefix values configured for {case_name}")
 
 
+def _expected_valid_small_values(case_name):
+    for prefix, values in EXPECTED_VALID_SMALL_VALUES.items():
+        if case_name.startswith(prefix):
+            return values
+    raise AssertionError(f"No expected valid small values configured for {case_name}")
+
+
 def _write_case(output_path, case_name):
     with_cpu_session(lambda spark: _fixtures(spark).writeCase(
         spark._jsparkSession, output_path, case_name))
@@ -195,6 +211,21 @@ def _write_case(output_path, case_name):
 def _write_valid_file(output_path, case_name):
     with_cpu_session(lambda spark: _fixtures(spark).writeValidFileForCase(
         spark._jsparkSession, output_path, case_name))
+
+
+def _write_valid_large_file(output_path, case_name):
+    with_cpu_session(lambda spark: _fixtures(spark).writeValidLargeFileForCase(
+        spark._jsparkSession, output_path, case_name))
+
+
+def _write_valid_small_file(output_path, case_name):
+    with_cpu_session(lambda spark: _fixtures(spark).writeValidSmallFileForCase(
+        spark._jsparkSession, output_path, case_name))
+
+
+def _file_length(file_path):
+    return with_cpu_session(lambda spark: _fixtures(spark).fileLength(
+        spark._jsparkSession, file_path))
 
 
 def _write_valid_then_malformed(output_path, case_name):
@@ -236,14 +267,23 @@ def _cpu_read_conf(v1_enabled_list="parquet", ignore_corrupt_files=False, extra=
 
 
 def _is_decode_rejection(message):
-    return "CudfException" in message or "ParquetDecodingException" in message
+    return (
+        "CudfException" in message
+        and "CudfColumnSizeOverflowException" not in message
+    )
 
 
 def _assert_not_timeout_or_fallback(message):
-    assert "exceeded the timeout" not in message and "cancelled" not in message.lower(), (
+    lower = message.lower()
+    assert "exceeded the timeout" not in lower and "cancelled" not in lower, (
         f"GPU read timed out or was cancelled instead of failing fast: {message}")
     assert "Part of the plan is not columnar" not in message, (
         f"GPU Parquet read unexpectedly fell back to CPU: {message}")
+    assert (
+        "cuda error" not in lower
+        and "illegal memory access" not in lower
+        and "cudaerror" not in lower
+    ), f"GPU Parquet read hit a fatal CUDA runtime error instead of a decode rejection: {message}"
 
 
 def _assert_gpu_rejects_decode(read_fn, conf, case_name, defect=None, row_count_offset=0):
@@ -395,6 +435,14 @@ def test_ignore_corrupt_files_preserves_valid_file_rows(
     defect = _KNOWN_DIRECT_GPU_DEFECTS.get(case_name)
     expected_valid = _expected_valid_values(case_name)
 
+    if _has_spark_parquet_page_hardening():
+        cpu_rows = with_cpu_session(
+            lambda spark: spark.read.parquet(data_dir).collect(),
+            conf=_cpu_read_conf(
+                v1_enabled_list=v1_enabled_list,
+                ignore_corrupt_files=True))
+        assert [row["value"] for row in cpu_rows] == expected_valid
+
     try:
         gpu_rows = with_gpu_session(
             lambda spark: spark.read.parquet(data_dir).collect(),
@@ -417,38 +465,50 @@ def test_ignore_corrupt_files_preserves_valid_file_rows(
 
     assert [row["value"] for row in gpu_rows] == expected_valid
 
-    if _has_spark_parquet_page_hardening():
-        cpu_rows = with_cpu_session(
-            lambda spark: spark.read.parquet(data_dir).collect(),
-            conf=_cpu_read_conf(
-                v1_enabled_list=v1_enabled_list,
-                ignore_corrupt_files=True))
-        assert [row["value"] for row in cpu_rows] == expected_valid
-
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
 @pytest.mark.skipif(
     is_databricks_runtime(),
     reason="Databricks does not support ignoreCorruptFiles")
+@pytest.mark.parametrize("v1_enabled_list", V1_ENABLED_LISTS)
 @pytest.mark.parametrize("reader_type", READER_TYPES)
 @pytest.mark.parametrize("case_name", REPRESENTATIVE_FAMILY_CASE_PARAMS)
 def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
-        spark_tmp_path, case_name, reader_type):
+        spark_tmp_path, case_name, reader_type, v1_enabled_list):
     data_dir = f"{spark_tmp_path}/mixed_same_part_{case_name}_{reader_type}"
-    _write_valid_file(f"{data_dir}/part-00000-valid.parquet", case_name)
-    _write_case(f"{data_dir}/part-00001-malformed.parquet", case_name)
+    valid_large_path = f"{data_dir}/part-00000-valid-large.parquet"
+    malformed_path = f"{data_dir}/part-00001-malformed.parquet"
+    valid_small_path = f"{data_dir}/part-00002-valid-small.parquet"
+    _write_valid_large_file(valid_large_path, case_name)
+    _write_case(malformed_path, case_name)
+    _write_valid_small_file(valid_small_path, case_name)
+
+    # FilePartitionShims.splitFiles orders files by byte length descending; straddling
+    # the malformed file's length guarantees [valid_large, malformed, valid_small] order
+    # within the single partition so PERFILE must advance past the corrupt middle file.
+    large_len = _file_length(valid_large_path)
+    malformed_len = _file_length(malformed_path)
+    small_len = _file_length(valid_small_path)
+    assert large_len > malformed_len > small_len, (
+        f"Expected valid_large ({large_len}) > malformed ({malformed_len}) > "
+        f"valid_small ({small_len}) for {case_name}")
 
     single_partition_conf = {
         "spark.sql.files.openCostInBytes": "0",
         "spark.sql.files.minPartitionNum": "1",
         "spark.sql.files.maxPartitionNum": "1",
     }
+    cpu_conf = _cpu_read_conf(
+        v1_enabled_list=v1_enabled_list,
+        ignore_corrupt_files=True,
+        extra=single_partition_conf)
     assert with_cpu_session(
         lambda spark: spark.read.parquet(data_dir).rdd.getNumPartitions(),
-        conf=_cpu_read_conf(ignore_corrupt_files=True, extra=single_partition_conf)) == 1
+        conf=cpu_conf) == 1
 
     conf = _gpu_read_conf(
         reader_type=reader_type,
+        v1_enabled_list=v1_enabled_list,
         ignore_corrupt_files=True,
         extra={
             "spark.sql.parquet.enableVectorizedReader": "true",
@@ -456,8 +516,16 @@ def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
         })
 
     defect = _KNOWN_DIRECT_GPU_DEFECTS.get(case_name)
-    expected_valid = _expected_valid_values(case_name)
+    expected_valid = sorted(
+        _expected_valid_values(case_name) * 4 + _expected_valid_small_values(case_name)
+    )
     expect_combine_drop = defect is None and reader_type in ("MULTITHREADED", "COALESCING")
+
+    if _has_spark_parquet_page_hardening():
+        cpu_rows = with_cpu_session(
+            lambda spark: spark.read.parquet(data_dir).collect(),
+            conf=cpu_conf)
+        assert sorted(row["value"] for row in cpu_rows) == expected_valid
 
     try:
         gpu_rows = with_gpu_session(
@@ -474,7 +542,7 @@ def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
         kind, expected, reason = defect
         if kind == "row_count" and len(gpu_rows) == expected + len(expected_valid):
             pytest.xfail(reason)
-        if [row["value"] for row in gpu_rows] == expected_valid:
+        if sorted(row["value"] for row in gpu_rows) == expected_valid:
             pytest.fail(
                 f"Known GPU defect for {case_name} under same-partition ignoreCorruptFiles=true "
                 "appears fixed; remove it from known defects")
@@ -485,18 +553,12 @@ def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
                 "MULTITHREADED/COALESCING combine mode drops valid file rows in the same "
                 "partition under ignoreCorruptFiles=true; "
                 "see https://github.com/NVIDIA/cudf-spark/issues/17620")
-        if [row["value"] for row in gpu_rows] == expected_valid:
+        if sorted(row["value"] for row in gpu_rows) == expected_valid:
             pytest.fail(
                 f"Known combine-mode defect for {case_name} ({reader_type}) under same-partition "
                 "ignoreCorruptFiles=true appears fixed; remove the #17620 xfail")
 
-    assert [row["value"] for row in gpu_rows] == expected_valid
-
-    if _has_spark_parquet_page_hardening():
-        cpu_rows = with_cpu_session(
-            lambda spark: spark.read.parquet(data_dir).collect(),
-            conf=_cpu_read_conf(ignore_corrupt_files=True, extra=single_partition_conf))
-        assert [row["value"] for row in cpu_rows] == expected_valid
+    assert sorted(row["value"] for row in gpu_rows) == expected_valid
 
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
@@ -534,6 +596,14 @@ def test_valid_page_before_malformed_page(
             row_count_offset=len(expected_valid))
         return
 
+    if _has_spark_parquet_page_hardening():
+        cpu_rows = with_cpu_session(
+            lambda spark: spark.read.parquet(data_path).collect(),
+            conf=_cpu_read_conf(
+                ignore_corrupt_files=True,
+                extra={"spark.sql.parquet.columnarReaderBatchSize": "4"}))
+        assert [row["value"] for row in cpu_rows] == expected_valid
+
     # With ignoreCorruptFiles=true, GPU skips the corrupt single-chunk file at
     # row-group/chunk decode granularity and does not return corrupted rows from
     # the malformed second page.
@@ -558,11 +628,3 @@ def test_valid_page_before_malformed_page(
                 "appears fixed; remove it from known defects")
 
     assert gpu_rows == []
-
-    if _has_spark_parquet_page_hardening():
-        cpu_rows = with_cpu_session(
-            lambda spark: spark.read.parquet(data_path).collect(),
-            conf=_cpu_read_conf(
-                ignore_corrupt_files=True,
-                extra={"spark.sql.parquet.columnarReaderBatchSize": "4"}))
-        assert [row["value"] for row in cpu_rows] == expected_valid

@@ -226,6 +226,34 @@ object MalformedParquetPageFixtures {
       session, outputPath, fixture.primitiveType, Seq(validPage))
   }
 
+  def writeValidLargeFileForCase(
+      session: SparkSession,
+      outputPath: String,
+      caseName: String): String = {
+    val fixture = fixtureBuilders.getOrElse(
+      caseName, throw new IllegalArgumentException(s"Unknown fixture case: $caseName"))()
+    val validPage = validPrefixPage(fixture.primitiveType)
+    writeSingleColumnPages(
+      session, outputPath, fixture.primitiveType, Seq.fill(4)(validPage))
+  }
+
+  def writeValidSmallFileForCase(
+      session: SparkSession,
+      outputPath: String,
+      caseName: String): String = {
+    val fixture = fixtureBuilders.getOrElse(
+      caseName, throw new IllegalArgumentException(s"Unknown fixture case: $caseName"))()
+    val smallPage = validSingleRowPage(fixture.primitiveType)
+    writeSingleColumnPages(
+      session, outputPath, fixture.primitiveType, Seq(smallPage))
+  }
+
+  def fileLength(session: SparkSession, filePath: String): Long = {
+    val path = new Path(filePath)
+    val conf = session.sessionState.newHadoopConf()
+    path.getFileSystem(conf).getFileStatus(path).getLen
+  }
+
   def writeSkipCase(session: SparkSession, outputPath: String, caseName: String): String = {
     val fixture = skipFixtureBuilders.getOrElse(
       caseName, throw new IllegalArgumentException(s"Unknown skip fixture case: $caseName"))()
@@ -402,6 +430,17 @@ object MalformedParquetPageFixtures {
           littleEndianInt(2), utf8("v3")))
     case other =>
       throw new IllegalArgumentException(s"Unsupported valid prefix type: $other")
+  }
+
+  private def validSingleRowPage(primitiveType: PrimitiveTypeName): PageSpec = primitiveType match {
+    case PrimitiveTypeName.INT32 =>
+      PageSpec(1, Encoding.PLAIN, littleEndianInt(99))
+    case PrimitiveTypeName.BOOLEAN =>
+      PageSpec(1, Encoding.PLAIN, Array[Byte](0x01))
+    case PrimitiveTypeName.BINARY =>
+      PageSpec(1, Encoding.PLAIN, concat(littleEndianInt(1), utf8("s")))
+    case other =>
+      throw new IllegalArgumentException(s"Unsupported valid single-row type: $other")
   }
 
   private def utf8(value: String): Array[Byte] = value.getBytes(StandardCharsets.UTF_8)
