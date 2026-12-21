@@ -256,7 +256,11 @@ object GpuTopN {
     val limit = plan.limit
     val offset = plan.offset
     val rdd = plan.child.executeColumnar()
-    GpuRddUtils.mapPartitionsNoClean(rdd, (_, _, iter: Iterator[ColumnarBatch]) => {
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
+      // A downstream union can run this projection in a different task partition.
+      if (needProject) {
+        GpuNondeterministic.initializeAll(boundProjectExprs, partIndex)
+      }
       val topN = GpuTopN(limit, sorter, iter, opTime, sortTime, concatTime,
         inputBatches, inputRows, outputBatches, outputRows, offset)
       topN.map { scb =>
