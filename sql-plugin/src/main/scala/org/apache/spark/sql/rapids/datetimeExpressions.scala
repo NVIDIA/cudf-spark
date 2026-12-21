@@ -30,7 +30,7 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{Arithmetic, CastException, CastStrings, DateTimeUtils,
   GpuTimeZoneDB}
 import com.nvidia.spark.rapids.shims.{NullIntolerantShim, ShimBinaryExpression, ShimExpression,
-  TruncTimestampShims}
+  SparkShimImpl, TruncTimestampShims}
 
 import org.apache.spark.sql.catalyst.expressions.{BinaryExpression, ExpectsInputTypes, Expression, FromUnixTime, FromUTCTimestamp, ImplicitCastInputTypes, MonthsBetween, TimeZoneAwareExpression, ToUTCTimestamp, TruncDate, TruncTimestamp}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants
@@ -512,6 +512,21 @@ case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestamp
       }
     case dt: DecimalType =>
       (input: GpuColumnVector) => {
+        if (SparkShimImpl.timestampSecondsOverflowPrecedesRounding &&
+            dt.scale > 6 && dt.precision - dt.scale > 12) {
+          // Compare seconds before truncating to microseconds: a fractional microsecond beyond
+          // Long's range must report overflow too. Host decimals avoid rescaling overflow.
+          val minSeconds = java.math.BigDecimal.valueOf(Long.MinValue, 6)
+          val maxSeconds = java.math.BigDecimal.valueOf(Long.MaxValue, 6)
+          withResource(input.getBase.min()) { minInput =>
+            withResource(input.getBase.max()) { maxInput =>
+              if ((minInput.isValid && minInput.getBigDecimal.compareTo(minSeconds) < 0) ||
+                  (maxInput.isValid && maxInput.getBigDecimal.compareTo(maxSeconds) > 0)) {
+                throw new ArithmeticException("Overflow")
+              }
+            }
+          }
+        }
         checkRoundingNecessary(input.getBase, dt)
         // Cast to decimal128 to avoid overflow, scala of 6 is enough after rounding check.
         val decimalTypeSupported = DType.create(DType.DTypeEnum.DECIMAL128, -6)

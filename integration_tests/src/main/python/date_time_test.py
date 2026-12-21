@@ -1131,17 +1131,49 @@ def test_timestamp_seconds_long_overflow():
         conf={},
         error_message=timestamp_overflow_error_message('long overflow'))
 
-# For Decimal(20, 7) case, the data is both 'Overflow' and 'Rounding necessary', this case is to verify
-# that 'Rounding necessary' check is before 'Overflow' check. So we should make sure that every decimal
-# value in test data is 'Rounding necessary' by setting full_precision=True to avoid leading and trailing zeros.
-# Otherwise, the test data will bypass the 'Rounding necessary' check and throw an 'Overflow' error.
+# Before Spark 4.3, Decimal(20, 7) also checks that rounding takes precedence over overflow.
+# Keep generated nonzero values inexact at microsecond scale with full_precision=True.
 @pytest.mark.parametrize('data_gen', [DecimalGen(7, 7, full_precision=True), DecimalGen(20, 7, full_precision=True)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
 def test_timestamp_seconds_rounding_necessary(data_gen):
+    def rounding_input(spark):
+        df = unary_op_df(spark, data_gen)
+        if is_spark_430_or_later() and data_gen.precision == 20:
+            # SPARK-57577 reports overflow for out-of-range decimals even if rounding is
+            # also necessary. Keep this random input within range so the error does not
+            # depend on which partition fails first; exact boundary cases are covered below.
+            df = df.where("abs(a) < cast('9223372036854' as decimal(20,7))")
+        return df.selectExpr("timestamp_seconds(a)").collect()
+
     assert_gpu_and_cpu_error(
-        lambda spark : unary_op_df(spark, data_gen).selectExpr("timestamp_seconds(a)").collect(),
+        rounding_input,
         conf={},
         error_message='Rounding necessary')
+
+@pytest.mark.parametrize('value,overflows', [
+    ('9223372036854.7758071', True),
+    ('-9223372036854.7758081', True),
+    ('9999999999999.9999999', True),
+    ('-9999999999999.9999999', True),
+    ('9223372036854.7758069', False),
+    ('-9223372036854.7758079', False),
+])
+@allow_non_gpu(*non_utc_allow)
+def test_timestamp_seconds_decimal_rounding_overflow_priority(value, overflows):
+    message = timestamp_overflow_error_message('Overflow') \
+        if is_spark_430_or_later() and overflows else 'Rounding necessary'
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([(Decimal(value),)], 'a decimal(20,7)')
+            .selectExpr("timestamp_seconds(a)").collect(),
+        conf={}, error_message=message)
+
+@allow_non_gpu(*non_utc_allow)
+def test_timestamp_seconds_decimal_exact_long_boundaries():
+    values = [(Decimal(value),) for value in (
+        '9223372036854.7758070', '-9223372036854.7758080', '0.0000010', '-0.0000010')]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(values, 'a decimal(20,7)')
+            .selectExpr("unix_micros(timestamp_seconds(a))"))
 
 @pytest.mark.parametrize('data_gen', [DecimalGen(19, 6), DecimalGen(20, 6)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)

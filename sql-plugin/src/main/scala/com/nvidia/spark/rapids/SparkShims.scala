@@ -140,6 +140,8 @@ trait SparkShims {
 
   def hasCastFloatTimestampUpcast: Boolean
 
+  def timestampSecondsOverflowPrecedesRounding: Boolean = false
+
   def filesFromFileIndex(fileCatalog: PartitioningAwareFileIndex): Seq[FileStatus]
 
   def isEmptyRelation(relation: Any): Boolean

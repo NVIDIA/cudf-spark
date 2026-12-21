@@ -35,6 +35,9 @@ import org.apache.spark.sql.types.DoubleType
 import org.apache.spark.unsafe.types.UTF8String
 
 object SparkShimImpl extends Spark420PlusShims {
+  // SPARK-57577 reclassifies an out-of-range decimal's rounding error as overflow.
+  override def timestampSecondsOverflowPrecedesRounding: Boolean = true
+
   // SPARK-56877: independently computed join inputs must share keyed metadata references.
   override def createInnerJoinPartitioning(
       partitionings: Seq[Partitioning]): PartitioningCollection =
