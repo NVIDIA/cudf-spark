@@ -48,13 +48,15 @@ case class GpuUuid(randomSeed: Long, doContextCheck: Boolean = false)
 
   @transient private var partitionSeed: Long = _
   @transient private var rowOffset: Long = 0L
-  private var checkpointedRowOffset: Option[Long] = None
+  @transient private var hasCheckpoint: Boolean = false
+  @transient private var checkpointedRowOffset: Long = 0L
 
   override protected def initializeInternal(partitionIndex: Int): Unit = {
     // Seed with parent partition index for coalesce/union stability (SPARK-14393).
     partitionSeed = randomSeed + partitionIndex
     rowOffset = 0L
-    checkpointedRowOffset = None
+    hasCheckpoint = false
+    checkpointedRowOffset = 0L
   }
 
   override def doColumnarEval(batch: ColumnarBatch): GpuColumnVector = {
@@ -72,12 +74,13 @@ case class GpuUuid(randomSeed: Long, doContextCheck: Boolean = false)
 
   override def doCheckpoint(): Unit = {
     ensureInitialized()
-    checkpointedRowOffset = Some(rowOffset)
+    checkpointedRowOffset = rowOffset
+    hasCheckpoint = true
   }
 
   override def doRestore(): Unit = {
-    assert(checkpointedRowOffset.isDefined, "GpuUuid restore called without a prior checkpoint")
-    rowOffset = checkpointedRowOffset.get
+    assert(hasCheckpoint, "GpuUuid restore called without a prior checkpoint")
+    rowOffset = checkpointedRowOffset
   }
 }
 
