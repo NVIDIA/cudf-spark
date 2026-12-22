@@ -61,7 +61,8 @@ trait RapidsBroadcastJoinSuiteBase extends BroadcastJoinSuiteBase with RapidsTes
       doThreadPreAudit()
     }
 
-    val conf = RapidsSQLTestsBaseTrait.nativeSparkConf(new SparkConf(), warehouse)
+    val conf = RapidsSQLTestsBaseTrait.nativeSparkConf(new SparkConf(), warehouse,
+      strictGpu = suiteSettings.strictGpuValidation)
     spark = SparkSession.builder()
       .master("local[2]")
       .appName("testing")
