@@ -104,42 +104,46 @@ case class GpuExpandExec(
     // cache in a local to avoid serializing the plan
     val metricsMap = allMetrics
 
-    var projectionsForBind = projections
-    var attributesForBind = child.output
-    var preprojectIter = identity[Iterator[ColumnarBatch]] _
-    var boundPreprojectionsOpt: Option[GpuTieredProject] = None
-    if (preprojectEnabled) {
+    val boundPreprojectionsOpt: Option[GpuTieredProject] = if (preprojectEnabled) {
       // Tiered projection is enabled, check if pre-projection is needed.
       val boundPreprojections = GpuBindReferences.bindGpuReferencesTiered(
         preprojectionList, child.output, conf, metricsMap)
       if (boundPreprojections.exprTiers.size > 1) {
         logDebug("GPU expanding with pre-projection.")
-        boundPreprojectionsOpt = Some(boundPreprojections)
-        projectionsForBind = preprojectedProjections
-        attributesForBind = preprojectionList.map(_.toAttribute)
-        val opMetric = metricsMap(OP_TIME_LEGACY)
-        val preproMetric = metricsMap(PRE_PROJECT_TIME)
-        preprojectIter = (iter: Iterator[ColumnarBatch]) => iter.map(cb =>
-          GpuMetric.ns(opMetric, preproMetric) {
-            boundPreprojections.projectAndCloseWithRetrySingleBatch(
-              SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
-          }
-        )
+        Some(boundPreprojections)
+      } else {
+        None
       }
+    } else {
+      None
+    }
+
+    val (projectionsForBind, attributesForBind) = boundPreprojectionsOpt match {
+      case Some(_) => (preprojectedProjections, preprojectionList.map(_.toAttribute))
+      case None => (projections, child.output)
     }
 
     val boundProjections = projectionsForBind.map { pl =>
       GpuBindReferences.bindGpuReferencesTiered(pl, attributesForBind, conf, metricsMap)
     }
 
+    val opMetric = metricsMap(OP_TIME_LEGACY)
+    val preproMetric = metricsMap(PRE_PROJECT_TIME)
+
     child.executeColumnar().mapPartitionsWithIndex { (partIndex, it) =>
-      boundPreprojectionsOpt.foreach { bp =>
-        GpuNondeterministic.initializeAll(bp.exprTiers.flatten, partIndex)
+      val inputIter = boundPreprojectionsOpt match {
+        case Some(bp) =>
+          bp.initializeNondeterministic(partIndex)
+          it.map { cb =>
+            GpuMetric.ns(opMetric, preproMetric) {
+              bp.projectAndCloseWithRetrySingleBatch(
+                SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+            }
+          }
+        case None => it
       }
-      boundProjections.foreach { bp =>
-        GpuNondeterministic.initializeAll(bp.exprTiers.flatten, partIndex)
-      }
-      new GpuExpandIterator(boundProjections, metricsMap, preprojectIter(it))
+      boundProjections.foreach(_.initializeNondeterministic(partIndex))
+      new GpuExpandIterator(boundProjections, metricsMap, inputIter)
     }
   }
 

@@ -159,12 +159,8 @@ case class GpuMergeRowsExec(
       notMatchedBySourceInstructions, child.output, allMetrics)
       .asInstanceOf[Seq[GpuInstruction]]
 
-    val allBoundExprs: Seq[Expression] = Seq(boundTargetRowPresent, boundSourceRowPresent) ++
-      boundMatchedInsts ++ boundNotMatchedInsts ++ boundMatchedBySourceInsts
-
     child.executeColumnar().mapPartitionsWithIndex { (partIndex, iter) =>
-      GpuNondeterministic.initializeAll(allBoundExprs, partIndex)
-      new GpuMergeBatchIterator(
+      val mergeIter = new GpuMergeBatchIterator(
         dataTypes,
         iter,
         boundTargetRowPresent,
@@ -176,6 +172,8 @@ case class GpuMergeRowsExec(
         numOutputBatches,
         opTime,
         mergeMetrics)
+      mergeIter.initializeNondeterministic(partIndex)
+      mergeIter
     }
   }
 
@@ -409,6 +407,10 @@ class GpuMergeBatchIterator(
   private val allExprs: Seq[Expression] = Seq(isTargetRowPresent, isSourceRowPresent) ++
     matchedInstructionExecs ++ notMatchedInstructionExecs ++ notMatchedBySourceInstructionExecs
   private val retryables: Seq[Retryable] = GpuExpressionsUtils.collectRetryables(allExprs)
+
+  def initializeNondeterministic(partIndex: Int): Unit = {
+    GpuNondeterministic.initializeAll(allExprs, partIndex)
+  }
 
   // Skip staging/publish work before Spark 4.1 where WriteSummary is unused.
   private val writeSummaryEnabled: Boolean = GpuMergeRowMetricsShims.writeSummaryEnabled

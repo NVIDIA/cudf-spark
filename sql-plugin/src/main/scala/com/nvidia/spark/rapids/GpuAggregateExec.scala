@@ -434,8 +434,8 @@ class AggHelper(
     GpuBindReferences.bindGpuReferencesTiered(postStep.toList, postStepAttr.toList, conf, metrics)
 
   def initializeNondeterministic(partIndex: Int): Unit = {
-    GpuNondeterministic.initializeAll(preStepBound.exprTiers.flatten, partIndex)
-    GpuNondeterministic.initializeAll(postStepBound.exprTiers.flatten, partIndex)
+    preStepBound.initializeNondeterministic(partIndex)
+    postStepBound.initializeNondeterministic(partIndex)
   }
 
   /**
@@ -756,7 +756,12 @@ object GpuAggFirstPassIterator {
 //  * boundResultReferences: project the result expressions Spark expects in the output.
 case class BoundExpressionsModeAggregates(
     boundFinalProjections: Option[Seq[GpuExpression]],
-    boundResultReferences: Seq[Expression])
+    boundResultReferences: Seq[Expression]) {
+  def initializeNondeterministic(partIndex: Int): Unit = {
+    boundFinalProjections.foreach(GpuNondeterministic.initializeAll(_, partIndex))
+    GpuNondeterministic.initializeAll(boundResultReferences, partIndex)
+  }
+}
 
 object GpuAggFinalPassIterator {
 
@@ -2137,13 +2142,10 @@ case class GpuHashAggregateExec(
       inputAttrs, conf, allMetrics)
 
     rdd.mapPartitionsWithIndex { (partIndex, cbIter) =>
-      GpuNondeterministic.initializeAll(boundGroupExprs.exprTiers.flatten, partIndex)
+      boundGroupExprs.initializeNondeterministic(partIndex)
       val postBoundReferences = GpuAggFinalPassIterator.setupReferences(groupingExprs,
         aggregateExprs, aggregateAttrs, resultExprs, modeInfo, allMetrics)
-      postBoundReferences.boundFinalProjections.foreach { exprs =>
-        GpuNondeterministic.initializeAll(exprs, partIndex)
-      }
-      GpuNondeterministic.initializeAll(postBoundReferences.boundResultReferences, partIndex)
+      postBoundReferences.initializeNondeterministic(partIndex)
 
       new DynamicGpuPartialAggregateIterator(cbIter, inputAttrs, groupingExprs,
         boundGroupExprs, aggregateExprs, aggregateAttrs, resultExprs, modeInfo,

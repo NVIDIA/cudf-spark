@@ -976,7 +976,7 @@ case class GpuProjectExec(
     // per parent partition so their values stay stable across coalesce/union
     // (SPARK-14393, #14156).
     rdd.mapPartitionsWithIndex { (partIndex, iter) =>
-      GpuNondeterministic.initializeAll(boundProjectList.exprTiers.flatten, partIndex)
+      boundProjectList.initializeNondeterministic(partIndex)
       val maybeSplitIter = if (localEnablePreSplit) {
         new PreProjectSplitIterator(iter, boundProjectList, opTime, numPreSplit)
       } else {
@@ -1031,6 +1031,15 @@ case class GpuProjectExec(
   def injectMetrics(metrics: Map[String, GpuMetric]): Unit = {
     exprTiers.foreach { tier =>
       GpuMetric.injectMetrics(tier, metrics)
+    }
+  }
+
+  /**
+   * Initialize all `GpuNondeterministic` expressions across all tiers for `partitionIndex`.
+   */
+  def initializeNondeterministic(partitionIndex: Int): Unit = {
+    exprTiers.foreach { tier =>
+      GpuNondeterministic.initializeAll(tier, partitionIndex)
     }
   }
 
@@ -1451,7 +1460,7 @@ case class GpuFilterExec(
     // per parent partition so their values stay stable across coalesce/union
     // (SPARK-14393, #14156).
     rdd.mapPartitionsWithIndex { (partIndex, iter) =>
-      GpuNondeterministic.initializeAll(boundCondition.exprTiers.flatten, partIndex)
+      boundCondition.initializeNondeterministic(partIndex)
       iter.flatMap { batch =>
         GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,
           numOutputBatches, opTime)
