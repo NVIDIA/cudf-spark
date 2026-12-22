@@ -21,16 +21,25 @@ import java.nio.{ByteBuffer, ByteOrder}
 import java.util.Random
 
 import net.jpountz.lz4.LZ4Exception
+import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
 /** GsmLz4Codec.decompress rejects a malformed chunk with IOException: the compressed length
  *  against the bytes the decoder read, the header checks of lz4-java's LZ4BlockInputStream, the
  *  input and output bounds, and the checksums. A chunk header is magic (8 bytes), token (1),
  *  compressed length (4), original length (4) and checksum (4), integers little-endian. */
-class GsmLz4CodecSuite extends AnyFunSuite {
+class GsmLz4CodecSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   private val BlockSize = 32 * 1024
   private val codec = new GsmLz4Codec(BlockSize)
+
+  override def afterAll(): Unit = {
+    try {
+      codec.close()
+    } finally {
+      super.afterAll()
+    }
+  }
 
   // Chunk header field offsets and methods, as GsmLz4Codec writes them.
   private val TokenAt = 8
