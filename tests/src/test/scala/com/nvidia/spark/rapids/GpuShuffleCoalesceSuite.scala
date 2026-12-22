@@ -441,6 +441,32 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
   }
 
   for (mode <- allSerModes.filter(_.kudoMode == RapidsConf.ShuffleKudoMode.CPU)) {
+    test(s"async ${mode.name} preserves the schema for all-zero and trailing zero-row input") {
+      withKudoSession {
+        withResource(buildBatch()) { orig =>
+          val bytes = mode.ser(orig)
+          val target = withResource(mode.deser(Seq(bytes)).next())(
+            GpuShuffleCoalesceUtils.getSerializedBufferSize)
+          assert(target > 0)
+          for (exactTarget <- Seq(false, true)) {
+            val first = if (exactTarget) mode.deser(Seq(bytes)) else Iterator.empty
+            val input = first ++ Iterator.fill(if (exactTarget) 1 else 2)(makeZeroRowBatch(mode))
+            val it = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
+              input, target, testTypes, mode.readOpt.copy(useAsync = true), noopMetrics)
+            withResource(it.asInstanceOf[GpuShuffleAsyncCoalesceIterator]) { reader =>
+              if (exactTarget) withResource(reader.next())(compareBatches(orig, _))
+              withResource(reader.next()) { empty =>
+                assertResult(0)(empty.numRows())
+                assertResult(testTypes.toSeq)(GpuColumnVector.extractTypes(empty).toSeq)
+              }
+              assert(!reader.hasNext)
+              assertResult(if (exactTarget) 1 else 0)(reader.executor.stats.numTasksScheduled)
+            }
+          }
+        }
+      }
+    }
+
     test(s"async ${mode.name} reads three exact targets with one reservation") {
       withKudoSession {
         withResource(buildBatch()) { orig =>
