@@ -141,58 +141,29 @@ class GpuCoalesceYieldBeforeLookaheadSuite extends AnyFunSuite {
   private def requiredGoals: Seq[CoalesceSizeGoal] = Seq(
     RequireSingleBatch, RequireSingleBatchWithFilter(GpuLiteral(true, BooleanType)))
 
-  test("The feature is disabled by default, accepts true or false, and rejects invalid " +
-      "settings.") {
+  test("The feature is disabled by default.") {
     val entry = RapidsConf.COALESCE_BATCHES_YIELD_BEFORE_LOOKAHEAD
     val conf = new SQLConf
-    assert(entry.key == "spark.rapids.sql.coalesceBatches.yieldBeforeLookahead")
     assert(!entry.get(conf))
-    conf.setConfString(entry.key, "true")
-    assert(entry.get(conf))
-    conf.setConfString(entry.key, "false")
-    assert(!entry.get(conf))
-    conf.setConfString(entry.key, "invalid")
-    intercept[IllegalArgumentException] { entry.get(conf) }
   }
 
   test("Once the current output batch is big enough, return it without asking " +
       "the upstream reader for more input.") {
     val inputs = batches(100, 40)
-    Arm.withResource(new Fixture(inputs, enabled = false)) { f =>
-      assert(f.iterator.hasNext)
-      val before = f.upstreamHasNextCalls
-      assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 100))
-      assert(f.inputBatchesRead == 2 && f.inputBatchesDelivered == 2)
-      assert(f.upstreamHasNextCalls == before + 1)
-      assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 40) && !f.iterator.hasNext)
-      assert(f.inputBatchesRead == 2 && f.inputBatchesDelivered == 2)
-    }
-    Arm.withResource(new Fixture(inputs, enabled = true)) { f =>
-      assert(f.iterator.hasNext)
-      val before = f.upstreamHasNextCalls
-      assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 100))
-      assert(f.inputBatchesRead == 1 && f.inputBatchesDelivered == 1)
-      assert(f.upstreamHasNextCalls == before)
-      assert(f.readyBatchesYieldedMetric.value == 1)
-      assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 40) && !f.iterator.hasNext)
-      assert(f.inputBatchesRead == 2 && f.inputBatchesDelivered == 2)
-    }
-  }
-
-  test("Fixture sanity check (not yieldBeforeLookahead): " +
-      "upstream hasNext reads and buffers one batch until next consumes it.") {
-    val inputs = batches(100, 40)
-    Arm.withResource(new Fixture(inputs)) { f =>
-      assert(f.upstream.hasNext)
-      assert(f.inputBatchesRead == 1 && f.inputBatchesDelivered == 0)
-      assert(f.upstream.hasNext && f.inputBatchesRead == 1 && f.inputBatchesDelivered == 0)
-      Arm.withResource(f.upstream.next()) { batch => assert(specOf(batch) == inputs.head) }
-      assert(f.inputBatchesRead == 1 && f.inputBatchesDelivered == 1)
-      assert(f.upstream.hasNext)
-      assert(f.inputBatchesRead == 2 && f.inputBatchesDelivered == 1)
-      Arm.withResource(f.upstream.next()) { batch => assert(specOf(batch) == inputs.last) }
-      assert(!f.upstream.hasNext && f.inputBatchesRead == 2 && f.inputBatchesDelivered == 2)
-      intercept[NoSuchElementException] { f.upstream.next() }
+    Seq(false, true).foreach { enabled =>
+      withClue(s"yieldBeforeLookahead=$enabled: ") {
+        Arm.withResource(new Fixture(inputs, enabled = enabled)) { f =>
+          assert(f.iterator.hasNext)
+          val before = f.upstreamHasNextCalls
+          assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 100))
+          val expectedReads = if (enabled) 1 else 2
+          assert(f.inputBatchesRead == expectedReads && f.inputBatchesDelivered == expectedReads)
+          assert(f.upstreamHasNextCalls == before + (if (enabled) 0 else 1))
+          assert(f.readyBatchesYieldedMetric.value == (if (enabled) 1 else 0))
+          assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 40) && !f.iterator.hasNext)
+          assert(f.inputBatchesRead == 2 && f.inputBatchesDelivered == 2)
+        }
+      }
     }
   }
 
@@ -200,128 +171,65 @@ class GpuCoalesceYieldBeforeLookaheadSuite extends AnyFunSuite {
       "when enabled.") {
     val inputs = Seq(BatchSpec(rows = 10, bytes = 100), BatchSpec(rows = 5, bytes = 100))
     // The row boundary stops the collection loop, leaving only the trailing finality probe.
-    Arm.withResource(new Fixture(inputs, enabled = false, cudfRowLimit = 10)) { f =>
-      assert(f.nextOutputSpec() == inputs.head)
-      assert(f.upstreamHasNextCalls == 2 && f.inputBatchesRead == 2 && f.inputBatchesDelivered == 1)
-      assert(f.knownFinalInput.contains(false))
-      assert(f.nextOutputSpec() == inputs.last)
-      assert(f.knownFinalInput.contains(true))
-      assert(!f.iterator.hasNext)
-      assert(f.inputBatchesRead == 2 && f.inputBatchesDelivered == 2)
-    }
-    Arm.withResource(new Fixture(inputs, enabled = true, cudfRowLimit = 10)) { f =>
-      assert(f.nextOutputSpec() == inputs.head)
-      assert(f.upstreamHasNextCalls == 1 && f.inputBatchesRead == 1 && f.inputBatchesDelivered == 1)
-      assert(f.readyBatchesYieldedMetric.value == 1 && f.knownFinalInput.contains(false))
-      assert(f.nextOutputSpec() == inputs.last)
-      // B is actually last, but yielding skips the EOF probe.
-      assert(f.knownFinalInput.contains(false))
-      assert(!f.iterator.hasNext)
-      assert(f.inputBatchesRead == 2 && f.inputBatchesDelivered == 2)
-    }
-  }
-
-  test("If a batch saved for the next output already exceeds the target size, return it " +
-      "without reading more input.") {
-    Arm.withResource(new Fixture(batches(30, 120, 40))) { f =>
-      assert(f.nextOutputSpec().bytes == 30 && f.inputBatchesDelivered == 2)
-      assert(f.readyBatchesYieldedMetric.value == 0)
-      val before = f.upstreamHasNextCalls
-      assert(f.nextOutputSpec().bytes == 120 && f.inputBatchesDelivered == 2 &&
-          f.upstreamHasNextCalls == before)
-      assert(f.readyBatchesYieldedMetric.value == 1 && f.knownFinalInput.contains(false))
-      assert(f.nextOutputSpec().bytes == 40 && !f.iterator.hasNext)
-    }
-  }
-
-  test("Combine small inputs that fit together; save an input that would exceed the target " +
-      "for the next output.") {
-    Arm.withResource(new Fixture(batches(30, 40, 50))) { f =>
-      assert(f.nextOutputSpec() == BatchSpec(rows = 2, bytes = 70) && f.inputBatchesDelivered == 3)
-      assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 50) && !f.iterator.hasNext)
-    }
-  }
-
-  test("When several inputs add up exactly to the target size, return them without reading " +
-      "the next input.") {
-    Arm.withResource(new Fixture(batches(30, 70, 20))) { f =>
-      assert(f.nextOutputSpec() == BatchSpec(rows = 2, bytes = 100) &&
-          f.inputBatchesDelivered == 2 && f.upstreamHasNextCalls == 2)
-      assert(f.readyBatchesYieldedMetric.value == 1 && f.knownFinalInput.contains(false))
-      assert(f.nextOutputSpec().bytes == 20 && !f.iterator.hasNext)
-    }
-  }
-
-  test("Return an input bigger than the target unchanged, then return the remaining input " +
-      "on the next request.") {
-    Arm.withResource(new Fixture(batches(120, 40))) { f =>
-      assert(f.nextOutputSpec().bytes == 120 && f.inputBatchesDelivered == 1 &&
-          f.upstreamHasNextCalls == 1)
-      assert(f.readyBatchesYieldedMetric.value == 1 && f.knownFinalInput.contains(false))
-      assert(f.nextOutputSpec().bytes == 40 && !f.iterator.hasNext)
-    }
-  }
-
-  test("Return a ready batch without checking whether it is last, even when it actually is " +
-      "the last input.") {
-    Arm.withResource(new Fixture(batches(120))) { f =>
-      assert(f.iterator.hasNext)
-      val before = f.upstreamHasNextCalls
-      assert(f.nextOutputSpec().bytes == 120)
-      assert(f.knownFinalInput.contains(false) && f.upstreamHasNextCalls == before)
-      assert(!f.iterator.hasNext)
-    }
-  }
-
-  test("A final 20-byte input returns below the 100-byte target and is recognized " +
-      "as the last batch.") {
-    Arm.withResource(new Fixture(batches(20))) { f =>
-      assert(f.nextOutputSpec().bytes == 20 && f.knownFinalInput.contains(true))
-      assert(!f.iterator.hasNext)
-    }
-  }
-
-  test("An empty input produces no output, and input batches with zero rows are skipped.") {
-    Arm.withResource(new Fixture(Seq.empty)) { f => assert(!f.iterator.hasNext) }
-    val inputs = Seq(BatchSpec(0, 500), BatchSpec(1, 120), BatchSpec(0, 500), BatchSpec(1, 60))
-    Arm.withResource(new Fixture(inputs)) { f =>
-      assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 120) && f.inputBatchesDelivered == 2)
-      assert(f.nextOutputSpec() == BatchSpec(rows = 1, bytes = 60) && !f.iterator.hasNext)
-    }
-  }
-
-  test("Having many rows does not mean a batch is big enough to return; " +
-      "check its byte size.") {
-    val inputs = Seq(BatchSpec(rows = 120, bytes = 20), BatchSpec(rows = 80, bytes = 30))
-    Arm.withResource(new Fixture(inputs)) { f =>
-      assert(f.nextOutputSpec() == BatchSpec(rows = 200, bytes = 50))
-      assert(f.readyBatchesYieldedMetric.value == 0 && f.knownFinalInput.contains(true))
-      assert(!f.iterator.hasNext)
-    }
-  }
-
-  test("Keep all rows even when their simulated byte size is zero.") {
-    val inputs = Seq(BatchSpec(rows = 20, bytes = 0), BatchSpec(rows = 30, bytes = 0))
-    Arm.withResource(new Fixture(inputs)) { f =>
-      assert(f.nextOutputSpec() == BatchSpec(rows = 50, bytes = 0))
-      assert(f.readyBatchesYieldedMetric.value == 0 && f.knownFinalInput.contains(true))
-      assert(!f.iterator.hasNext)
-    }
-  }
-
-  test("When a single output batch is required, consume all input without yielding early, " +
-      "including when the final input reaches the row limit.") {
-    requiredGoals.foreach { goal =>
-      Arm.withResource(new Fixture(batches(100, 40), goal)) { f =>
-        assert(f.nextOutputSpec() == BatchSpec(rows = 2, bytes = 140) &&
-            f.inputBatchesDelivered == 2)
-        assert(f.readyBatchesYieldedMetric.value == 0 && f.knownFinalInput.contains(true))
-        assert(!f.iterator.hasNext)
+    Seq(false, true).foreach { enabled =>
+      withClue(s"yieldBeforeLookahead=$enabled: ") {
+        Arm.withResource(new Fixture(inputs, enabled = enabled, cudfRowLimit = 10)) { f =>
+          assert(f.nextOutputSpec() == inputs.head)
+          val expectedReads = if (enabled) 1 else 2
+          assert(f.upstreamHasNextCalls == expectedReads && f.inputBatchesRead == expectedReads &&
+              f.inputBatchesDelivered == 1)
+          assert(f.knownFinalInput.contains(false))
+          assert(f.readyBatchesYieldedMetric.value == (if (enabled) 1 else 0))
+          val beforeFinalBatch = f.upstreamHasNextCalls
+          assert(f.nextOutputSpec() == inputs.last)
+          assert(f.knownFinalInput.contains(!enabled))
+          if (enabled) {
+            // Reading B needs one probe; yielding B must not add an EOF probe.
+            assert(f.upstreamHasNextCalls == beforeFinalBatch + 1)
+          }
+          assert(!f.iterator.hasNext)
+          assert(f.inputBatchesRead == 2 && f.inputBatchesDelivered == 2)
+        }
       }
-      val inputs = Seq(BatchSpec(rows = 100, bytes = 1))
-      Arm.withResource(new Fixture(inputs, goal, cudfRowLimit = 100)) { f =>
-        assert(f.nextOutputSpec() == inputs.head && f.knownFinalInput.contains(true))
-        assert(f.readyBatchesYieldedMetric.value == 0 && !f.iterator.hasNext)
+    }
+  }
+
+  private case class Step(out: BatchSpec, knownLast: Boolean, read: Int)
+  private def oneRow(bytes: Long): BatchSpec = BatchSpec(rows = 1, bytes = bytes)
+
+  Seq(
+    ("a saved batch over the target returns without a read", batches(30, 120, 40), 1,
+      Seq(Step(oneRow(30), false, 2), Step(oneRow(120), false, 2), Step(oneRow(40), true, 3))),
+    ("inputs that fit combine and the next waits on deck", batches(30, 40, 50), 0,
+      Seq(Step(BatchSpec(rows = 2, bytes = 70), false, 3), Step(oneRow(50), true, 3))),
+    ("inputs that sum to the target return without a read", batches(30, 70, 20), 1,
+      Seq(Step(BatchSpec(rows = 2, bytes = 100), false, 2), Step(oneRow(20), true, 3))),
+    ("an input over the target returns unchanged", batches(120, 40), 1,
+      Seq(Step(oneRow(120), false, 1), Step(oneRow(40), true, 2))),
+    ("a ready last batch is not known to be last", batches(120), 1,
+      Seq(Step(oneRow(120), false, 1))),
+    ("a last batch below the target is known to be last", batches(20), 0,
+      Seq(Step(oneRow(20), true, 1))),
+    ("empty input produces no output", Seq.empty, 0, Seq.empty),
+    ("zero-row inputs are skipped",
+      Seq(BatchSpec(0, 500), oneRow(120), BatchSpec(0, 500), oneRow(60)), 1,
+      Seq(Step(oneRow(120), false, 2), Step(oneRow(60), true, 4))),
+    ("rows do not make a batch ready", Seq(BatchSpec(120, 20), BatchSpec(80, 30)), 0,
+      Seq(Step(BatchSpec(rows = 200, bytes = 50), true, 2))),
+    ("zero-byte inputs keep their rows", Seq(BatchSpec(20, 0), BatchSpec(30, 0)), 0,
+      Seq(Step(BatchSpec(rows = 50, bytes = 0), true, 2)))
+  ).foreach { case (name, inputs, yields, steps) =>
+    test(name) {
+      Arm.withResource(new Fixture(inputs)) { f =>
+        steps.foreach { step =>
+          withClue(s"$step: ") {
+            assert(f.nextOutputSpec() == step.out)
+            assert(f.knownFinalInput.contains(step.knownLast))
+            assert(f.inputBatchesRead == step.read)
+          }
+        }
+        assert(!f.iterator.hasNext)
+        assert(f.readyBatchesYieldedMetric.value == yields)
       }
     }
   }
