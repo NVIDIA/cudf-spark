@@ -97,7 +97,8 @@ class RapidsCoalesceShufflePartitionsSuite
       enableIOEncryption: Boolean = false)(f: SparkSession => Unit): Unit = {
     // The upstream suite creates a fresh session for each set of AQE parameters.
     val sparkConf =
-      RapidsSQLTestsBaseTrait.nativeSparkConf(new SparkConf(false), warehouse)
+      RapidsSQLTestsBaseTrait.nativeSparkConf(new SparkConf(false), warehouse,
+        strictGpu = suiteSettings.strictGpuValidation)
         .setMaster("local[*]")
         .setAppName("test")
         .set(UI_ENABLED, false)
@@ -140,7 +141,7 @@ class RapidsCoalesceShufflePartitionsSuite
 
   private def checkCpuAndGpu(spark: SparkSession, expectedRows: Seq[Row])(query: => DataFrame)(
       checkPlan: (SparkPlan, Boolean) => Unit): Unit = {
-    val enabled = spark.conf.get(RapidsConf.SQL_ENABLED.key)
+    val enabled = RapidsConf.SQL_ENABLED.get(spark.sessionState.conf)
     try {
       spark.conf.set(RapidsConf.SQL_ENABLED.key, false)
       val cpuDf = query

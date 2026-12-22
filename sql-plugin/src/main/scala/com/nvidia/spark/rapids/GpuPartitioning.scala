@@ -30,16 +30,21 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-trait GpuPartitioning extends Partitioning {
+// GpuSinglePartitioner needs this trait to be Serializable, to keep the driver's batch sizes and
+// d2hCopyTime on a map task. Those fields live in GpuSinglePartitioningBase, which is Serializable
+// only through this trait. If the trait were not Serializable, deserialization would rerun that
+// class's constructor, which reads the batch sizes from the task's conf and resets d2hCopyTime.
+// The plugin's other partitioners are Serializable whether or not this trait is.
+trait GpuPartitioning extends Partitioning with Serializable {
   private[this] val (
     maxCpuBatchSize, maxCompressionBatchSize, _useGPUShuffle,
         _useKudoGPUSlicing, _useMultiThreadedShuffle) = {
-    val rapidsConf = new RapidsConf(SQLConf.get)
-    (rapidsConf.shuffleParitioningMaxCpuBatchSize,
-      rapidsConf.shuffleCompressionMaxBatchMemory,
-      GpuShuffleEnv.useGPUShuffle(rapidsConf),
-      rapidsConf.shuffleKudoGpuSerializerEnabled,
-      GpuShuffleEnv.useMultiThreadedShuffle(rapidsConf))
+    val sqlConf = SQLConf.get
+    (RapidsConf.SHUFFLE_PARTITIONING_MAX_CPU_BATCH_SIZE.get(sqlConf),
+      RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(sqlConf),
+      GpuShuffleEnv.useGPUShuffle(sqlConf),
+      RapidsConf.isShuffleKudoGpuSerializerEnabled(sqlConf),
+      GpuShuffleEnv.useMultiThreadedShuffle(sqlConf))
   }
 
   // Lift once GPU shuffle supports long (64-bit) serialized-slice offsets.
@@ -221,7 +226,7 @@ trait GpuPartitioning extends Partitioning {
           require(data.getLength <= maxGpuSerializedSliceBytes,
             s"GPU-serialized shuffle batch is ${data.getLength} bytes, exceeding the " +
             s"$maxGpuSerializedSliceBytes-byte (2GB) limit addressable by the Int " +
-            s"serialized-slice offsets; reduce spark.rapids.sql.batchSizeBytes")
+            s"serialized-slice offsets; reduce spark.cudf.sql.batchSizeBytes")
           NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, d2hCopyTime) {
             closeOnExcept(HostMemoryBuffer.allocate(data.getLength)) { dataHost =>
               closeOnExcept(HostMemoryBuffer.allocate(offsets.getLength)) { offsetsHost =>

@@ -64,12 +64,16 @@ _hive_array_gens = [ArrayGen(sub_gen) for sub_gen in _hive_basic_gens] + [
     ArrayGen(ArrayGen(string_gen, max_length=10), max_length=10),
     ArrayGen(StructGen([['child0', byte_gen], ['child1', string_gen], ['child2', float_gen]]))]
 
+_hive_date_gen = lambda nullable=True: DateGen(start=date(1590, 1, 1), nullable=nullable)
+
 _hive_map_gens = [simple_string_to_string_map_gen] + [MapGen(f(nullable=False), f()) for f in [
     BooleanGen, ByteGen, ShortGen, IntegerGen, LongGen, FloatGen, DoubleGen,
     lambda nullable=True: _restricted_timestamp(nullable=nullable),
-    lambda nullable=True: DateGen(start=date(1590, 1, 1), nullable=nullable),
     lambda nullable=True: DecimalGen(precision=19, scale=1, nullable=nullable),
-    lambda nullable=True: DecimalGen(precision=36, scale=5, nullable=nullable)]]
+    lambda nullable=True: DecimalGen(precision=36, scale=5, nullable=nullable)]] + [
+    # Spark's Hive SerDe writer collapses MAP<DATE, ...> keys (see
+    # https://github.com/NVIDIA/cudf-spark/issues/17283), so keep DATE as a value only.
+    MapGen(IntegerGen(nullable=False), _hive_date_gen())]
 
 _hive_write_gens = [_hive_basic_gens, _hive_struct_gens, _hive_array_gens, _hive_map_gens]
 

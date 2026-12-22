@@ -36,14 +36,6 @@ import org.apache.spark.sql.rapids._
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-class CudfCount(override val dataType: DataType) extends CudfAggregate {
-  override val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => cudf.Scalar.fromInt((col.getRowCount - col.getNullCount).toInt)
-  override lazy val groupByAggregate: GroupByAggregation =
-    GroupByAggregation.count(NullPolicy.EXCLUDE)
-  override val name: String = "CudfCount"
-}
-
 class CudfSum(override val dataType: DataType) extends CudfAggregate {
   @transient lazy val rapidsSumType: DType = GpuColumnVector.getNonNestedRapidsType(dataType)
 
@@ -54,57 +46,6 @@ class CudfSum(override val dataType: DataType) extends CudfAggregate {
     GroupByAggregation.sum()
 
   override val name: String = "CudfSum"
-}
-
-class CudfMax(override val dataType: DataType) extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.max
-  override lazy val groupByAggregate: GroupByAggregation =
-    GroupByAggregation.max()
-  override val name: String = "CudfMax"
-}
-
-/**
- * Check if there is a `true` value in a boolean column.
- * The CUDF any aggregation does not work for reductions or group by aggregations
- * so we use Max as a workaround for this.
- */
-object CudfAny {
-  def apply(): CudfAggregate = new CudfMax(BooleanType)
-}
-
-class CudfMin(override val dataType: DataType) extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.min
-  override lazy val groupByAggregate: GroupByAggregation =
-    GroupByAggregation.min()
-  override val name: String = "CudfMin"
-}
-
-/**
- * Check if all values in a boolean column are trues.
- * The CUDF all aggregation does not work for reductions or group by aggregations
- * so we use Min as a workaround for this.
- */
-object CudfAll {
-  def apply(): CudfAggregate = new CudfMin(BooleanType)
-}
-
-class CudfCollectList(override val dataType: DataType, nullPolicy: NullPolicy)
-    extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.reduce(ReductionAggregation.collectList(nullPolicy), DType.LIST)
-  override lazy val groupByAggregate: GroupByAggregation =
-    GroupByAggregation.collectList(nullPolicy)
-  override val name: String = "CudfCollectList"
-}
-
-class CudfMergeLists(override val dataType: DataType) extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.reduce(ReductionAggregation.mergeLists(), DType.LIST)
-  override lazy val groupByAggregate: GroupByAggregation =
-    GroupByAggregation.mergeLists()
-  override val name: String = "CudfMergeLists"
 }
 
 /**
@@ -177,36 +118,6 @@ class CudfMergeSets(override val dataType: DataType) extends CudfAggregate {
       GroupByAggregation.mergeSets(NullEquality.EQUAL, NaNEquality.ALL_EQUAL)
   }
   override val name: String = "CudfMergeSets"
-}
-
-class CudfNthLikeAggregate(opName: String, override val dataType: DataType, offset: Int,
-    includeNulls: NullPolicy) extends CudfAggregate {
-
-  override val name = includeNulls match {
-    case NullPolicy.INCLUDE => opName + "IncludeNulls"
-    case NullPolicy.EXCLUDE => opName + "ExcludeNulls"
-  }
-
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.reduce(ReductionAggregation.nth(offset, includeNulls))
-
-  override lazy val groupByAggregate: GroupByAggregation = {
-    GroupByAggregation.nth(offset, includeNulls)
-  }
-}
-
-object CudfNthLikeAggregate {
-  def newFirstExcludeNulls(dataType: DataType): CudfAggregate =
-    new CudfNthLikeAggregate("CudfFirst", dataType, 0, NullPolicy.EXCLUDE)
-
-  def newFirstIncludeNulls(dataType: DataType): CudfAggregate =
-    new CudfNthLikeAggregate("CudfFirst", dataType, 0, NullPolicy.INCLUDE)
-
-  def newLastExcludeNulls(dataType: DataType): CudfAggregate =
-    new CudfNthLikeAggregate("CudfLast", dataType, -1, NullPolicy.EXCLUDE)
-
-  def newLastIncludeNulls(dataType: DataType): CudfAggregate =
-    new CudfNthLikeAggregate("CudfLast", dataType, -1, NullPolicy.INCLUDE)
 }
 
 /**
@@ -774,7 +685,6 @@ case class GpuAssembleSumChunks(
   override def children: Seq[Expression] = chunkAttrs ++ extOverflow
 }
 
-
 /**
  * All decimal processing in Spark has overflow detection as a part of it. Either it replaces
  * the value with a null in non-ANSI mode, or it throws an exception in ANSI mode. Spark will also
@@ -1055,9 +965,19 @@ abstract class GpuSum(
     }
   }
 
+  override def windowOutput(result: ColumnVector, isRunningBatched: Boolean): ColumnVector = {
+    // A batch-local prefix may exceed the result bounds even when the full prefix is valid.
+    // The running fixer must add the previous batch's sum before checking bounds or casting.
+    if (isRunningBatched) {
+      result.incRefCount()
+    } else {
+      windowOutput(result)
+    }
+  }
+
   // RUNNING WINDOW
   override def newFixer(): BatchedRunningWindowFixer =
-    new SumBinaryFixer(resultType, failOnErrorOverride)
+    new SumBinaryFixer(resultType, failOnErrorOverride, internalSumForWindowDataType)
 
   override def groupByScanInputProjection(isRunningBatched: Boolean): Seq[Expression] =
     windowInputProjection
@@ -1072,13 +992,8 @@ abstract class GpuSum(
   override def scanAggregation(isRunningBatched: Boolean): Seq[AggAndReplace[ScanAggregation]] =
     Seq(AggAndReplace(ScanAggregation.sum(), Some(ReplacePolicy.PRECEDING)))
 
-  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector = {
-    if (internalSumForWindowDataType != resultType) {
-      GpuCast.doCast(cols.head, internalSumForWindowDataType, resultType, castOptions)
-    } else {
-      cols.head.incRefCount()
-    }
-  }
+  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector =
+    windowOutput(cols.head, isRunningBatched)
 }
 
 /** Sum aggregation for non-decimal types */
@@ -1226,17 +1141,6 @@ abstract class GpuDecimalSum(
   override def windowOutput(result: ColumnVector): ColumnVector = {
     // Check for overflow
     GpuCast.checkNFixDecimalBounds(result, dt, failOnErrorOverride)
-  }
-
-  override def scanCombine(isRunningBatched: Boolean, cols: Seq[ColumnVector]): ColumnVector = {
-    // We do bounds checks if we are not going to use the running fixer and it is decimal
-    // The fixer will do the bounds checks for us on the actual final values.
-    if (!isRunningBatched) {
-      // Check for overflow
-      GpuCast.checkNFixDecimalBounds(cols.head, dt, failOnErrorOverride)
-    } else {
-      super.scanCombine(isRunningBatched, cols)
-    }
   }
 }
 
@@ -1777,7 +1681,8 @@ case class GpuFirst(child: Expression, ignoreNulls: Boolean)
   override def children: Seq[Expression] = child :: Nil
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
-  override def toString: String = s"gpufirst($child)${if (ignoreNulls) " ignore nulls"}"
+  override def toString: String =
+    s"gpufirst($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
@@ -1834,7 +1739,8 @@ case class GpuLast(child: Expression, ignoreNulls: Boolean)
   override def children: Seq[Expression] = child :: Nil
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
-  override def toString: String = s"gpulast($child)${if (ignoreNulls) " ignore nulls"}"
+  override def toString: String =
+    s"gpulast($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
@@ -1870,7 +1776,7 @@ case class GpuNthValue(child: Expression, offset: Expression, ignoreNulls: Boole
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
   override def toString: String = s"gpu_nth_value($child, $offset)" +
-      s"${if (ignoreNulls) " ignore nulls"}"
+      s"${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
@@ -2325,11 +2231,6 @@ case class GpuReplaceNullmask(
   }
 }
 
-object CudfMaxMinBy {
-  val KEY_ORDERING: String = "_key_ordering"
-  val KEY_VALUE: String = "_key_value"
-}
-
 abstract class CudfMaxMinByAggregate(
     orderingType: DataType,
     valueType: DataType) extends CudfAggregate {
@@ -2433,27 +2334,6 @@ case class GpuMinBy(valueExpr: Expression, orderingExpr: Expression)
 
   override protected lazy val cudfMaxMinByAggregate: CudfAggregate =
     new CudfMinBy(valueExpr.dataType, orderingExpr.dataType)
-}
-
-class CudfBitAndAgg(override val dataType: DataType) extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.reduce(ReductionAggregation.bitAnd())
-  override lazy val groupByAggregate: GroupByAggregation = GroupByAggregation.bitAnd()
-  override val name: String = "CudfBitAndAgg"
-}
-
-class CudfBitOrAgg(override val dataType: DataType) extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.reduce(ReductionAggregation.bitOr())
-  override lazy val groupByAggregate: GroupByAggregation = GroupByAggregation.bitOr()
-  override val name: String = "CudfBitOrAgg"
-}
-
-class CudfBitXorAgg(override val dataType: DataType) extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.reduce(ReductionAggregation.bitXor())
-  override lazy val groupByAggregate: GroupByAggregation = GroupByAggregation.bitXor()
-  override val name: String = "CudfBitXorAgg"
 }
 
 abstract class GpuBitAggregate(child: Expression) extends GpuAggregateFunction with Serializable {

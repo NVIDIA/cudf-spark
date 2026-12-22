@@ -28,6 +28,7 @@ import scala.collection.mutable
 import scala.collection.mutable.{ArrayBuffer, HashMap, HashSet, Queue}
 import scala.util.{Failure, Success}
 
+import com.nvidia.spark.rapids.Arm.closeOnExcept
 import org.roaringbitmap.RoaringBitmap
 
 import org.apache.spark.{MapOutputTracker, SparkEnv, TaskContext}
@@ -785,7 +786,7 @@ final class RapidsShuffleBlockFetcherIterator(
           if (isNetworkReqDone) {
             reqsInFlight -= 1
             resetNettyOOMFlagIfPossible(maxReqSizeShuffleToMem)
-            logDebug("Number of requests in flight " + reqsInFlight)
+            logDebug(RapidsShuffleBlockFetcherIterator.REQUESTS_IN_FLIGHT_PREFIX + reqsInFlight)
           }
 
           if (buf.size == 0) {
@@ -921,7 +922,7 @@ final class RapidsShuffleBlockFetcherIterator(
             numBlocksInFlightPerAddress(address) - request.blocks.size
           bytesInFlight -= request.size
           reqsInFlight -= 1
-          logDebug("Number of requests in flight " + reqsInFlight)
+          logDebug(RapidsShuffleBlockFetcherIterator.REQUESTS_IN_FLIGHT_PREFIX + reqsInFlight)
           val defReqQueue =
             deferredFetchRequests.getOrElseUpdate(address, new Queue[FetchRequest]())
           defReqQueue.enqueue(request)
@@ -941,7 +942,7 @@ final class RapidsShuffleBlockFetcherIterator(
           }
           if (isNetworkReqDone) {
             reqsInFlight -= 1
-            logDebug("Number of requests in flight " + reqsInFlight)
+            logDebug(RapidsShuffleBlockFetcherIterator.REQUESTS_IN_FLIGHT_PREFIX + reqsInFlight)
           }
           pushBasedFetchHelper.initiateFallbackFetchForPushMergedBlock(blockId, address)
           // Set result to null to trigger another iteration of the while loop to get either
@@ -1285,23 +1286,26 @@ private class RapidsBufferReleasingInputStream(
     private val isNetworkReqDone: Boolean,
     private val checkedInOpt: Option[CheckedInputStream])
   extends InputStream {
-  private[this] var closed = false
+  private[this] val closed = new AtomicBoolean(false)
 
   override def read(): Int =
     tryOrFetchFailedException(delegate.read())
 
   override def close(): Unit = {
-    if (!closed) {
+    if (closed.compareAndSet(false, true)) {
       try {
-        delegate.close()
-        currentResult.buf.release()
+        try {
+          delegate.close()
+        } finally {
+          // A failing codec close must not strand the fetched Netty buffer.
+          currentResult.buf.release()
+        }
       } finally {
         // Unset the flag when a remote request finished and free memory is fairly enough.
         if (isNetworkReqDone) {
           RapidsShuffleBlockFetcherIterator.
               resetNettyOOMFlagIfPossible(iterator.maxReqSizeShuffleToMem)
         }
-        closed = true
       }
     }
   }
@@ -1373,6 +1377,7 @@ private class RapidsShuffleFetchCompletionListener(var data: RapidsShuffleBlockF
 }
 
 object RapidsShuffleBlockFetcherIterator {
+  private final val REQUESTS_IN_FLIGHT_PREFIX = "Number of requests in flight "
 
   /**
    * A flag which indicates whether the Netty OOM error has raised during shuffle.
@@ -1616,14 +1621,24 @@ object RapidsShuffleBlockFetcherIterator {
       blocksByAddress: Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])],
       serializerManager: SerializerManager,
       readMetrics: ShuffleReadMetricsReporter,
-      fetchContinuousBlocksInBatch: Boolean): RapidsShuffleBlockFetcherIterator = {
+      fetchContinuousBlocksInBatch: Boolean,
+      prepareCodecInput: Option[InputStream => InputStream] = None):
+      RapidsShuffleBlockFetcherIterator = {
     new RapidsShuffleBlockFetcherIterator(
       context,
       blockManager.blockStoreClient,
       blockManager,
       sparkEnv.mapOutputTracker,
       blocksByAddress,
-      serializerManager.wrapStream,
+      (blockId, in) => prepareCodecInput match {
+        case Some(prepare) =>
+          // Keep IV/header/codec-open failures in the existing task-thread refetch path.
+          val decrypted = serializerManager.wrapForEncryption(in)
+          closeOnExcept(prepare(decrypted)) { prepared =>
+            serializerManager.wrapForCompression(blockId, prepared)
+          }
+        case None => serializerManager.wrapStream(blockId, in)
+      },
       // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
       sparkEnv.conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024, // 48mb default per task
       sparkEnv.conf.get(config.REDUCER_MAX_REQS_IN_FLIGHT), //Int.MaxValue by default
