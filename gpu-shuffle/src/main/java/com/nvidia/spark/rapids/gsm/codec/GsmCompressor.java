@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  * {@code HostMemoryBuffer} scratch (outside MaxDirectMemorySize, so no System.gc() via
  * java.nio.Bits). The scratch is reused per thread and grown up to {@code scratchRetainCap}.
  * Larger inputs get a transient buffer so one oversized partition cannot pin a huge scratch.
+ * The compressor owns its codec and closes it in {@code #close}.
  */
 public final class GsmCompressor implements AutoCloseable {
 
@@ -39,7 +40,8 @@ public final class GsmCompressor implements AutoCloseable {
         new ConcurrentLinkedQueue<>();
 
     /**
-     * @param codec the codec Spark's reader expects ({@code GsmCodec#fromConf})
+     * @param codec the codec Spark's reader expects ({@code GsmCodec#fromConf}); the compressor
+     *     takes ownership and closes it in {@code #close}
      * @param ipcCompressFrameBytes the retained scratch holds the compressed bound of this size
      */
     public GsmCompressor(GsmCodec codec, long ipcCompressFrameBytes) {
@@ -97,12 +99,19 @@ public final class GsmCompressor implements AutoCloseable {
         return total;
     }
 
-    /** Free every thread's retained scratch. Call only once no thread is compressing. */
+    /**
+     * Free every thread's retained scratch and close the codec. Call only once no thread is
+     * compressing. Idempotent.
+     */
     @Override
     public void close() {
-        HostMemoryBuffer b;
-        while ((b = allScratch.poll()) != null) {
-            try { b.close(); } catch (Throwable ignored) {}
+        try {
+            HostMemoryBuffer b;
+            while ((b = allScratch.poll()) != null) {
+                try { b.close(); } catch (Throwable ignored) {}
+            }
+        } finally {
+            codec.close();
         }
     }
 
