@@ -236,6 +236,15 @@ trait GpuExpression extends Expression {
     case _ => false
   }
 
+  /** Hooks for expressions and generators that can execute natively through `cudf_spark_lib`. */
+  def selfSupportsNative: Boolean = false
+  def nativeFallbackReason: Option[String] = None
+  def allowNativeTieredProjectCombine: Boolean = false
+  def nativeHasSideEffects: Boolean = hasSideEffects
+  def nativeColumnarEval(batch: ColumnarBatch): GpuColumnVector =
+    throw new IllegalStateException(s"Cannot evaluate ${getClass.getSimpleName} natively")
+  def convertToNative(): GpuExpression = GpuNativeExpression(this)
+
   /** Could evaluating this expression cause side-effects, such as throwing an exception? */
   def hasSideEffects: Boolean =
     children.exists {

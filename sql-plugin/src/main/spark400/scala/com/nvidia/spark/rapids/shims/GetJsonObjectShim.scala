@@ -78,6 +78,12 @@ object GetJsonObjectShim {
     }
   }
 
+  /**
+   * Native evaluation passes raw JSONPath strings to `cudf_spark_lib`, which needs to know
+   * whether SPARK-46761 allows `'?'` in quoted names (`$['?']` matches `"?"` in Spark 4.0+).
+   */
+  def allowQuotedQuestionMark: Boolean = true
+
   private[rapids] def parse(
       str: String,
       _conf: SparkConf): Option[List[PathInstruction]] = {

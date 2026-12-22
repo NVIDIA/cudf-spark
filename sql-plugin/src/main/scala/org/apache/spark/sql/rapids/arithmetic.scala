@@ -541,6 +541,15 @@ trait GpuDecimalMultiplyBase extends GpuExpression {
       regularMultiply(batch)
     }
   }
+
+  override def nativeFallbackReason: Option[String] = {
+    val (lhsS, rhsS, outS) = (lhsType.scale.toLong, rhsType.scale.toLong, dataType.scale.toLong)
+    val (diff, maxS) = (lhsS + rhsS - outS, DType.DECIMAL128_MAX_PRECISION)
+    val ok = Seq(lhsS, rhsS, outS).forall(math.abs(_) <= maxS) && diff >= 0 && diff <= maxS
+    if (ok) None else Some(s"decimal scales ($lhsS, $rhsS -> $outS) exceed native bounds")
+  }
+  override def selfSupportsNative: Boolean = nativeFallbackReason.isEmpty
+  override def nativeColumnarEval(batch: ColumnarBatch): GpuColumnVector = longMultiply(batch)
 }
 
 object GpuDivModLike {
@@ -680,6 +689,9 @@ case class GpuMultiply(
 
   override protected def astJitCompatible: Boolean =
     !failOnError && dataType.isInstanceOf[IntegralType]
+
+  override def selfSupportsNative: Boolean = true
+  override def nativeColumnarEval(batch: ColumnarBatch): GpuColumnVector = columnarEval(batch)
 
   private def multiplyOverflowError(msg: String): ArithmeticException = {
     RapidsErrorUtils.arithmeticOverflowError(msg, origin)

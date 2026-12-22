@@ -697,6 +697,9 @@ class RapidsConf(rawConf: Map[String, String]) {
 
   lazy val isNativeExpressionsEnabled: Boolean = get(ENABLE_NATIVE_EXPRESSIONS)
 
+  def isNativeExpressionEnabled(name: String): Boolean = isNativeExpressionsEnabled &&
+    lookup(ENABLE_NATIVE_EXPR_PREFIX + name).forall(toBoolean(_, ENABLE_NATIVE_EXPR_PREFIX + name))
+
   lazy val isExpandPreprojectEnabled: Boolean = get(ENABLE_EXPAND_PREPROJECT)
 
   lazy val isCoalesceAfterExpandEnabled: Boolean = get(ENABLE_COALESCE_AFTER_EXPAND)

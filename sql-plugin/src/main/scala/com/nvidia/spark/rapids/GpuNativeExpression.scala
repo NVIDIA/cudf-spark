@@ -18,25 +18,22 @@ package com.nvidia.spark.rapids
 
 import com.nvidia.spark.rapids.shims.{NullIntolerantShim, ShimUnaryExpression}
 
-import org.apache.spark.sql.rapids.GpuRoundBase
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 // Spark checks null intolerance recursively, including the wrapped expression and its children.
-case class GpuNativeExpression(child: GpuExpression, op: NativeExprOp)
+case class GpuNativeExpression(child: GpuExpression)
     extends ShimUnaryExpression with GpuExpression with NullIntolerantShim {
   override def dataType: DataType = child.dataType
   override def nullable: Boolean = child.nullable
   override def foldable: Boolean = child.foldable
   override def prettyName: String = s"native_${child.prettyName}"
   override def toString: String = s"NATIVE($child)"
-  override def hasSideEffects: Boolean = child match {
-    case rnd: GpuRoundBase => rnd.ansiEnabled || rnd.hasSideEffects
-    case _ => child.hasSideEffects
-  }
-  override def disableTieredProjectCombine: Boolean = true
+  override def hasSideEffects: Boolean = child.nativeHasSideEffects
+  // All field extractions must share one native struct in the preceding tier.
+  override def disableTieredProjectCombine: Boolean = !child.allowNativeTieredProjectCombine
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = child match {
     case _: GpuBoundReference => child.columnarEval(batch)
-    case _ => op.eval(child, batch)
+    case _ => child.nativeColumnarEval(batch)
   }
 }

@@ -21,7 +21,24 @@ from data_gen import *
 from pyspark.sql.types import *
 from marks import *
 from spark_init_internal import spark_version
+import spark_session
 from spark_session import is_before_spark_400, is_databricks113_or_later, is_databricks_runtime
+
+_NATIVE_KEY = 'spark.cudf.sql.expression.native.enabled'
+_multi_cls = lambda n: 'GpuNativeExpression,GpuMultiGetJsonObject' if n else 'GpuGetJsonObject'
+
+@pytest.fixture(autouse=True, params=[False, True], ids=['native_off', 'native_on'])
+def native(request):
+    orig = spark_session._orig_conf
+    saved = {k: orig.pop(k) for k in (_NATIVE_KEY, 'spark.rapids.sql.expression.native.enabled') if k in orig}
+    orig[_NATIVE_KEY] = str(request.param).lower()
+    try:
+        spark_session.reset_spark_session_conf()
+        yield request.param
+    finally:
+        orig.pop(_NATIVE_KEY, None)
+        orig.update(saved)
+        spark_session.reset_spark_session_conf()
 
 def mk_json_str_gen(pattern):
     return StringGen(pattern).with_special_case('').with_special_pattern('.{0,10}')
@@ -124,17 +141,20 @@ def test_get_json_object_normalize_non_string_output():
             f.col('jsonStr'),
             f.get_json_object('jsonStr', '$')))
 
-def test_get_json_object_quoted_question():
+def test_get_json_object_quoted_question(native):
     schema = StructType([StructField("jsonStr", StringType())])
     data = [[r'{"?":"QUESTION"}']]
 
-    assert_cpu_and_gpu_are_equal_collect_with_capture(
-        lambda spark: spark.createDataFrame(data,schema=schema).select(
-            f.get_json_object('jsonStr',r'''$['?']''').alias('question')),
-        exist_classes='GpuGetJsonObject')
+    for use_native, conf in [(native, {}), (not native, {_NATIVE_KEY: str(not native).lower()})]:
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            lambda spark: spark.createDataFrame(data,schema=schema).select(
+                f.get_json_object('jsonStr',r'''$['?']''').alias('question')),
+            conf=conf,
+            exist_classes='GpuNativeExpression,GpuGetJsonObject' if use_native else 'GpuGetJsonObject',
+            non_exist_classes='GpuCpuBridgeExpression' + ('' if use_native else ',GpuNativeExpression'))
 
 
-def test_multi_get_json_object_quoted_question():
+def test_multi_get_json_object_quoted_question(native):
     schema = StructType([StructField("jsonStr", StringType())])
     data = [[r'{"?":"QUESTION","a?b":"EMBEDDED","outer":{"?":"NESTED"}}']]
 
@@ -143,10 +163,11 @@ def test_multi_get_json_object_quoted_question():
             f.get_json_object('jsonStr',r'''$['?']''').alias('question'),
             f.get_json_object('jsonStr',r'''$['a?b']''').alias('embedded'),
             f.get_json_object('jsonStr',r'''$.outer['?']''').alias('nested')),
-        exist_classes='GpuProjectExec,GpuGetJsonObject')
+        exist_classes='GpuProjectExec,' + _multi_cls(native),
+        non_exist_classes='GpuCpuBridgeExpression' + ('' if native else ',GpuNativeExpression'))
 
 
-def test_multi_get_json_object_all_invalid_paths():
+def test_multi_get_json_object_all_invalid_paths(native):
     schema = StructType([StructField("jsonStr", StringType())])
     data = [['{"a":"A"}']]
 
@@ -155,7 +176,8 @@ def test_multi_get_json_object_all_invalid_paths():
             'get_json_object(jsonStr, CAST(NULL AS STRING)) AS null_path',
             'get_json_object(jsonStr, "$[") AS malformed_path',
             'get_json_object(jsonStr, "not_a_path") AS missing_root'),
-        exist_classes='GpuProjectExec,GpuGetJsonObject')
+        exist_classes='GpuProjectExec,' + _multi_cls(native),
+        non_exist_classes='GpuCpuBridgeExpression' + ('' if native else ',GpuNativeExpression'))
 
 
 def test_get_json_object_escaped_string_data():
@@ -679,7 +701,7 @@ def test_get_json_object_malformed_utf8_outgrows_input_row():
 
 @pytest.mark.skipif(is_databricks_runtime(),
                     reason=_DATABRICKS_MALFORMED_UTF8_SKIP_REASON)
-def test_multi_get_json_object_malformed_utf8_matches_cpu():
+def test_multi_get_json_object_malformed_utf8_matches_cpu(native):
     """Several calls on malformed UTF-8 documents let the plugin fold them into one combined
     multi-path request, so the batched multi-path evaluator replaces the bytes consistently
     across the requested paths. The padded rows are put in one partition and combine with the four
@@ -701,7 +723,7 @@ def test_multi_get_json_object_malformed_utf8_matches_cpu():
             f.hex(f.get_json_object('jsonStr', '$.b')),
             f.hex(f.get_json_object('jsonStr', '$.c')),
             f.hex(f.get_json_object('jsonStr', '$.d'))),
-        exist_classes='GpuGetJsonObject')
+        exist_classes=_multi_cls(native))
 
 # get_json_object path-evaluation and JSON-validation cases, under the same capture guard as above.
 
@@ -834,12 +856,12 @@ def test_get_json_object_truncated_after_separator():
             f.get_json_object('jsonStr', '$[0]')),
         exist_classes='GpuGetJsonObject', conf=_NO_COMBINE_CONF)
 
-def test_multi_get_json_object_edge_cases_match_cpu():
+def test_multi_get_json_object_edge_cases_match_cpu(native):
     """Several calls on one column let the plugin fold them into its combined kernel, which is a
-    second code path no other test in this file drives. That fold cannot be asserted directly: it
+    second code path no other test in this file drives. Without native routing that fold
     happens when the project list is bound for execution, so the combined expression never reaches
     the plan tree a capture assertion walks. Leaving the combine conf at its default is what
-    selects it, and naming GpuGetJsonObject still fails this test if the paths fall back to CPU.
+    selects it, and _multi_cls(native) still fails this test if the paths fall back to CPU.
 
     The corpus is one row per divergence class this PR set fixes, limited to documents a Python
     string can hold -- malformed UTF-8 needs the binary path above. Each row is queried with a
@@ -862,4 +884,4 @@ def test_multi_get_json_object_edge_cases_match_cpu():
             f.get_json_object('jsonStr', '$.a.b'),
             f.get_json_object('jsonStr', '$.a[*][*]'),
             f.get_json_object('jsonStr', '$[*][1]')),
-        exist_classes='GpuGetJsonObject')
+        exist_classes=_multi_cls(native))

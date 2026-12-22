@@ -91,6 +91,8 @@ class GetJsonObjectLargeIndexSuite extends SparkQueryCompareTestSuite {
       "$[9223372036854775807]" -> None))
   }
 
+  protected def combinedClass: String = "GpuGetJsonObject"
+
   private def combinedProjectConf: SparkConf = new SparkConf()
     .set(RapidsConf.ENABLE_TIERED_PROJECT.key, "true")
     .set(RapidsConf.ENABLE_COMBINED_EXPRESSIONS.key, "true")
@@ -162,7 +164,7 @@ class GetJsonObjectLargeIndexSuite extends SparkQueryCompareTestSuite {
       jsonDf,
       conf = combinedProjectConf,
       sort = true,
-      existClasses = "GpuGetJsonObject") { frame =>
+      existClasses = combinedClass) { frame =>
     frame.selectExpr(
       "get_json_object(j, '$[0]')",
       "get_json_object(j, '$[2147483648]')",
@@ -175,9 +177,15 @@ class GetJsonObjectLargeIndexSuite extends SparkQueryCompareTestSuite {
       jsonDf,
       conf = combinedProjectConf,
       sort = true,
-      existClasses = "GpuGetJsonObject") { frame =>
+      existClasses = combinedClass) { frame =>
     frame.selectExpr(
       "get_json_object(j, '$[2147483648]')",
       "get_json_object(j, '$[9223372036854775807]')")
   }
+}
+
+class NativeGetJsonObjectLargeIndexSuite extends GetJsonObjectLargeIndexSuite {
+  override def withGpuSparkSession[U](f: SparkSession => U, conf: SparkConf = new SparkConf()): U =
+    super.withGpuSparkSession(f, conf.clone().set(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key, "true"))
+  override protected def combinedClass: String = "GpuNativeExpression,GpuMultiGetJsonObject"
 }

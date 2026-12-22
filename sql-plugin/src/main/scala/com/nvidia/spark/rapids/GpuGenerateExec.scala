@@ -90,7 +90,8 @@ class GpuGenerateExecSparkPlanMeta(
         getExpandExecForStack(stackMeta)
       case genMeta =>
         GpuGenerateExec(
-          genMeta.convertToGpu().asInstanceOf[GpuGenerator],
+          GpuNativeExpressionPlanner.wrapGenerator(
+            genMeta.convertToGpu().asInstanceOf[GpuGenerator], conf),
           gen.requiredChildOutput,
           gen.outer,
           gen.generatorOutput,

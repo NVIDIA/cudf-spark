@@ -129,8 +129,8 @@ class GpuGetJsonObjectMeta(
 }
 
 case class GpuMultiGetJsonObject(json: Expression,
-                                 paths: Seq[Option[List[PathInstruction]]],
-                                 output: StructType)(targetBatchSize: Long)
+                                 rawPaths: Seq[String],
+                                 output: StructType)(val targetBatchSize: Long)
   extends GpuExpression with ShimExpression {
 
   override def otherCopyArgs: Seq[AnyRef] =
@@ -142,6 +142,20 @@ case class GpuMultiGetJsonObject(json: Expression,
   override def nullable: Boolean = false
 
   override def prettyName: String = "multi_get_json_object"
+
+  override def selfSupportsNative: Boolean = true
+  override def allowNativeTieredProjectCombine: Boolean = true
+  override def nativeColumnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    val arr = rawPaths.toArray
+    val struct = withResource(withResource(json.columnarEval(batch)) { input =>
+      JSONUtils.getJsonObjectMultiplePaths(input.getBase, arr,
+        4 * targetBatchSize, -1, GetJsonObjectShim.allowQuotedQuestionMark)
+    })(t => ColumnVector.makeStruct(batch.numRows(), arr.indices.map(t.getColumn): _*))
+    closeOnExcept(struct)(GpuColumnVector.from(_, dataType))
+  }
+
+  lazy val paths: Seq[Option[List[PathInstruction]]] =
+    rawPaths.map(p => GpuGetJsonObject.pathForJni(GpuGetJsonObject.parseJsonPath(p)))
 
   lazy private val jniInstructions = paths.map { p =>
     p.map(JsonPathParser.convertToJniObject)
@@ -253,15 +267,9 @@ class GetJsonObjectCombiner(private val exp: GpuGetJsonObject) extends GpuExpres
         (id, k.e)
     }.sortBy(_._1).map {
       case (id, e: GpuGetJsonObject) =>
-        val parsedPath = extractLit(e.path).flatMap { s =>
-          import GpuGetJsonObject._
-          val str = s.value match {
-            case u: UTF8String => u.toString
-            case _ => null.asInstanceOf[String]
-          }
-          pathForJni(parseJsonPath(str))
-        }
-        (StructField(fieldName(id), e.dataType, e.nullable), parsedPath)
+        // Keep original spelling so native parsing preserves quotes and question marks.
+        val path = extractLit(e.path).flatMap(l => Option(l.value)).map(_.toString).getOrElse("")
+        (StructField(fieldName(id), e.dataType, e.nullable), path)
     }
     val dt = StructType(fieldsNPaths.map(_._1))
     val conf = SQLConf.get
@@ -378,6 +386,19 @@ case class GpuGetJsonObject(
   override def inputTypes: Seq[DataType] = Seq(StringType, StringType)
   override def nullable: Boolean = true
   override def prettyName: String = "get_json_object"
+
+  override def nativeFallbackReason: Option[String] =
+    savePathForVerify.map(_ => "savePathForVerify is enabled")
+  override def selfSupportsNative: Boolean = nativeFallbackReason.isEmpty
+  override def nativeColumnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    val raw = withResource(path.columnarEvalAny(batch).asInstanceOf[GpuScalar])(p =>
+      Option(p.getValue).map(_.toString))
+    withResource(json.columnarEval(batch)) { in =>
+      raw.fold(GpuColumnVector.fromNull(batch.numRows(), dataType))(r => closeOnExcept(
+        JSONUtils.getJsonObject(in.getBase, r, GetJsonObjectShim.allowQuotedQuestionMark))(
+        GpuColumnVector.from(_, dataType)))
+    }
+  }
 
   private var cachedInstructions:
       Option[Option[List[PathInstruction]]] = None
