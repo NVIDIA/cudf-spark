@@ -2429,17 +2429,10 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
         GpuShuffleEnv.reclaimBroadcastAndThen(shuffleId, isStopped) {
           catalog.reclaimShuffle(shuffleId, watermark, isStopped)
         }
-      def line = s"Reclaimed shuffle $shuffleId up to task $watermark from shuffle buffer " +
+      logDebug(s"Reclaimed shuffle $shuffleId up to task $watermark from shuffle buffer " +
         s"catalog: ${result.outcome}, ${result.buffers} buffers, ${result.bytes} bytes in " +
         s"${TimeUnit.NANOSECONDS.toMillis(result.elapsedNanos)} ms, and $builds cached " +
-        s"broadcast builds, $buildBytes bytes"
-      // every executor is asked to reclaim every shuffle, so most hold none of it, and one that
-      // only read it holds its builds alone
-      if (result.outcome == ShuffleReclaimOutcome.ABSENT && builds == 0) {
-        logDebug(line)
-      } else {
-        logInfo(line)
-      }
+        s"broadcast builds, $buildBytes bytes")
       result
     } else {
       ShuffleReclaimResult.absent(shuffleId, watermark)
