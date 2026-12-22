@@ -424,25 +424,24 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
     val dataLen = skt.header.getTotalDataLen
     val totalDevSize = headerSize.toLong + dataLen
     val offsetsBufSize = 16L
-    withResource(skt.makeKudoTable) { kudoTable =>
-      withResource(HostMemoryBuffer.allocate(offsetsBufSize + headerSize, false)) { metaHost =>
-        metaHost.setLong(0L, 0L)
-        metaHost.setLong(8L, totalDevSize)
-        skt.header.writeTo(metaHost, offsetsBufSize)
-        val dataDevBuf = DeviceMemoryBuffer.allocate(totalDevSize)
-        val devBuffers = closeOnExcept(dataDevBuf) { d =>
-          KudoBuffers(d, DeviceMemoryBuffer.allocate(offsetsBufSize))
-        }
-        withResource(devBuffers) { case KudoBuffers(dataDev, offsetsDev) =>
+    withResource(DeviceMemoryBuffer.allocate(totalDevSize)) { dataDev =>
+      withResource(DeviceMemoryBuffer.allocate(offsetsBufSize)) { offsetsDev =>
+        withResource(HostMemoryBuffer.allocate(offsetsBufSize + headerSize, false)) { metaHost =>
+          metaHost.setLong(0L, 0L)
+          metaHost.setLong(8L, totalDevSize)
+          skt.header.writeTo(metaHost, offsetsBufSize)
           offsetsDev.copyFromHostBuffer(0L, metaHost, 0L, offsetsBufSize)
           dataDev.copyFromHostBuffer(0L, metaHost, offsetsBufSize, headerSize)
-          if (dataLen > 0) {
+        }
+        // The copies are synchronous. Let the input spill during GPU assembly.
+        if (dataLen > 0) {
+          withResource(skt.makeKudoTable) { kudoTable =>
             dataDev.copyFromHostBuffer(headerSize, kudoTable.getBuffer, 0L, dataLen)
           }
-          withResource(KudoGpuSerializer.assembleFromDeviceRaw(
-              GpuColumnVector.from(dataTypes), dataDev, offsetsDev)) { table =>
-            GpuColumnVector.from(table, dataTypes)
-          }
+        }
+        withResource(KudoGpuSerializer.assembleFromDeviceRaw(
+            GpuColumnVector.from(dataTypes), dataDev, offsetsDev)) { table =>
+          GpuColumnVector.from(table, dataTypes)
         }
       }
     }
@@ -708,8 +707,8 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     inputRowsMetric: GpuMetric,
     readThrottlingMetric: GpuMetric,
     useAsync: Boolean = false,
-    prefetch: Boolean = true,
-    minSplitSize: Long = 10L * 1024 * 1024 // 10 MB default
+    minSplitSize: Long = 10L * 1024 * 1024, // 10 MB default
+    prefetch: Boolean = true
 ) extends CoalesceIteratorBase[T, CoalescedHostResult](
     iter, targetBatchByteSize, concatTimeMetric, inputBatchesMetric,
     inputRowsMetric, readThrottlingMetric, useAsync, minSplitSize) {
@@ -902,7 +901,7 @@ class KudoHostShuffleCoalesceIterator(
     )
   extends HostCoalesceIteratorBase[KudoSerializedTableColumn](iter,
     targetBatchSize, concatTimeMetric, inputBatchesMetric, inputRowsMetric,
-    readThrottlingMetric, readOption.useAsync, prefetch, minSplitSize) {
+    readThrottlingMetric, readOption.useAsync, minSplitSize, prefetch) {
 
   override protected val tableOperator = {
     val kudoSer = if (dataTypes.nonEmpty) {
