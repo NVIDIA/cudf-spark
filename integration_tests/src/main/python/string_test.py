@@ -161,6 +161,21 @@ def test_split_part_out_of_bounds():
         exist_classes='GpuElementAt')
 
 
+@allow_non_gpu('StringSplitSQL')
+def test_split_part_min_int_index():
+    # Spark 3.5.2 overflows abs(Int.MinValue) on the CPU, so check the GPU result directly.
+    def collect_gpu(spark):
+        rows = [('a,b,c', INT_MIN), ('a,b', -1), ('x', None), (None, INT_MIN)]
+        df = spark.createDataFrame(rows, 's STRING, n INT').coalesce(1).selectExpr(
+            f"split_part(s, ',', {INT_MIN})", "split_part(s, ',', n)")
+        result = df.collect()
+        spark._jvm.org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.assertContains(
+            df._jdf, 'GpuElementAt')
+        return result
+
+    assert with_gpu_session(collect_gpu) == [('', ''), ('', 'b'), ('', None), (None, None)]
+
+
 @pytest.mark.parametrize('data_gen,delim', [(mk_str_gen('([ABC]{0,3}_?){0,7}'), '_'),
     (mk_str_gen('([MNP_]{0,3}\\.?){0,5}'), '.'),
     (mk_str_gen('([123]{0,3}\\^?){0,5}'), '^'),
