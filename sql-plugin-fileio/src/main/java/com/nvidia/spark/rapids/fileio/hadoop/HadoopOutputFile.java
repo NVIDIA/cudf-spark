@@ -43,7 +43,7 @@ public class HadoopOutputFile implements RapidsOutputFile {
         return new HadoopOutputFile(filePath, fs);
     }
 
-    private HadoopOutputFile(Path filePath, FileSystem fs) {
+    protected HadoopOutputFile(Path filePath, FileSystem fs) {
         Objects.requireNonNull(filePath, "filePath can't be null");
         Objects.requireNonNull(fs, "FileSystem can't be null");
         this.filePath = filePath;
