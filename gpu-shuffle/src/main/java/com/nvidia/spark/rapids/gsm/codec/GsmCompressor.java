@@ -24,11 +24,19 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 /**
  * Compresses one partition with a {@code GsmCodec} into a per-thread cuDF
  * {@code HostMemoryBuffer} scratch (outside MaxDirectMemorySize, so no System.gc() via
- * java.nio.Bits). The scratch is reused per thread and grown up to {@code scratchRetainCap}.
- * Larger inputs get a transient buffer so one oversized partition cannot pin a huge scratch.
+ * java.nio.Bits). The scratch is reused per thread and grown up to {@code scratchRetainCap},
+ * the codec's compressed bound for an {@code ipcCompressFrameBytes} input. Larger inputs get a
+ * transient buffer so one oversized partition cannot pin a huge scratch.
  * The compressor owns its codec and closes it in {@code #close}.
  */
 public final class GsmCompressor implements AutoCloseable {
+
+    /**
+     * Smallest retained scratch. A thread whose first partitions are small would otherwise
+     * reallocate its scratch for each slightly larger one; this floor covers lz4's default
+     * 32 KiB block plus its header. Capped at {@code scratchRetainCap}.
+     */
+    static final int MIN_SCRATCH_BYTES = 64 * 1024;
 
     private final GsmCodec codec;
     private final int scratchRetainCap;
@@ -42,13 +50,23 @@ public final class GsmCompressor implements AutoCloseable {
     /**
      * @param codec the codec Spark's reader expects ({@code GsmCodec#fromConf}); the compressor
      *     takes ownership and closes it in {@code #close}
-     * @param ipcCompressFrameBytes the retained scratch holds the compressed bound of this size
+     * @param ipcCompressFrameBytes {@code spark.cudf.gsm.ipcCompressFrameBytes}: the retained
+     *     scratch holds {@code codec.maxCompressedLength} of this many bytes
+     * @throws IllegalArgumentException if {@code ipcCompressFrameBytes} is not in
+     *     [1, Integer.MAX_VALUE] or its compressed bound does not fit in an int; the caller
+     *     then still owns {@code codec}
      */
     public GsmCompressor(GsmCodec codec, long ipcCompressFrameBytes) {
+        if (ipcCompressFrameBytes < 1 || ipcCompressFrameBytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                "spark.cudf.gsm.ipcCompressFrameBytes must be in [1, " + Integer.MAX_VALUE
+                    + "], got " + ipcCompressFrameBytes);
+        }
         this.codec = codec;
-        long f = Math.max(1L, ipcCompressFrameBytes);
-        this.scratchRetainCap = (int) Math.min((long) Integer.MAX_VALUE - 64, f + f / 64L + 1024L);
+        this.scratchRetainCap = codec.maxCompressedLength((int) ipcCompressFrameBytes);
     }
+
+    int scratchRetainCap() { return scratchRetainCap; }
 
     @Override
     public String toString() {
@@ -74,7 +92,8 @@ public final class GsmCompressor implements AutoCloseable {
                     allScratch.remove(scratchBuf);
                     try { scratchBuf.close(); } catch (Throwable ignored) {}
                 }
-                scratchBuf = HostMemoryBuffer.allocate(Math.max(maxComp, 64 * 1024), false);
+                int size = Math.min(scratchRetainCap, Math.max(maxComp, MIN_SCRATCH_BYTES));
+                scratchBuf = HostMemoryBuffer.allocate(size, false);
                 allScratch.add(scratchBuf);
                 threadScratch.set(scratchBuf);
             }

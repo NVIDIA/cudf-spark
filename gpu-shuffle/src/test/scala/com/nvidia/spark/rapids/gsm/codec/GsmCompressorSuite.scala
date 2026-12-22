@@ -56,4 +56,66 @@ class GsmCompressorSuite extends AnyFunSuite {
     val e = intercept[IllegalStateException](zstd.compress(src, 0, 1024, dst, 0, dst.capacity()))
     assert(e.getMessage.contains("is closed"))
   }
+
+  private val Frame = 1 << 20
+
+  private def withCompressor[T](codec: GsmCodec, frame: Long)(f: GsmCompressor => T): T = {
+    val c = new GsmCompressor(codec, frame)
+    try f(c) finally c.close()
+  }
+
+  test("the retained scratch cap is the codec's compressed bound for the frame") {
+    for (codec <- Seq(new GsmNoneCodec, new GsmLz4Codec(32 * 1024), new GsmLz4Codec(64),
+        new GsmZstdCodec("1"))) {
+      val bound = codec.maxCompressedLength(Frame)
+      withCompressor(codec, Frame) { c => assert(c.scratchRetainCap() === bound, codec) }
+    }
+    // lz4 with 64-byte blocks: 21 header bytes per block, above the old f + f/64 + 1024.
+    withCompressor(new GsmLz4Codec(64), Frame) { c =>
+      assert(c.scratchRetainCap() > Frame + Frame / 64 + 1024)
+    }
+  }
+
+  test("a frame size outside [1, Int.MaxValue] or whose bound overflows an int is rejected") {
+    for (frame <- Seq(0L, -1L, Int.MaxValue.toLong + 1)) {
+      val codec = new GsmNoneCodec
+      val e = intercept[IllegalArgumentException](new GsmCompressor(codec, frame))
+      assert(e.getMessage.contains("spark.cudf.gsm.ipcCompressFrameBytes"), frame)
+      codec.close()
+    }
+    val lz4 = new GsmLz4Codec(32 * 1024)
+    intercept[IllegalArgumentException](new GsmCompressor(lz4, Int.MaxValue.toLong))
+    lz4.close()
+  }
+
+  private def direct(n: Int): ByteBuffer = {
+    val b = ByteBuffer.allocateDirect(n)
+    var i = 0
+    while (i < n) { b.put(i, (i % 251).toByte); i += 1 }
+    b
+  }
+
+  test("a partition up to the frame uses the retained scratch, a larger one does not") {
+    withCompressor(new GsmNoneCodec, Frame) { c =>
+      val small = c.compressToScratch(direct(100), 0, 100)
+      try assert(small.view.remaining() === 100) finally small.close()
+      assert(c.retainedScratchBytes() === GsmCompressor.MIN_SCRATCH_BYTES)
+
+      val full = c.compressToScratch(direct(Frame), 0, Frame)
+      try assert(full.view.remaining() === Frame) finally full.close()
+      assert(c.retainedScratchBytes() === c.scratchRetainCap())
+
+      val over = c.compressToScratch(direct(Frame + 1), 0, Frame + 1)
+      try assert(over.view.remaining() === Frame + 1) finally over.close()
+      assert(c.retainedScratchBytes() === c.scratchRetainCap())
+    }
+  }
+
+  test("the retained scratch never exceeds the cap, even below MIN_SCRATCH_BYTES") {
+    withCompressor(new GsmNoneCodec, 100L) { c =>
+      val s = c.compressToScratch(direct(10), 0, 10)
+      try assert(s.view.remaining() === 10) finally s.close()
+      assert(c.retainedScratchBytes() === 100L)
+    }
+  }
 }
