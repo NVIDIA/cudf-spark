@@ -20,6 +20,7 @@ import ai.rapids.cudf.HostMemoryBuffer;
 
 import java.nio.ByteBuffer;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.IntFunction;
 
 /**
  * Compresses one partition with a {@code GsmCodec} into a per-thread cuDF
@@ -39,6 +40,7 @@ public final class GsmCompressor implements AutoCloseable {
     static final int MIN_SCRATCH_BYTES = 64 * 1024;
 
     private final GsmCodec codec;
+    private final IntFunction<HostMemoryBuffer> allocate;
     private final int scratchRetainCap;
     private final ThreadLocal<HostMemoryBuffer> threadScratch = new ThreadLocal<>();
 
@@ -57,12 +59,19 @@ public final class GsmCompressor implements AutoCloseable {
      *     then still owns {@code codec}
      */
     public GsmCompressor(GsmCodec codec, long ipcCompressFrameBytes) {
+        this(codec, ipcCompressFrameBytes, n -> HostMemoryBuffer.allocate(n, false));
+    }
+
+    /** {@code allocate} supplies every scratch buffer; tests inject failures through it. */
+    GsmCompressor(GsmCodec codec, long ipcCompressFrameBytes,
+                  IntFunction<HostMemoryBuffer> allocate) {
         if (ipcCompressFrameBytes < 1 || ipcCompressFrameBytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException(
                 "spark.cudf.gsm.ipcCompressFrameBytes must be in [1, " + Integer.MAX_VALUE
                     + "], got " + ipcCompressFrameBytes);
         }
         this.codec = codec;
+        this.allocate = allocate;
         this.scratchRetainCap = codec.maxCompressedLength((int) ipcCompressFrameBytes);
     }
 
@@ -83,30 +92,53 @@ public final class GsmCompressor implements AutoCloseable {
             return new Scratch(ByteBuffer.allocate(0), null);
         }
         int maxComp = codec.maxCompressedLength(srcLen);
-        HostMemoryBuffer transientBuf = null;
-        HostMemoryBuffer scratchBuf;
         if (maxComp <= scratchRetainCap) {
-            scratchBuf = threadScratch.get();
-            if (scratchBuf == null || scratchBuf.getLength() < maxComp) {
-                if (scratchBuf != null) {
-                    allScratch.remove(scratchBuf);
-                    try { scratchBuf.close(); } catch (Throwable ignored) {}
-                }
-                int size = Math.min(scratchRetainCap, Math.max(maxComp, MIN_SCRATCH_BYTES));
-                scratchBuf = HostMemoryBuffer.allocate(size, false);
-                allScratch.add(scratchBuf);
-                threadScratch.set(scratchBuf);
-            }
-        } else {
-            scratchBuf = HostMemoryBuffer.allocate(maxComp, false);
-            transientBuf = scratchBuf;
+            return new Scratch(compressInto(retainedScratch(maxComp), src, srcOff, srcLen,
+                maxComp), null);
         }
-        ByteBuffer scratch = scratchBuf.asByteBuffer();
+        HostMemoryBuffer transientBuf = allocate.apply(maxComp);
+        try {
+            return new Scratch(compressInto(transientBuf, src, srcOff, srcLen, maxComp),
+                transientBuf);
+        } catch (Throwable t) {
+            // No Scratch reaches the caller, so nothing else can free the buffer.
+            try {
+                transientBuf.close();
+            } catch (Throwable c) {
+                t.addSuppressed(c);
+            }
+            throw t;
+        }
+    }
+
+    /** This thread's scratch, grown to at least {@code maxComp} bytes. */
+    private HostMemoryBuffer retainedScratch(int maxComp) {
+        HostMemoryBuffer scratchBuf = threadScratch.get();
+        if (scratchBuf != null && scratchBuf.getLength() >= maxComp) {
+            return scratchBuf;
+        }
+        if (scratchBuf != null) {
+            // Drop every reference before closing, so if the allocation below throws this thread
+            // has no scratch and the next call allocates one, instead of reusing a closed buffer.
+            threadScratch.remove();
+            allScratch.remove(scratchBuf);
+            scratchBuf.close();
+        }
+        int size = Math.min(scratchRetainCap, Math.max(maxComp, MIN_SCRATCH_BYTES));
+        scratchBuf = allocate.apply(size);
+        allScratch.add(scratchBuf);
+        threadScratch.set(scratchBuf);
+        return scratchBuf;
+    }
+
+    private ByteBuffer compressInto(HostMemoryBuffer buf, ByteBuffer src, int srcOff, int srcLen,
+                                    int maxComp) {
+        ByteBuffer scratch = buf.asByteBuffer();
         int written = codec.compress(src, srcOff, srcLen, scratch, 0, maxComp);
         ByteBuffer view = scratch.duplicate();
         view.position(0);
         view.limit(written);
-        return new Scratch(view, transientBuf);
+        return view;
     }
 
     /** Bytes of the retained per-thread scratch buffers. */
@@ -120,18 +152,40 @@ public final class GsmCompressor implements AutoCloseable {
 
     /**
      * Free every thread's retained scratch and close the codec. Call only once no thread is
-     * compressing. Idempotent.
+     * compressing. Idempotent. Every buffer and the codec are closed even if one close throws;
+     * the first failure is thrown with the others suppressed.
      */
     @Override
     public void close() {
-        try {
-            HostMemoryBuffer b;
-            while ((b = allScratch.poll()) != null) {
-                try { b.close(); } catch (Throwable ignored) {}
+        Throwable failure = null;
+        HostMemoryBuffer b;
+        while ((b = allScratch.poll()) != null) {
+            try {
+                b.close();
+            } catch (Throwable t) {
+                failure = addFailure(failure, t);
             }
-        } finally {
-            codec.close();
         }
+        try {
+            codec.close();
+        } catch (Throwable t) {
+            failure = addFailure(failure, t);
+        }
+        if (failure instanceof Error) {
+            throw (Error) failure;
+        }
+        if (failure != null) {
+            // HostMemoryBuffer.close and GsmCodec.close declare no checked exceptions.
+            throw (RuntimeException) failure;
+        }
+    }
+
+    private static Throwable addFailure(Throwable first, Throwable next) {
+        if (first == null) {
+            return next;
+        }
+        first.addSuppressed(next);
+        return first;
     }
 
     /** Compressed-bytes view plus the optional transient buffer that {@code #close()} frees. */
@@ -147,7 +201,7 @@ public final class GsmCompressor implements AutoCloseable {
         @Override
         public void close() {
             if (transientBuf != null) {
-                try { transientBuf.close(); } catch (Throwable ignored) {}
+                transientBuf.close();
             }
         }
     }

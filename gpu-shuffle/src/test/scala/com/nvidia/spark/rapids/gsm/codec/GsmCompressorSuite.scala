@@ -17,7 +17,12 @@
 package com.nvidia.spark.rapids.gsm.codec
 
 import java.nio.ByteBuffer
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.function.IntFunction
 
+import scala.collection.JavaConverters._
+
+import ai.rapids.cudf.{HostMemoryBuffer, MemoryBuffer}
 import org.scalatest.funsuite.AnyFunSuite
 
 /** GsmCompressor owns its codec: close() closes it. */
@@ -117,5 +122,101 @@ class GsmCompressorSuite extends AnyFunSuite {
       try assert(s.view.remaining() === 10) finally s.close()
       assert(c.retainedScratchBytes() === 100L)
     }
+  }
+
+  /** Allocates host buffers, records each and whether it was closed, and fails on demand. */
+  private class RecordingAllocator extends IntFunction[HostMemoryBuffer] {
+    val allocated = new ConcurrentLinkedQueue[HostMemoryBuffer]()
+    val closed = new ConcurrentLinkedQueue[HostMemoryBuffer]()
+    @volatile var failNext = false
+    override def apply(n: Int): HostMemoryBuffer = {
+      if (failNext) {
+        failNext = false
+        throw new IllegalStateException("injected allocation failure")
+      }
+      val b = HostMemoryBuffer.allocate(n, false)
+      b.setEventHandler(new MemoryBuffer.EventHandler {
+        override def onClosed(refCount: Int): Unit = if (refCount == 0) closed.add(b)
+      })
+      allocated.add(b)
+      b
+    }
+    def allClosed: Boolean = allocated.asScala.forall(b => closed.contains(b))
+  }
+
+  private def roundTrip(c: GsmCompressor, n: Int): Unit = {
+    val src = direct(n)
+    val s = c.compressToScratch(src, 0, n)
+    try {
+      assert(s.view.remaining() === n)
+      assert(s.view.duplicate().equals(src.duplicate()))
+    } finally s.close()
+  }
+
+  test("a failed scratch growth leaves the thread with no scratch, not a closed one") {
+    val alloc = new RecordingAllocator
+    val c = new GsmCompressor(new GsmNoneCodec, Frame, alloc)
+    try {
+      roundTrip(c, 100)
+      assert(alloc.allocated.size === 1)
+      alloc.failNext = true
+      intercept[IllegalStateException](roundTrip(c, GsmCompressor.MIN_SCRATCH_BYTES + 1))
+      assert(alloc.allClosed)
+      assert(c.retainedScratchBytes() === 0L)
+      // The next call, even one the old scratch would have held, allocates a new scratch.
+      roundTrip(c, 100)
+      assert(alloc.allocated.size === 2)
+      assert(!alloc.closed.contains(alloc.allocated.asScala.last))
+    } finally c.close()
+    assert(alloc.allClosed)
+  }
+
+  test("a compression that throws closes the transient buffer") {
+    val alloc = new RecordingAllocator
+    val failing = new CountingCodec {
+      override def compress(src: ByteBuffer, srcOff: Int, srcLen: Int, dst: ByteBuffer,
+          dstOff: Int, dstCap: Int): Int = throw new IllegalStateException("codec failed")
+    }
+    val c = new GsmCompressor(failing, 100L, alloc)
+    try {
+      val e = intercept[IllegalStateException](c.compressToScratch(direct(1000), 0, 1000))
+      assert(e.getMessage === "codec failed")
+      assert(alloc.allocated.size === 1)
+      assert(alloc.allClosed)
+      assert(c.retainedScratchBytes() === 0L)
+    } finally c.close()
+  }
+
+  test("closing a Scratch frees its transient buffer") {
+    val alloc = new RecordingAllocator
+    val c = new GsmCompressor(new GsmNoneCodec, 100L, alloc)
+    try {
+      roundTrip(c, 1000)
+      assert(alloc.allocated.size === 1)
+      assert(alloc.allClosed)
+    } finally c.close()
+  }
+
+  test("close frees every thread's retained scratch and closes the codec") {
+    val alloc = new RecordingAllocator
+    val codec = new CountingCodec
+    val c = new GsmCompressor(codec, Frame, alloc)
+    val threads = 3
+    val done = new CountDownLatch(threads)
+    val errors = new ConcurrentLinkedQueue[Throwable]()
+    (1 to threads).foreach { _ =>
+      val t = new Thread(() => {
+        try roundTrip(c, 100) catch { case e: Throwable => errors.add(e) } finally done.countDown()
+      })
+      t.start()
+    }
+    assert(done.await(30, TimeUnit.SECONDS))
+    assert(errors.isEmpty, errors)
+    assert(alloc.allocated.size === threads)
+    assert(c.retainedScratchBytes() === threads.toLong * GsmCompressor.MIN_SCRATCH_BYTES)
+    c.close()
+    assert(alloc.allClosed)
+    assert(c.retainedScratchBytes() === 0L)
+    assert(codec.closes === 1)
   }
 }
