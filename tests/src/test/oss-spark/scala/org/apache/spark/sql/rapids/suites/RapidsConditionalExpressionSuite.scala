@@ -14,13 +14,10 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import org.apache.spark.sql.catalyst.expressions.ConditionalExpressionSuite
-import org.apache.spark.sql.rapids.utils.RapidsTestsTrait
+import org.apache.spark.sql.rapids.utils.{RapidsTestsTrait, SharedSuite, SuiteTestSettings}
 
 /**
  * RAPIDS GPU tests for conditional expressions.
@@ -32,7 +29,6 @@ import org.apache.spark.sql.rapids.utils.RapidsTestsTrait
  * Original Spark test:
  *  sql/catalyst/src/test/scala/org/apache/spark/sql/catalyst/expressions/
  *    ConditionalExpressionSuite.scala
- * Test count: 8 tests
  *
  * Migration notes:
  * - ConditionalExpressionSuite extends SparkFunSuite with ExpressionEvalHelper,
@@ -46,8 +42,12 @@ import org.apache.spark.sql.rapids.utils.RapidsTestsTrait
  */
 class RapidsConditionalExpressionSuite
   extends ConditionalExpressionSuite
-  with RapidsTestsTrait {
-  // All 8 tests from ConditionalExpressionSuite will be inherited and run on GPU
-  // The checkEvaluation method is overridden in RapidsTestsTrait to execute on GPU
-  // GPU-specific conditional expression configuration is handled by RapidsTestsTrait
+  with RapidsTestsTrait with SharedSuite {
+  // The inherited checkEvaluation calls must exercise the GPU adapter; direct Catalyst
+  // type, nullability and code-generation assertions remain auxiliary CPU checks.
+  // strictGpuValidation turns any CPU fallback into a test failure.
+  override protected def suiteSettings = RapidsConditionalExpressionSuite
 }
+
+object RapidsConditionalExpressionSuite
+    extends SuiteTestSettings[RapidsConditionalExpressionSuite](strictGpuValidation = true)
