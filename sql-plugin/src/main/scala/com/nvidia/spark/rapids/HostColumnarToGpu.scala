@@ -266,7 +266,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
 
   /**
    * Initialize the builders using an estimated row count based on the schema and the desired
-   * batch size defined by [[RapidsConf.GPU_BATCH_SIZE_BYTES]].
+   * batch size defined by `RapidsConf.GPU_BATCH_SIZE_BYTES`.
    */
   override def initNewBatch(batch: ColumnarBatch): Unit = {
     if (batchBuilder != null) {
