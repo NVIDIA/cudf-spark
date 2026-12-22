@@ -76,7 +76,7 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       "causes a planning error for an otherwise eligible driverless join. " +
       "Uses UCX GPU shuffle; the build decoder accepts uncompressed and compressed batches. " +
       "Hash-table reuse must be disabled. Null-aware anti joins, skew-optimized joins, " +
-      "and joins containing subqueries retain the standard path. Eligible GPU joins can " +
+      "and joins with non-scalar subqueries retain standard broadcast. Eligible GPU joins can " +
       "share a build shuffle with or without AQE. Builds shared with standard broadcast " +
       "consumers retain standard broadcast before materialization. Deterministic flat schemas " +
       "are eligible. Opaque RDD sources retain standard broadcast. " +
