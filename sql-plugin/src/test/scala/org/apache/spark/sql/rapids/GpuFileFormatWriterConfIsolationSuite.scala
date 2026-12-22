@@ -87,7 +87,7 @@ class GpuFileFormatWriterConfIsolationSuite extends AnyFunSuite {
     val committer = mock[FileCommitProtocol]
     when(committer.commitTask(any[TaskAttemptContext]())).thenReturn(new TaskCommitMessage(None))
 
-    for ((stageId, attemptNum) <- Seq((0, 1), (1, 2))) {
+    for ((stageId, attemptNum) <- Seq((0, 1), (0, 2))) {
       GpuFileFormatWriter.executeTask(
         description,
         "20260101000000",
@@ -112,6 +112,7 @@ class GpuFileFormatWriterConfIsolationSuite extends AnyFunSuite {
 
     val firstCtx = contexts.get(0)
     val secondCtx = contexts.get(1)
+    assert(firstCtx.getTaskAttemptID.getTaskID == secondCtx.getTaskAttemptID.getTaskID)
     assert(firstCtx.getTaskAttemptID != secondCtx.getTaskAttemptID)
     assert(firstCtx.getConfiguration ne secondCtx.getConfiguration)
 

@@ -1484,7 +1484,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     assert(loadedConfs.isEmpty)
     assert(writerFileIOs.isEmpty)
 
-    for ((stageId, attemptNum) <- Seq((0, 1), (1, 2))) {
+    for ((stageId, attemptNum) <- Seq((0, 1), (0, 2))) {
       val batch = buildBatchWithPartitionedCol(1, 2)
       try {
         GpuFileFormatWriter.executeTask(
@@ -1518,9 +1518,14 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     assert(loadedConfs.size == 2)
     assert(loadedConfs(0) ne loadedConfs(1))
 
+    val firstCtx = contexts.get(1)
+    val secondCtx = contexts.get(2)
+    assert(firstCtx.getTaskAttemptID.getTaskID == secondCtx.getTaskAttemptID.getTaskID)
+    assert(firstCtx.getTaskAttemptID != secondCtx.getTaskAttemptID)
+
     for (((ctx, loadedConf), io) <- Seq(
-        ((contexts.get(1), loadedConfs(0)), createdFileIOs(0)),
-        ((contexts.get(2), loadedConfs(1)), createdFileIOs(1)))) {
+        ((firstCtx, loadedConfs(0)), createdFileIOs(0)),
+        ((secondCtx, loadedConfs(1)), createdFileIOs(1)))) {
       val taskConf = ctx.getConfiguration
       val attempt = ctx.getTaskAttemptID
       assert(loadedConf eq taskConf)
