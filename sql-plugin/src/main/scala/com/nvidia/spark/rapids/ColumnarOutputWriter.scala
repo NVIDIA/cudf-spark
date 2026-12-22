@@ -99,6 +99,10 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   // Checking emitted buffers below cannot detect every native writer state change.
   protected def canRetryGpuOomFromNativeWrite: Boolean = false
 
+  // Optional target per-write byte cap. Batches that cannot be split, including one-row
+  // batches, may exceed it.
+  protected def maxWriteBatchBytes: Option[Long] = None
+
   private lazy val debugDumpOutputStream: Option[OutputStream] = try {
     debugDumpPath.map { path =>
       val tc = TaskContext.get()
@@ -196,6 +200,71 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
   }
 
 
+  private def shouldPreSplit(batch: SpillableColumnarBatch, maxBytes: Long): Boolean = {
+    val dataTypes = batch.dataTypes
+    batch.numRows() > 1 && batch.sizeInBytes > maxBytes &&
+      dataTypes != null && dataTypes.nonEmpty
+  }
+
+  // protected for testing
+  protected[this] def contiguousSplitBatch(
+      sb: SpillableColumnarBatch,
+      maxBytes: Long): Array[SpillableColumnarBatch] = {
+    val numRows = sb.numRows()
+    val sizeBytes = sb.sizeInBytes
+    val dataTypes = sb.dataTypes
+    val ceilSplits = (sizeBytes - 1L) / maxBytes + 1L
+    val numSplits = math.min(numRows.toLong, ceilSplits).toInt
+    val splitIndices = GpuBatchUtils.generateSplitIndices(numRows, numSplits)
+    closeOnExcept(new Array[SpillableColumnarBatch](numSplits)) { slices =>
+      withResource(sb.getColumnarBatch()) { cb =>
+        withResource(GpuColumnVector.from(cb)) { tbl =>
+          withResource(tbl.contiguousSplit(splitIndices: _*)) { cts =>
+            for (i <- cts.indices) {
+              val ct = cts(i)
+              // The factory consumes ct even if synchronization fails.
+              cts(i) = null
+              slices(i) = SpillableColumnarBatch(
+                ct, dataTypes, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+            }
+          }
+        }
+      }
+      slices
+    }
+  }
+
+  private def splitBatchForWrite(
+      spillableBatch: SpillableColumnarBatch,
+      maxBytes: Long): Array[SpillableColumnarBatch] = {
+    if (includeRetry) {
+      // The retry iterator does not own the input yet.
+      val result = closeOnExcept(spillableBatch) { _ =>
+        new mutable.ArrayBuffer[SpillableColumnarBatch]()
+      }
+      closeOnExcept(result) { _ =>
+        withResource(withRetry(spillableBatch, splitSpillableInHalfByRows) { sb =>
+          if (shouldPreSplit(sb, maxBytes)) {
+            contiguousSplitBatch(sb, maxBytes)
+          } else {
+            val single = new Array[SpillableColumnarBatch](1)
+            single(0) = sb.incRefCount()
+            single
+          }
+        }) { iter =>
+          iter.foreach { slices =>
+            ColumnarOutputWriter.transferSlices(slices, reverse = false)(result += _)
+          }
+        }
+        result.toArray
+      }
+    } else {
+      withRetryNoSplit(spillableBatch) { sb =>
+        contiguousSplitBatch(sb, maxBytes)
+      }
+    }
+  }
+
   /**
    * Persists a columnar batch. Invoked on the executor side. When writing to dynamically
    * partitioned tables, dynamic partition columns are not included in columns to be written.
@@ -208,7 +277,8 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
    */
   def writeSpillableAndClose(spillableBatch: SpillableColumnarBatch): Long = {
     val writeStartTime = System.nanoTime
-    closeOnExcept(spillableBatch) { _ =>
+    val numRows = spillableBatch.numRows()
+    val pending = closeOnExcept(spillableBatch) { _ =>
       val cb = withRetryNoSplit[ColumnarBatch] {
         spillableBatch.getColumnarBatch()
       }
@@ -219,19 +289,38 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
         // Otherwise it WILL corrupt writers that generate metadata in this method (like delta)
         statsTrackers.foreach(_.newBatch(path(), cb))
       }
+      mutable.ListBuffer(spillableBatch)
     }
-    val gpuTime = if (includeRetry) {
-      //TODO: we should really apply the transformations to cast timestamps
-      // to the expected types before spilling but we need a SpillableTable
-      // rather than a SpillableColumnBatch to be able to do that
-      // See https://github.com/NVIDIA/spark-rapids/issues/8262
-      withRetry(spillableBatch, splitSpillableInHalfByRows) { attempt =>
-        bufferBatchAndClose(attempt.getColumnarBatch())
-      }.sum
-    } else {
-      withResource(spillableBatch) { _ =>
-        bufferBatchAndClose(spillableBatch.getColumnarBatch())
+    val gpuTime = closeOnExcept(pending) { _ =>
+      val maxBytes = maxWriteBatchBytes.filter(_ > 0)
+      var totalGpuTime = 0L
+      while (pending.nonEmpty) {
+        if (maxBytes.exists(shouldPreSplit(pending.head, _))) {
+          val splitStart = System.nanoTime
+          val slices = nvtxId {
+            splitBatchForWrite(pending.remove(0), maxBytes.get)
+          }
+          totalGpuTime += System.nanoTime - splitStart
+          // Recheck skewed slices before encoding, in the original row order.
+          ColumnarOutputWriter.transferSlices(slices, reverse = true)(_ +=: pending)
+        } else {
+          val batch = pending.remove(0)
+          totalGpuTime += (if (includeRetry) {
+            //TODO: we should really apply the transformations to cast timestamps
+            // to the expected types before spilling but we need a SpillableTable
+            // rather than a SpillableColumnBatch to be able to do that
+            // See https://github.com/NVIDIA/spark-rapids/issues/8262
+            withRetry(batch, splitSpillableInHalfByRows) { attempt =>
+              bufferBatchAndClose(attempt.getColumnarBatch())
+            }.sum
+          } else {
+            withResource(batch) { _ =>
+              bufferBatchAndClose(batch.getColumnarBatch())
+            }
+          })
+        }
       }
+      totalGpuTime
     }
     // we successfully buffered to host memory, release the semaphore and write
     // the buffered data to the FS
@@ -242,7 +331,7 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
 
     val ioTime = writeBufferedData()
     updateStatistics(writeStartTime, gpuTime, ioTime)
-    spillableBatch.numRows()
+    numRows
   }
 
   // protected for testing
@@ -381,6 +470,19 @@ abstract class ColumnarOutputWriter(context: TaskAttemptContext,
 }
 
 object ColumnarOutputWriter {
+  // The destination owns a slice only after insertion succeeds. On failure, close the rest.
+  private[rapids] def transferSlices(
+      slices: Array[SpillableColumnarBatch],
+      reverse: Boolean)(insert: SpillableColumnarBatch => Unit): Unit = {
+    closeOnExcept(slices) { _ =>
+      val indices = if (reverse) slices.indices.reverse else slices.indices
+      indices.foreach { i =>
+        insert(slices(i))
+        slices(i) = null
+      }
+    }
+  }
+
   // Match the retry and split exceptions recognized by RmmRapidsRetryIterator.withRetry.
   @tailrec
   private def isRetryableByWithRetry(t: Throwable): Boolean = t match {

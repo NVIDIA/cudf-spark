@@ -24,12 +24,56 @@ import scala.collection.mutable.ArrayBuffer
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import org.mockito.Mockito.doThrow
 import org.scalatest.BeforeAndAfterAll
+import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.types.DataType
 
 class SpillFrameworkSuite extends SpillUnitTestBase with BeforeAndAfterAll {
+
+  test("a spillable batch releases its contiguous table when stream sync fails") {
+    val stream = mock[Cuda.Stream]
+    val failure = new IllegalStateException("sync failed")
+    doThrow(failure).when(stream).sync()
+    val (ct, dataTypes) = buildContiguousTable()
+    val buffer = ct.getBuffer
+    val thrown = intercept[IllegalStateException] {
+      SpillableColumnarBatch.fromContiguousTable(ct, dataTypes, stream)
+    }
+    assert(thrown eq failure)
+    assertResult(0)(buffer.getRefCount)
+    assertResult(0)(SpillFramework.stores.deviceStore.numHandles)
+  }
+
+  test("a failed write slice transfer closes only the slices not yet transferred") {
+    val store = SpillFramework.stores.deviceStore
+    Seq(false, true).foreach { reverse =>
+      withResource(new ArrayBuffer[SpillableColumnarBatch]()) { received =>
+        val failure = new OutOfMemoryError("could not grow destination")
+        val slices = Array(1, 2, 3).safeMap { rows =>
+          val (ct, dataTypes) = buildTableOfLongs(rows)
+          SpillableColumnarBatch(ct, dataTypes, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        }
+        val thrown = intercept[OutOfMemoryError] {
+          ColumnarOutputWriter.transferSlices(slices, reverse) { slice =>
+            if (received.nonEmpty) {
+              throw failure
+            }
+            received += slice
+          }
+        }
+        assert(thrown eq failure)
+        assertResult(1)(store.numHandles)
+        withResource(received.head.getColumnarBatch()) { batch =>
+          assertResult(if (reverse) 3 else 1)(batch.numRows())
+        }
+      }
+      assertResult(0)(store.numHandles)
+    }
+  }
 
   test("add table registers with device store") {
     val (ct, dataTypes) = buildContiguousTable()
