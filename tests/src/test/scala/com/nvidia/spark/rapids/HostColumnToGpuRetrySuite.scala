@@ -46,11 +46,11 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
     StructField("s", StringType),
     StructField("bin", BinaryType)))
 
-  private def buildArrowIntColumn(allocator: BufferAllocator): ColumnVector = {
+  private def buildArrowIntColumn(allocator: BufferAllocator, offset: Int = 0): ColumnVector = {
     val intVector = new IntVector("intVector", allocator)
     intVector.allocateNew(NUM_ROWS)
     (0 until NUM_ROWS).foreach { pos =>
-      intVector.set(pos, pos * 10)
+      intVector.set(pos, pos * 10 + offset)
     }
     intVector.setValueCount(NUM_ROWS)
     new ArrowColumnVector(intVector)
@@ -140,7 +140,8 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
       targetSchema: StructType,
       goal: CoalesceSizeGoal = TargetSize(1024 * 1024),
       useArrowCopyOpt: Boolean,
-      releaseSemaphoreWhilePulling: Boolean = false): HostToGpuCoalesceIterator = {
+      releaseSemaphoreWhilePulling: Boolean = false,
+      concatTime: GpuMetric = NoopMetric): HostToGpuCoalesceIterator = {
     new HostToGpuCoalesceIterator(
       input,
       goal,
@@ -150,7 +151,7 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
       NoopMetric,
       NoopMetric,
       NoopMetric,
-      NoopMetric,
+      concatTime,
       NoopMetric,
       NoopMetric,
       "HostColumnarToGpu",
@@ -269,7 +270,7 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
   Seq(
     ("single split", 1, 0, Seq(10, 10)),
     ("repeated split", 2, 0, Seq(5, 5, 10)),
-    ("mid-transfer split after first column", 1, 2, Seq(10, 10))
+    ("split while copying the second piece of the first column", 1, 2, Seq(10, 10))
   ).foreach { case (label, numOoms, skipCount, expectedRowCounts) =>
     test(s"HostToGpuCoalesceIterator Arrow multi-piece $label with GpuSplitAndRetryOOM") {
       val batchSizes = Seq(3, 7, 2, 5, 3)
@@ -331,6 +332,37 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
       assertResult(numOoms)(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1))
       assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
     }
+  }
+
+  test("HostToGpuCoalesceIterator frees the first column when the second triggers a split") {
+    val twoInts = StructType(Seq(StructField("a", IntegerType), StructField("b", IntegerType)))
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+    val concatTime = new LocalGpuMetric
+    RmmSpark.getAndResetNumSplitRetryThrow(1)
+    withResource(new RootAllocator()) { allocator =>
+      val columns = Array(0, 1).safeMap(offset => buildArrowIntColumn(allocator, offset))
+      withResource(new ColumnarBatch(columns, NUM_ROWS)) { input =>
+        val iter = hostCoalesceIter(Iterator.single(input), twoInts, useArrowCopyOpt = true,
+          concatTime = concatTime)
+        // Each column has one fixed-width piece without a validity buffer, so one allocation.
+        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+          RmmSpark.OomInjectionType.GPU.ordinal, 1)
+        val half = NUM_ROWS / 2
+        Seq(0, half).foreach { start =>
+          val before = concatTime.value
+          withResource(iter.next()) { batch =>
+            assert(concatTime.value > before)
+            assertResult(half)(batch.numRows())
+            val expected = Seq(0, 1).map(offset =>
+              (start until start + half).map(i => Some(i * 10 + offset)))
+            assertResult(expected)(collectValues(Seq(batch), twoInts))
+          }
+        }
+        assert(!iter.hasNext)
+      }
+    }
+    assertResult(1)(RmmSpark.getAndResetNumSplitRetryThrow(1))
+    assertResult(allocatedBefore)(Rmm.getTotalBytesAllocated)
   }
 
   test("HostToGpuCoalesceIterator Arrow mixed bulk and row-by-row split with GpuSplitAndRetryOOM") {
@@ -486,9 +518,8 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
   }
 
   test("HostColumnarBatchWithRowRange.fromPieces spans partial and full pieces and frees host") {
-    // 4 pieces of lengths [2, 3, 2, 3] = 10 rows; splitting 3 times exercises partial-prefix +
-    // full-middle + partial-suffix overlaps as well as all-null and all-empty binary slices.
-    val pieceLengths = Seq(2, 3, 2, 3)
+    // The [2, 5) split takes the tail of [0, 3), all of [3, 4) and the head of [4, 6).
+    val pieceLengths = Seq(3, 1, 2, 4)
     val expectedInts = Seq(Some(0), Some(1), None, Some(3), Some(4), Some(5), None,
       Some(7), Some(8), Some(9))
     val expectedBins = Seq(

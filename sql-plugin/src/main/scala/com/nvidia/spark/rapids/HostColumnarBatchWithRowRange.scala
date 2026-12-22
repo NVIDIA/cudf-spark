@@ -86,17 +86,6 @@ class HostColumnarBatchWithRowRange private (
     }
   }
 
-  private def copyColumnPiecesToDevice(
-      pieces: Array[HostColumnVector]): ai.rapids.cudf.ColumnVector = {
-    if (pieces.length == 1) {
-      pieces(0).copyToDevice()
-    } else {
-      withResource(pieces.safeMap(_.copyToDevice())) { onDevice =>
-        ai.rapids.cudf.ColumnVector.concatenate(onDevice: _*)
-      }
-    }
-  }
-
   private def copyColumnRangeToDevice(
       pieces: Array[HostColumnVector],
       startRow: Int,
@@ -133,7 +122,7 @@ class HostColumnarBatchWithRowRange private (
         if (devicePieces.length == 1) {
           devicePieces.remove(0)
         } else {
-          ai.rapids.cudf.ColumnVector.concatenate(devicePieces: _*)
+          ai.rapids.cudf.ColumnVector.concatenate(devicePieces.toSeq: _*)
         }
       }
     }
@@ -143,7 +132,7 @@ class HostColumnarBatchWithRowRange private (
     val gpuColumns = new Array[org.apache.spark.sql.vectorized.ColumnVector](columnPieces.length)
     closeOnExcept(gpuColumns) { _ =>
       for (i <- columnPieces.indices) {
-        closeOnExcept(copyColumnPiecesToDevice(columnPieces(i))) { deviceColumn =>
+        closeOnExcept(HostColumnarToGpu.concatenateOnDevice(columnPieces(i))) { deviceColumn =>
           gpuColumns(i) = GpuColumnVector.from(deviceColumn, dataTypes(i))
         }
       }
