@@ -27,30 +27,41 @@ import org.apache.iceberg.ScanTask;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.internal.SQLConf;
 
-/** Applies Spark FilePartition.maxSplitBytes to the files left after pruning. */
+/**
+ * Computes a target using the file scan parallelism and size limits of Spark's
+ * {@code FilePartition.maxSplitBytes}.
+ *
+ * <p>Iceberg can expose several ranges of the same file as separate tasks. Spark sizes a file
+ * scan before splitting files, so each distinct location contributes its full size and one
+ * open cost. An empty scan or a non-file task keeps Iceberg's target.
+ */
 final class SparkAdaptiveGroupingPolicy implements TaskGroupingPolicy {
   @Override
-  public long splitSize(SparkSession spark, List<? extends ScanTask> tasks, long icebergSplit) {
+  public long splitSize(
+      SparkSession spark, List<? extends ScanTask> tasks, long icebergSplitBytes) {
     if (tasks.isEmpty()) {
-      return icebergSplit;
+      return icebergSplitBytes;
     }
+
     SQLConf conf = spark.sessionState().conf();
-    long openCost = conf.filesOpenCostInBytes();
-    Set<String> seen = new HashSet<>();
-    long total = 0;
+    long openCostBytes = conf.filesOpenCostInBytes();
+    Set<String> fileLocations = new HashSet<>();
+    long totalBytes = 0L;
     for (ScanTask task : tasks) {
       if (!task.isFileScanTask()) {
-        return icebergSplit;
+        return icebergSplitBytes;
       }
+
       DataFile file = task.asFileScanTask().file();
-      // Several ranges of a file contribute one full file size and one open cost.
-      if (seen.add(ShimUtils.locationOf(file))) {
-        total += file.fileSizeInBytes() + openCost;
+      if (fileLocations.add(ShimUtils.locationOf(file))) {
+        totalBytes += file.fileSizeInBytes() + openCostBytes;
       }
     }
-    long target = Math.min(conf.filesMaxPartitionBytes(),
-        Math.max(openCost, total / ScanSplitHeuristic.minPartitionNum(spark)));
-    // Iceberg requires a positive target even when Spark's open cost is zero.
-    return target > 0 ? target : icebergSplit;
+
+    long bytesPerPartition = totalBytes / ScanSplitHeuristic.minPartitionNum(spark);
+    long targetBytes = Math.min(conf.filesMaxPartitionBytes(),
+        Math.max(openCostBytes, bytesPerPartition));
+    // With zero open cost, integer division can yield zero. Iceberg needs a positive target.
+    return targetBytes > 0 ? targetBytes : icebergSplitBytes;
   }
 }

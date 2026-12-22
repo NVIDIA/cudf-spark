@@ -24,21 +24,35 @@ import org.apache.iceberg.ScanTask;
 import org.apache.spark.sql.SparkSession;
 import scala.Option;
 
-/** A usable history entry takes precedence over the selected fallback for this planning. */
+/**
+ * Uses a learned split size when the scan has a usable history entry.
+ *
+ * <p>The fallback supplies the default target for a missed lookup or a split that cannot satisfy
+ * the history size limits. Runtime filters can change both the history key and the selected
+ * bytes, so the planner creates a new instance for each planning call.
+ */
 final class HistoryGroupingPolicy implements TaskGroupingPolicy {
   private final TaskGroupingPolicy fallback;
-  private final Option<PlanKey> key;
+  private final Option<PlanKey> historyKey;
   private final long listedBytes;
 
-  HistoryGroupingPolicy(TaskGroupingPolicy fallback, Option<PlanKey> key, long listedBytes) {
+  /**
+   * Uses the same key and byte count that the GPU scan will record when it executes.
+   *
+   * @param fallback policy to use when history cannot supply a split size
+   * @param historyKey key for the current scan and its runtime filters
+   * @param listedBytes data bytes used for history lookup and recording, excluding open costs
+   */
+  HistoryGroupingPolicy(TaskGroupingPolicy fallback, Option<PlanKey> historyKey, long listedBytes) {
     this.fallback = fallback;
-    this.key = key;
+    this.historyKey = historyKey;
     this.listedBytes = listedBytes;
   }
 
   @Override
-  public long splitSize(SparkSession spark, List<? extends ScanTask> tasks, long icebergSplit) {
-    return ScanSplitHeuristic.learnedFileSplit(
-        key, spark, () -> listedBytes, fallback.splitSize(spark, tasks, icebergSplit));
+  public long splitSize(
+      SparkSession spark, List<? extends ScanTask> tasks, long icebergSplitBytes) {
+    long fallbackBytes = fallback.splitSize(spark, tasks, icebergSplitBytes);
+    return ScanSplitHeuristic.learnedFileSplit(historyKey, spark, () -> listedBytes, fallbackBytes);
   }
 }

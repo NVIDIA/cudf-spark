@@ -156,9 +156,9 @@ object GpuSparkScan extends Logging {
   }
 
   /**
-   * Whether the plugin may size this scan: a batch query scan (not copy-on-write,
-   * changelog or staged) not grouped by partition key. Delete files are checked at each planning
-   * (see `TaskGroupPlanner.withoutDeletes`). Metadata tables are not planned on the GPU.
+   * Only batch query scans without partition-key grouping are eligible for split sizing.
+   * This check is stable for the lifetime of the scan. The planner checks for delete files
+   * separately because runtime filters can change the set of selected files.
    */
   def sizable(cpuScan: Scan): Boolean =
     try {

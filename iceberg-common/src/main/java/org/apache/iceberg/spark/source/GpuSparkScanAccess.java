@@ -176,15 +176,31 @@ public final class GpuSparkScanAccess {
     }
   }
 
-  /** Use the scan's session even on planning threads without an active session. */
+  /**
+   * Returns the session that created the scan. Spark can plan partitions on a background
+   * thread without an active session.
+   *
+   * @param scan Iceberg scan being planned
+   * @return the session whose file scan settings apply to this scan
+   */
   public static SparkSession sparkSession(Scan scan) {
     return readField(readConf(scan), SparkSession.class, "spark");
   }
 
-  /** Match SparkScan's adaptive sizing guard, including runtimes without that feature. */
+  /**
+   * Checks whether Iceberg would adjust the configured split size for this scan.
+   *
+   * <p>Some Iceberg versions include the session default in
+   * {@link SparkReadConf#splitSizeOption()}. That default disables adaptive sizing, but only
+   * a per-read option blocks a learned split. See {@link #hasExplicitSplitSize(Scan)}.
+   *
+   * @param scan Iceberg scan being planned
+   * @return {@code true} if the runtime supports adaptive sizing and the scan enables it
+   */
   public static boolean usesAdaptiveSplitSize(Scan scan) {
     SparkReadConf conf = readConf(scan);
-    return ADJUST_SPLIT_SIZE != null && conf.splitSizeOption() == null
+    return ADJUST_SPLIT_SIZE != null
+        && conf.splitSizeOption() == null
         && Boolean.TRUE.equals(invokeMethod(conf, Boolean.class, "adaptiveSplitSizeEnabled"));
   }
 

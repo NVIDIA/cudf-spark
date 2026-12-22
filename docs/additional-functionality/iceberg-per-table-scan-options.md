@@ -135,20 +135,44 @@ catalog wrapper were not in use.
 
 ## Adaptive GPU split sizing
 
-For ungrouped Iceberg batch scans with adaptive sizing enabled, the GPU reader
-uses Spark's file scan target when there is no learned split. It adds
-`spark.sql.files.openCostInBytes` to each distinct selected file's size and
-divides the total by `spark.sql.files.minPartitionNum` (defaulting to Spark's
-leaf node parallelism). The open cost is the lower bound and
-`spark.sql.files.maxPartitionBytes` is the upper bound. The result can exceed
-the table's `read.split.target-size`. Changing `spark.sql.shuffle.partitions`
-alone leaves this target unchanged.
+The GPU reader can use Spark's file scan settings to choose how many bytes to
+assign to each Iceberg task group. This works with or without the catalog
+wrapper. Iceberg still packs the tasks using its own lookback and file open
+cost, so the target does not guarantee a particular partition count.
 
-An explicit `split-size` read option, including one set by the catalog wrapper,
-takes precedence. Scans with delete files, partition grouping or input file
-expressions keep Iceberg's partitions. To disable adaptive sizing for a table,
-set `read.split.adaptive-size.enabled=false`. Learned splits, when enabled,
-still take precedence over the adaptive calculation.
+Only batch query scans are eligible. Scans that require partition-key grouping,
+read delete files, or use input file expressions keep Iceberg's original groups.
+
+For an eligible scan, the first applicable rule wins.
+
+| Condition | Split size used for grouping |
+| --- | --- |
+| The read specifies `split-size`, directly or through the catalog wrapper | The requested size |
+| Scan history is enabled and provides a usable split | The learned size |
+| Iceberg would apply adaptive sizing | Spark's file scan target, calculated below |
+| Otherwise | Iceberg's original size |
+
+### How Spark's file scan target is calculated
+
+1. Add `spark.sql.files.openCostInBytes` to the full size of each distinct
+   selected file. Count each file once, even if the scan contains several
+   ranges of that file.
+2. Divide the total by `spark.sql.files.minPartitionNum`. If unset, use
+   `spark.sql.leafNodeDefaultParallelism`, then the Spark context's default
+   parallelism.
+3. Raise the result to at least the open cost, then cap it at
+   `spark.sql.files.maxPartitionBytes`. If the result is zero, keep Iceberg's
+   original size.
+
+For example, eight 60 MiB files with a 4 MiB open cost contribute 512 MiB.
+With a minimum of eight partitions and a 128 MiB cap, the target is 64 MiB.
+If a runtime filter leaves four files, the target drops to 32 MiB. Changing
+`spark.sql.shuffle.partitions` alone does not change this calculation.
+
+The adaptive target can exceed the table's `read.split.target-size`. To disable
+adaptive sizing for a table, set `read.split.adaptive-size.enabled=false`.
+This leaves scan history enabled if configured. To pin the size for a single
+read even when history is enabled, pass `split-size` as a read option.
 
 ## Caveats
 

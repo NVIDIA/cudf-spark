@@ -25,16 +25,22 @@ import org.apache.spark.sql.connector.read.Batch;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.Scan;
 
-/** Keeps Iceberg's groups and supplies its original split size as a fallback for history. */
+/**
+ * Keeps the groups that Iceberg planned for the current batch.
+ *
+ * <p>When used as the fallback for {@link HistoryGroupingPolicy}, this policy supplies the
+ * original split size on a history miss. Used alone, it can reuse the batch without asking
+ * Iceberg to compute its split size a second time.
+ */
 final class IcebergGroupingPolicy implements TaskGroupingPolicy {
   @Override
-  public long splitSize(SparkSession spark, List<? extends ScanTask> tasks, long icebergSplit) {
-    return icebergSplit;
+  public long splitSize(
+      SparkSession spark, List<? extends ScanTask> tasks, long icebergSplitBytes) {
+    return icebergSplitBytes;
   }
 
   @Override
   public Optional<InputPartition[]> regroup(Scan scan, Batch batch) {
-    // The batch already has these groups. Avoid recomputing Iceberg's adaptive split size.
     return Optional.empty();
   }
 }

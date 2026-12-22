@@ -37,9 +37,9 @@ import org.apache.spark.sql.connector.read.{InputPartition, Scan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 /**
- * Regrouping a stock Iceberg scan's planned tasks by a learned split: the same files and bytes in
- * new groups, and every case that must keep Iceberg's own groups. The learned split is injected,
- * so no history store is needed. A hadoop `SparkCatalog`, not the plugin's catalog, is used.
+ * Verifies that regrouping preserves file coverage and respects Iceberg's grouping constraints.
+ * Tests use a Hadoop-backed `SparkCatalog` and inject split decisions to exercise the planner
+ * independently of the history store.
  */
 class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
@@ -62,7 +62,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(scan))
 
   private def regroup(scan: Scan, decide: (Long, Long) => Long) =
-    TaskGroupPlanner.regroup(scan, GpuSparkScanAccess.toBatch(scan),
+    TaskGroupPlanner.tryRegroup(scan, GpuSparkScanAccess.toBatch(scan),
       () => (_, tasks, split) => decide(GpuSparkScanAccess.dataBytes(tasks), split))
 
   private def groupsOf(parts: Array[InputPartition]) =
@@ -212,8 +212,8 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     // A split-size read option keeps Iceberg's groups, but the scan is still recorded.
     assert(GpuSparkScan.sizable(
       scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t"))))
-    assert(TaskGroupPlanner.withoutDeletes(scanOf(spark.table("local.db.t"))))
-    assert(!TaskGroupPlanner.withoutDeletes(scanOf(spark.table("local.db.mor"))))
+    assert(TaskGroupPlanner.isDeleteFree(scanOf(spark.table("local.db.t"))))
+    assert(!TaskGroupPlanner.isDeleteFree(scanOf(spark.table("local.db.mor"))))
     withSqlConf("spark.sql.iceberg.planning.preserve-data-grouping" -> "true") {
       val scan = scanOf(spark.table("local.db.t"))
       assert(!GpuSparkScanAccess.groupingKeyType(scan).fields().isEmpty,
