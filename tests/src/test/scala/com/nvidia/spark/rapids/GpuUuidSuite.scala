@@ -105,6 +105,8 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
   }
 
   test("uuid inside GpuGenerateExec is stable across coalesce and union") {
+    assume(cmpSparkVersion(3, 5, 0) >= 0,
+      "Spark < 3.5 disallows nondeterministic expressions in Generate")
     withGpuSparkSession(spark => {
       val lazyGen = spark.range(0, 64, 1, 4).selectExpr("id", "explode(array(uuid())) as u")
       val lazyBase = lazyGen.collect()
@@ -136,7 +138,9 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
     }, new SparkConf())
   }
 
-  test("uuid inside GpuExpandExec and GpuHashAggregateExec is stable across coalesce and union") {
+  test("uuid inside GpuExpandExec is stable across coalesce and union") {
+    assume(cmpSparkVersion(3, 5, 0) >= 0,
+      "Spark < 3.5 disallows nondeterministic expressions in Generate")
     withGpuSparkSession(spark => {
       val expandDf = spark.range(0, 64, 1, 4).selectExpr("id", "stack(2, uuid(), uuid()) as u")
       val expandBase = expandDf.collect()
@@ -178,7 +182,11 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
           case (k, rows) => rows.length == 4 &&
             rows.map(_.getString(1)).toSet == expandPreprojById(k)
         })
+    }, new SparkConf().set(RapidsConf.METRICS_LEVEL.key, "DEBUG"))
+  }
 
+  test("uuid inside GpuHashAggregateExec is stable across coalesce and union") {
+    withGpuSparkSession(spark => {
       val aggDf = spark.range(0, 64, 1, 4)
         .groupBy("id")
         .agg(count("*").as("cnt"), expr("uuid()").as("u"))
@@ -194,9 +202,7 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
       val aggUnioned = aggDf.union(aggDf).collect()
       assert(aggUnioned.length == 128 &&
         aggUnioned.forall(r => aggById(r.getLong(0)) == r.getString(2)))
-    }, new SparkConf()
-      .set("spark.sql.shuffle.partitions", "4")
-      .set(RapidsConf.METRICS_LEVEL.key, "DEBUG"))
+    }, new SparkConf().set("spark.sql.shuffle.partitions", "4"))
   }
 
   test("uuid mixed with non-retryable expressions works with retryContextCheck enabled") {
