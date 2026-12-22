@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids.gsm.metrics;
 
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Process-wide counters of the GSM store that are not in {@link GsmThroughputMetrics}. */
+/** Process-wide counters of the GSM store that are not in {@code GsmThroughputMetrics}. */
 public final class GsmMetrics {
 
     private GsmMetrics() {}

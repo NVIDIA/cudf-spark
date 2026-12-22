@@ -20,7 +20,7 @@ import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
 
 /**
- * Writers for the GSM store's counters in {@link GsmThroughputMetrics}, and registration of the
+ * Writers for the GSM store's counters in {@code GsmThroughputMetrics}, and registration of the
  * ingest budget gauges.
  */
 public final class GsmGauges {

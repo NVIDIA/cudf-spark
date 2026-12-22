@@ -19,9 +19,9 @@ package com.nvidia.spark.rapids.gsm.store;
 import com.nvidia.spark.rapids.gsm.metrics.GsmCompressionStats;
 
 /**
- * The shared parts every {@link MapOutputBatchWrite} goes through: the ingest budget its slab is
+ * The shared parts every {@code MapOutputBatchWrite} goes through: the ingest budget its slab is
  * borrowed from, the compressor, the disk sink, the block cache its drained blocks go back to,
- * and the write-cost stats. Built once by {@link GsmMapOutputStore}.
+ * and the write-cost stats. Built once by {@code GsmMapOutputStore}.
  */
 final class WritePipeline {
 
@@ -37,7 +37,7 @@ final class WritePipeline {
     final GsmCompressionStats compressionStats;
 
     /** The block cache has a zero budget: each write holds its slab until its blocks are on disk,
-     *  seals only then, and {@link MapOutputBatchWrite#commit} returns only then. This is the only
+     *  seals only then, and {@code MapOutputBatchWrite#commit} returns only then. This is the only
      *  place that mode is decided. */
     final boolean waitForDisk;
 

@@ -30,13 +30,13 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * The write of one {@link MapOutputBatch}, from {@link GsmMapOutputStore#beginBatch} until it
+ * The write of one {@code MapOutputBatch}, from {@code GsmMapOutputStore#beginBatch} until it
  * is finalized. The write owns the batch's ingest slab, its reference on the map, its first
- * failure, its two stages ({@link GroupCompression}, {@link GroupDiskSink}) and the countdown that
+ * failure, its two stages ({@code GroupCompression}, {@code GroupDiskSink}) and the countdown that
  * ends it.
  *
- * <p>The caller copies the batch into {@link #slab} and then calls {@link #commit}, or calls
- * {@link #abort} if anything fails before the commit:
+ * <p>The caller copies the batch into {@code #slab} and then calls {@code #commit}, or calls
+ * {@code #abort} if anything fails before the commit:
  * <pre>
  * BEGUN --commit--&gt; COMMITTED --last group--&gt; compressed --last drain--&gt; finalized
  *   |
@@ -44,16 +44,16 @@ import java.util.logging.Logger;
  * </pre>
  *
  * <p>Commit takes the write's map reference, publishes the slab as the raw-mem serve tier and
- * queues the compression. Each compressed group comes back through {@link #groupCompressed},
- * and the write hands it to its {@link GroupDiskSink}. When the last group is done
- * ({@link #onCompressed}) the slab goes back to the budget and the map can seal. The countdown
+ * queues the compression. Each compressed group comes back through {@code #groupCompressed},
+ * and the write hands it to its {@code GroupDiskSink}. When the last group is done
+ * ({@code #onCompressed}) the slab goes back to the budget and the map can seal. The countdown
  * holds 1 for compression plus one per submitted drain. At 0 the write finalizes itself: the
  * group disk sink fsyncs the file, the cost is recorded and logged, and the map reference is
  * dropped.
  *
- * <p>With a zero pageable budget ({@link WritePipeline#waitForDisk}) the write behaves as a
+ * <p>With a zero pageable budget ({@code WritePipeline#waitForDisk}) the write behaves as a
  * blocking shuffle write. The slab is not served and is held until finalize, the map seals only
- * after the file is fsynced, and {@link #commit} returns only then. Compression still runs on
+ * after the file is fsynced, and {@code #commit} returns only then. Compression still runs on
  * the compressor threads and the drains on the disk sink's threads. Holding the slab bounds the
  * compressed blocks in memory by the ingest budget.
  */
@@ -96,12 +96,12 @@ public final class MapOutputBatchWrite {
 
     // ---- Countdown to finalized ----
 
-    /** Drains not yet ended, plus 1 until {@link #onCompressed}. Finalized at 0. */
+    /** Drains not yet ended, plus 1 until {@code #onCompressed}. Finalized at 0. */
     private final AtomicInteger pending = new AtomicInteger(1);
 
     private final AtomicBoolean finalized = new AtomicBoolean(false);
 
-    /** Completed when finalize ends. {@link #commit} waits on it with a zero budget. */
+    /** Completed when finalize ends. {@code #commit} waits on it with a zero budget. */
     private final CompletableFuture<Void> done = new CompletableFuture<>();
 
     /**
@@ -136,7 +136,7 @@ public final class MapOutputBatchWrite {
 
     // ---- Caller API ----
 
-    /** The ingest slab to copy the batch into, {@link #totalBytes} long. Null for an empty
+    /** The ingest slab to copy the batch into, {@code #totalBytes} long. Null for an empty
      *  batch. */
     public HostMemoryBuffer slab() {
         return slab.get();
@@ -144,15 +144,15 @@ public final class MapOutputBatchWrite {
 
     /**
      * The slab holds the batch: start its compression. On return the write owns every resource,
-     * and the caller does not call {@link #abort}. If this throws before compression is queued,
+     * and the caller does not call {@code #abort}. If this throws before compression is queued,
      * the write has already aborted itself. An empty batch was finished at begin, so its commit
      * only changes the state.
      *
      * <p>With a zero pageable budget this returns once the batch is on disk and the write has
      * finalized.
      *
-     * @throws IllegalStateException if the write was already committed or aborted, or, with a
-     *     zero budget, if the write failed
+     * @throws java.lang.IllegalStateException if the write was already committed or aborted,
+     *     or, with a zero budget, if the write failed
      */
     public void commit() {
         if (!state.compareAndSet(State.BEGUN, State.COMMITTED)) {
@@ -215,7 +215,7 @@ public final class MapOutputBatchWrite {
         }
     }
 
-    /** The ingest failed before {@link #commit}: fail the map output and return the slab. A
+    /** The ingest failed before {@code #commit}: fail the map output and return the slab. A
      *  no-op once the write is committed or aborted. */
     public void abort(Throwable cause) {
         if (state.compareAndSet(State.BEGUN, State.ABORTED)) {

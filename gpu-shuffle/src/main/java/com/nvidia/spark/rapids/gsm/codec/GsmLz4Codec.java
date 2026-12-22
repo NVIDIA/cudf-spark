@@ -135,7 +135,7 @@ public final class GsmLz4Codec implements GsmCodec {
         LZ4Factory.fastestInstance().fastDecompressor();
 
     /**
-     * Decodes one LZ4Block stream ({@link #compress}'s output, or Spark's
+     * Decodes one LZ4Block stream ({@code #compress}'s output, or Spark's
      * {@code LZ4CompressionCodec}) of {@code srcLen} bytes at {@code srcOff} into exactly
      * {@code rawLen} bytes at {@code dstOff}. Concatenated streams decode as one. Checksums are
      * not verified. The block size is read from each chunk header, so any block size decodes.

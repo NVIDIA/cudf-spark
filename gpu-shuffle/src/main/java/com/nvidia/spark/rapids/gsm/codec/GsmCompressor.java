@@ -21,8 +21,8 @@ import ai.rapids.cudf.HostMemoryBuffer;
 import java.nio.ByteBuffer;
 
 /**
- * Compresses one partition with a {@link GsmCodec} into a per-thread cuDF
- * {@link HostMemoryBuffer} scratch (outside MaxDirectMemorySize, so no System.gc() via
+ * Compresses one partition with a {@code GsmCodec} into a per-thread cuDF
+ * {@code HostMemoryBuffer} scratch (outside MaxDirectMemorySize, so no System.gc() via
  * java.nio.Bits). The scratch is reused per thread and grown up to {@code scratchRetainCap}.
  * Larger inputs get a transient buffer so one oversized partition cannot pin a huge scratch.
  */
@@ -33,7 +33,7 @@ public final class GsmCompressor {
     private final ThreadLocal<HostMemoryBuffer> threadScratch = new ThreadLocal<>();
 
     /**
-     * @param codec the codec Spark's reader expects ({@link GsmCodec#fromConf})
+     * @param codec the codec Spark's reader expects ({@code GsmCodec#fromConf})
      * @param ipcCompressFrameBytes the retained scratch holds the compressed bound of this size
      */
     public GsmCompressor(GsmCodec codec, long ipcCompressFrameBytes) {
@@ -50,7 +50,7 @@ public final class GsmCompressor {
     /**
      * Compresses {@code src[srcOff, srcOff+srcLen)} and returns a view of {@code [0, written)}.
      * The view aliases the thread scratch: valid until the next call on this thread (retained) or
-     * {@link Scratch#close()} (transient). Callers copy the bytes out before compressing again.
+     * {@code Scratch#close()} (transient). Callers copy the bytes out before compressing again.
      */
     public Scratch compressToScratch(ByteBuffer src, int srcOff, int srcLen) {
         if (srcLen == 0) {
@@ -80,7 +80,7 @@ public final class GsmCompressor {
         return new Scratch(view, transientBuf);
     }
 
-    /** Compressed-bytes view plus the optional transient buffer that {@link #close()} frees. */
+    /** Compressed-bytes view plus the optional transient buffer that {@code #close()} frees. */
     public static final class Scratch implements AutoCloseable {
         public final ByteBuffer view;
         private final HostMemoryBuffer transientBuf;

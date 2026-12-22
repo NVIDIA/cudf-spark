@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids.gsm.store;
 
 /**
- * Outcome of one {@link GsmDiskSink#submitAppend}. Exactly one method is called, on the drain
+ * Outcome of one {@code GsmDiskSink#submitAppend}. Exactly one method is called, on the drain
  * thread, or on the submitting thread when the sink is closed. The references the append was
  * given are released before it is called.
  */

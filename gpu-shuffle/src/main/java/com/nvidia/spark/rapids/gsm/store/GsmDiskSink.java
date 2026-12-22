@@ -49,12 +49,12 @@ import java.util.logging.Logger;
  * it is written and the eviction queue has evicted it from memory.
  *
  * <p>A group append is one compress group's blocks, appended back to back to one file. The
- * caller hands it to {@link #submitAppend} with one reference per block for the write. A drain
+ * caller hands it to {@code #submitAppend} with one reference per block for the write. A drain
  * thread writes it, releases those references, and reports the outcome to the caller's
- * {@link DrainListener}. The caller keeps its own references (the compressed-mem slots) and does
+ * {@code DrainListener}. The caller keeps its own references (the compressed-mem slots) and does
  * the store bookkeeping in the listener.
  *
- * <p>Each open file has a write lock ({@link OpenFile}), so a file takes one group append at a
+ * <p>Each open file has a write lock ({@code OpenFile}), so a file takes one group append at a
  * time. Without {@code spark.cudf.gsm.diskSink.perFileQueue} the pool has one FIFO queue. A
  * batch's appends are queued back to back, and the threads that take them wait on that file's lock
  * (GsmWriteBench, 8 drives: about 95% of drain-thread time waiting, about 6 writes in progress
@@ -65,7 +65,7 @@ import java.util.logging.Logger;
  * <p>With {@code spark.cudf.gsm.diskSink.directIO}, files are opened O_DIRECT
  * ({@code com.sun.nio.file.ExtendedOpenOption.DIRECT}, JDK 10+, looked up by reflection so the
  * module still builds for Java 8). A group append is copied into a per-thread staging buffer
- * aligned to {@link #DIRECT_ALIGN}, zero-padded to a multiple of it, and written at an aligned
+ * aligned to {@code #DIRECT_ALIGN}, zero-padded to a multiple of it, and written at an aligned
  * offset.
  * The file's next offset advances by the padded length, so every group starts aligned. The
  * padding is never read, because readers use the recorded block offsets.
@@ -81,7 +81,7 @@ public final class GsmDiskSink implements Closeable {
     /** ExtendedOpenOption.DIRECT, or null below JDK 10. */
     private static final OpenOption DIRECT_OPTION = lookupDirectOption();
 
-    /** How long {@link #close} waits for running drains before interrupting them. */
+    /** How long {@code #close} waits for running drains before interrupting them. */
     private static final long CLOSE_WAIT_SECONDS = 5L;
 
     // ---- Settings ----
@@ -93,16 +93,16 @@ public final class GsmDiskSink implements Closeable {
      *  must be DIRECT_ALIGN-aligned and hold its length padded to DIRECT_ALIGN. */
     private final boolean zeroCopy;
 
-    /** {@code spark.cudf.gsm.disk.futureAtime}, see {@link #setFutureAtime}. */
+    /** {@code spark.cudf.gsm.disk.futureAtime}, see {@code #setFutureAtime}. */
     private final boolean futureAtime;
 
     private final GsmNvtx nvtx;
 
     // ---- Drain pool and queues ----
 
-    /** The drain threads. Without perFileQueue, {@link #enqueue} hands each group append to this
-     *  pool directly. With perFileQueue, {@link #enqueue} adds the group append to its file's
-     *  {@link FileQueue}, and the pool runs one {@link #drainFile} task per file with appends
+    /** The drain threads. Without perFileQueue, {@code #enqueue} hands each group append to this
+     *  pool directly. With perFileQueue, {@code #enqueue} adds the group append to its file's
+     *  {@code FileQueue}, and the pool runs one {@code #drainFile} task per file with appends
      *  queued, which runs that file's appends one after another. */
     private final ExecutorService pool;
 
@@ -113,14 +113,14 @@ public final class GsmDiskSink implements Closeable {
     private static final class FileQueue {
         final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
 
-        /** True while a {@link #drainFile} task is running this queue. */
+        /** True while a {@code #drainFile} task is running this queue. */
         boolean running;
     }
 
     // ---- Open files ----
 
     /** Open channel per .cdata file, reused across appends and closed by
-     *  {@link #forceIfExists}. Get-or-create and remove run under this map's monitor. */
+     *  {@code #forceIfExists}. Get-or-create and remove run under this map's monitor. */
     private final ConcurrentHashMap<File, OpenFile> channelCache = new ConcurrentHashMap<>();
 
     /** An open .cdata file. Its monitor is the file's write lock. */
@@ -141,7 +141,7 @@ public final class GsmDiskSink implements Closeable {
      *  start fits in it. */
     private final ThreadLocal<HostMemoryBuffer> directStaging = new ThreadLocal<>();
 
-    /** Every live staging buffer, so {@link #close} can free them. A ThreadLocal cannot be
+    /** Every live staging buffer, so {@code #close} can free them. A ThreadLocal cannot be
      *  reached from another thread. */
     private final ConcurrentLinkedQueue<HostMemoryBuffer> allStaging =
         new ConcurrentLinkedQueue<>();
@@ -166,7 +166,7 @@ public final class GsmDiskSink implements Closeable {
         this.pool = GsmPools.newFixed(threadCount, "gsm-drain");
     }
 
-    /** Alignment a block's buffer needs for {@link #submitAppend}: DIRECT_ALIGN with zeroCopy
+    /** Alignment a block's buffer needs for {@code #submitAppend}: DIRECT_ALIGN with zeroCopy
      *  (and its buffer must hold its length padded to it), else 1. */
     public int blockAlignment() {
         return zeroCopy ? DIRECT_ALIGN : 1;

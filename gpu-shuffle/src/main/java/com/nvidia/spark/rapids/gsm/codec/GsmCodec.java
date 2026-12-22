@@ -31,7 +31,7 @@ public interface GsmCodec {
     /** Spark codec short name: {@code lz4}, {@code zstd}, or {@code none}. */
     String name();
 
-    /** Upper bound on the bytes {@link #compress} writes for a {@code rawLen}-byte input. */
+    /** Upper bound on the bytes {@code #compress} writes for a {@code rawLen}-byte input. */
     int maxCompressedLength(int rawLen);
 
     /**
@@ -42,16 +42,17 @@ public interface GsmCodec {
     int compress(ByteBuffer src, int srcOff, int srcLen, ByteBuffer dst, int dstOff, int dstCap);
 
     /**
-     * Decompress one block written by {@link #compress}, {@code src[srcOff, srcOff+srcLen)}, into
+     * Decompress one block written by {@code #compress}, {@code src[srcOff, srcOff+srcLen)}, into
      * exactly {@code rawLen} bytes at {@code dst[dstOff, dstOff+rawLen)}. Both buffers must be
      * direct. Positions and limits are not changed.
      *
-     * @throws IOException if the block is malformed or does not decode to {@code rawLen} bytes
+     * @throws java.io.IOException if the block is malformed or does not decode to
+     *     {@code rawLen} bytes
      */
     void decompress(ByteBuffer src, int srcOff, int srcLen, ByteBuffer dst, int dstOff,
                     int rawLen) throws IOException;
 
-    /** The codec named by {@link GsmConf#compressAlgo()}. */
+    /** The codec named by {@code GsmConf#compressAlgo()}. */
     static GsmCodec fromConf(GsmConf conf) {
         String algo = conf.compressAlgo();
         switch (algo) {

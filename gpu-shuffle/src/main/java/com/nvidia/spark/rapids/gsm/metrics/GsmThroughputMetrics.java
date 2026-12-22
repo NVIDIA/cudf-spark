@@ -25,8 +25,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
- * The GSM store's throughput counters, in one Dropwizard {@link MetricRegistry}. They are
- * cumulative and never reset. Writers go through {@link GsmGauges}. Every metric is registered
+ * The GSM store's throughput counters, in one Dropwizard {@code MetricRegistry}. They are
+ * cumulative and never reset. Writers go through {@code GsmGauges}. Every metric is registered
  * in the static initializer, so an idle store reports 0 rather than nothing.
  */
 public final class GsmThroughputMetrics {

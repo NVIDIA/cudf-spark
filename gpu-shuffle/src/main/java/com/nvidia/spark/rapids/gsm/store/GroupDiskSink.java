@@ -29,11 +29,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 
 /**
- * The disk stage of one {@link MapOutputBatchWrite}. Each compressed group the write hands it
- * ({@link #drain}) is appended to the batch's .cdata file by {@link GsmDiskSink}. When the
+ * The disk stage of one {@code MapOutputBatchWrite}. Each compressed group the write hands it
+ * ({@code #drain}) is appended to the batch's .cdata file by {@code GsmDiskSink}. When the
  * group append is written, the write publishes the blocks to the compressed-disk tier
- * ({@link MapOutputBatchWrite#groupOnDisk}) and counts the drain done. At finalize the write
- * calls {@link #sync} to fsync the file. The write has no GroupDiskSink in memory-only mode.
+ * ({@code MapOutputBatchWrite#groupOnDisk}) and counts the drain done. At finalize the write
+ * calls {@code #sync} to fsync the file. The write has no GroupDiskSink in memory-only mode.
  *
  * <p>The countdown of drains is the write's, because the write lives until the last drain ends.
  */

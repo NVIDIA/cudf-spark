@@ -37,16 +37,16 @@ import java.util.logging.Logger;
  * Compresses batches partition by partition, in groups of partitions.
  *
  * <p>A batch is one host slab holding N partitions at {@code partitionOffsets[p]..[p+1]}.
- * {@link #submit} splits it into groups of {@link #compressGroupSize} partitions and queues one
- * {@link GroupTask} per group on a pool of {@link #compressorThreads} threads. Groups wait in the
+ * {@code #submit} splits it into groups of {@code #compressGroupSize} partitions and queues one
+ * {@code GroupTask} per group on a pool of {@code #compressorThreads} threads. Groups wait in the
  * pool's queue in arrival order, and a batch's groups are queued together.
  *
  * <p>Per partition: one codec call into per-thread scratch, copied into an exact-size
- * {@link CompressedBlockCache} block. Everything else goes to the batch's
- * {@link CompressionListener}: each block, each failure, each finished group, and the end of
+ * {@code CompressedBlockCache} block. Everything else goes to the batch's
+ * {@code CompressionListener}: each block, each failure, each finished group, and the end of
  * the batch. The compressor does not know about map outputs, tiers or the disk.
  *
- * <p>Memory backpressure is not applied here. {@link CompressedBlockCache#allocate} evicts and
+ * <p>Memory backpressure is not applied here. {@code CompressedBlockCache#allocate} evicts and
  * blocks the compressor thread until the pageable pool has room.
  */
 public final class GsmPartitionGroupedCompressor {
@@ -70,11 +70,11 @@ public final class GsmPartitionGroupedCompressor {
     /** Maximum number of partitions compressed as one group within a batch. */
     private final int compressGroupSize;
 
-    /** {@link #compressorThreads} threads. Groups wait in its FIFO queue for a free thread. */
+    /** {@code #compressorThreads} threads. Groups wait in its FIFO queue for a free thread. */
     private final ThreadPoolExecutor compressPool;
 
     /** Held while one batch's groups are queued, so the groups of two batches do not
-     *  interleave, and while {@link #close} shuts the pool. */
+     *  interleave, and while {@code #close} shuts the pool. */
     private final Object enqueueLock = new Object();
 
     public GsmPartitionGroupedCompressor(CompressedBlockCache blockCache,
@@ -107,7 +107,7 @@ public final class GsmPartitionGroupedCompressor {
 
     /**
      * Queue the groups of the batch in {@code slab} together. The slab must stay valid until
-     * {@link CompressionListener#onCompressed}. Groups that are not queued, because the pool is
+     * {@code CompressionListener#onCompressed}. Groups that are not queued, because the pool is
      * closed or the queue threw, are cancelled, so {@code listener} always hears
      * {@code onCompressed}.
      *
@@ -152,7 +152,7 @@ public final class GsmPartitionGroupedCompressor {
     }
 
     /** Remove and cancel every queued group whose listener no longer wants it to run
-     *  ({@link CompressionListener#shouldRun} false). A group a thread already took asks the
+     *  ({@code CompressionListener#shouldRun} false). A group a thread already took asks the
      *  same question before it compresses. */
     void dropCancelled() {
         for (Runnable r : compressPool.getQueue().toArray(new Runnable[0])) {
@@ -297,7 +297,7 @@ public final class GsmPartitionGroupedCompressor {
         batch.listener.onGroupCompressed(blocks, lens, reduceIds, sizeMiB, n, stats);
     }
 
-    /** {@code len} rounded up to {@link #blockAlign}. */
+    /** {@code len} rounded up to {@code #blockAlign}. */
     private int padded(int len) {
         return (int) GsmUtil.alignUp(len, blockAlign);
     }

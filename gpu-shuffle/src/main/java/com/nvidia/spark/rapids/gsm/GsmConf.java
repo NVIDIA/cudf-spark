@@ -41,7 +41,7 @@ public final class GsmConf {
     /** Namespace every GSM option lives under. */
     private static final String GSM_PREFIX = "spark.cudf.gsm.";
 
-    /** Every GSM key an accessor reads. Filled by {@link #gsmKey}, so it is declared first. */
+    /** Every GSM key an accessor reads. Filled by {@code #gsmKey}, so it is declared first. */
     private static final Set<String> KNOWN_KEYS = new HashSet<>();
 
     /** Register a GSM key as known and return it. */
@@ -101,7 +101,7 @@ public final class GsmConf {
         return byteConf(PINNED_POOL_SIZE_KEY, "2g");
     }
 
-    /** Pinned bytes GSM ingest may borrow (default {@link #pinnedPoolSize()}). A larger budget
+    /** Pinned bytes GSM ingest may borrow (default {@code #pinnedPoolSize()}). A larger budget
      *  admits work that preferPinned silently serves from pageable memory the pinned pool does
      *  not account for. */
     public long ingestBudgetBytes() {
@@ -110,7 +110,7 @@ public final class GsmConf {
 
     /** Compressed block cache limit in MiB. The default is {@code pageablePoolBytes} in MiB when
      *  that is set, else 28000. 0 holds no compressed block in memory: see
-     *  {@link com.nvidia.spark.rapids.gsm.store.CompressedBlockCache}. */
+     *  {@code com.nvidia.spark.rapids.gsm.store.CompressedBlockCache}. */
     public int maxCompressedCachedMb() {
         String pageable = resolve(PAGEABLE_POOL_BYTES_KEY, null);
         String def = pageable == null ? "28000"
@@ -196,7 +196,7 @@ public final class GsmConf {
         return boolConf(DISK_SINK_DIRECT_IO_KEY, "false");
     }
 
-    /** With {@link #diskSinkDirectIO}, write each block straight from its pool buffer instead of
+    /** With {@code #diskSinkDirectIO}, write each block straight from its pool buffer instead of
      *  through the staging copy (default false). Blocks are then allocated 4096-aligned and
      *  4096-padded, and each starts at a 4096-aligned file offset. */
     public boolean diskSinkDirectIOZeroCopy() {

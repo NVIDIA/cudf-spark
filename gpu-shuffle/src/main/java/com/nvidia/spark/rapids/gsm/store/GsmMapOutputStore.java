@@ -38,22 +38,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * w.commit();                                    // or w.abort(cause) if anything failed
  * </pre>
  * The caller copies by CUDA IPC (YARN auxiliary service) or by a local device-to-host copy
- * (local mode). From {@link MapOutputBatchWrite#commit} on, the write runs compression
- * ({@link GsmPartitionGroupedCompressor}) into {@link CompressedBlockCache}, the drains to a
- * per-(map, batch) {@code .cdata} file ({@link GsmDiskSink}), and its own finalize. Drained
+ * (local mode). From {@code MapOutputBatchWrite#commit} on, the write runs compression
+ * ({@code GsmPartitionGroupedCompressor}) into {@code CompressedBlockCache}, the drains to a
+ * per-(map, batch) {@code .cdata} file ({@code GsmDiskSink}), and its own finalize. Drained
  * blocks leave memory as the block cache evicts them.
  *
- * <p>Owns the registry of {@link MapOutput}s: created by {@link #beginBatch} or {@link #sealMap},
- * removed by {@link #removeShuffle} or {@link #removeApp}.
+ * <p>Owns the registry of {@code MapOutput}s: created by {@code #beginBatch} or {@code #sealMap},
+ * removed by {@code #removeShuffle} or {@code #removeApp}.
  *
  * <p>Each task attempt writes its own map output. GSM does not support
  * {@code spark.shuffle.useOldFetchProtocol=true}. With the default protocol Spark's mapId is the
- * task attempt id, so two attempts of a map never share a {@link MapOutputId} and the store never
+ * task attempt id, so two attempts of a map never share a {@code MapOutputId} and the store never
  * chooses between attempts. Under the old protocol the mapId is the partition id and attempts
  * would collide, so the executor must not use GSM with it.
  *
  * <p>Thread-safe. A fetch arriving before all of a map's batches commit blocks on that map's
- * output {@link CompletableFuture}.
+ * output {@code CompletableFuture}.
  */
 public class GsmMapOutputStore implements Closeable {
 
@@ -98,8 +98,8 @@ public class GsmMapOutputStore implements Closeable {
 
     /**
      * Register one batch of a map output and borrow its ingest slab, blocking while the ingest
-     * budget is exhausted. The caller copies the batch into {@link MapOutputBatchWrite#slab}
-     * and calls {@link MapOutputBatchWrite#commit}, or {@link MapOutputBatchWrite#abort}. An
+     * budget is exhausted. The caller copies the batch into {@code MapOutputBatchWrite#slab}
+     * and calls {@code MapOutputBatchWrite#commit}, or {@code MapOutputBatchWrite#abort}. An
      * empty batch gets no slab and is finished here. If the borrow throws, the write has
      * aborted itself.
      */

@@ -27,9 +27,9 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 /**
- * One ingested batch of a {@link MapOutput}, created by {@link MapOutput#addBatch} before
- * compression. Readers serve each partition from {@link #compressedMemSlots} or from
- * {@link #compressedFileOffsets}.
+ * One ingested batch of a {@code MapOutput}, created by {@code MapOutput#addBatch} before
+ * compression. Readers serve each partition from {@code #compressedMemSlots} or from
+ * {@code #compressedFileOffsets}.
  */
 final class MapOutputBatch implements EvictableBlocks {
 
@@ -70,11 +70,11 @@ final class MapOutputBatch implements EvictableBlocks {
 
     // ---- Disk tier ----
 
-    /** Value of {@link #compressedFileOffsets} for a partition not on disk yet. */
+    /** Value of {@code #compressedFileOffsets} for a partition not on disk yet. */
     static final long NOT_ON_DISK = -1L;
 
     /** Per-partition offset of the compressed block in this batch's .cdata file. It is
-     *  {@link #NOT_ON_DISK} until the block is written, and 0 for an empty partition. One atomic
+     *  {@code #NOT_ON_DISK} until the block is written, and 0 for an empty partition. One atomic
      *  element carries both "on disk" and the offset, so a reader never sees one without the
      *  other. */
     private final AtomicLongArray compressedFileOffsets;

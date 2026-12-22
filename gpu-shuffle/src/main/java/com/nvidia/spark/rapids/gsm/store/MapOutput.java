@@ -27,12 +27,12 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * One map output, keyed by (appId, shuffleId, mapId): its {@link MapOutputBatch}es, each served
+ * One map output, keyed by (appId, shuffleId, mapId): its {@code MapOutputBatch}es, each served
  * per partition from the compressed-mem or compressed-disk tier.
  *
  * <p>Lifecycle: the state is registered (refs = 1), then batches are added and compressed. The
  * batch count is recorded (SealMap or a final batch). Once every batch is in memory or on disk,
- * {@link #trySeal} completes {@link #outputFuture}. When refs reaches 0, {@link #release}
+ * {@code #trySeal} completes {@code #outputFuture}. When refs reaches 0, {@code #release}
  * unlinks the .cdata files.
  */
 final class MapOutput {
@@ -69,19 +69,19 @@ final class MapOutput {
     // ---- Lifecycle ----
 
     /** Starts at 1, the registration reference, which removeShuffle or removeApp releases. Each
-     *  in-flight batch holds one more reference. {@link #release} unlinks the files when the count
+     *  in-flight batch holds one more reference. {@code #release} unlinks the files when the count
      *  reaches 0. */
     private final AtomicInteger refs = new AtomicInteger(1);
 
-    /** Set by {@link #cleanup} and {@link #cleanupForAppRemoval}. Queued compression groups
+    /** Set by {@code #cleanup} and {@code #cleanupForAppRemoval}. Queued compression groups
      *  discard themselves once it is set. */
     private volatile boolean removed;
 
-    /** Set by {@link #cleanupForAppRemoval}: the executor dirs' owner deletes the .cdata files,
+    /** Set by {@code #cleanupForAppRemoval}: the executor dirs' owner deletes the .cdata files,
      *  so the last reference does not unlink them. */
     private volatile boolean filesLeftToDirOwner;
 
-    /** Completed by {@link #trySeal}, or failed by {@link #failOutput} on tear-down. */
+    /** Completed by {@code #trySeal}, or failed by {@code #failOutput} on tear-down. */
     private final CompletableFuture<MapOutput> outputFuture = new CompletableFuture<>();
 
     /** Created by the writer's first beginBatch, so numPartitions is known. */
@@ -102,7 +102,7 @@ final class MapOutput {
     }
 
     /** This map's .cdata file for {@code batchIndex}, in its executor's registered dirs. Use
-     *  {@link MapOutputBatch#cdataFile}. */
+     *  {@code MapOutputBatch#cdataFile}. */
     File cdataFile(int batchIndex) {
         return fileManager.partFileCompressedBatch(id.appId, execId, id.shuffleId, id.mapId,
             batchIndex);
@@ -112,7 +112,7 @@ final class MapOutput {
 
     /** Add batch {@code batchIndex}, or return the existing one (a duplicate RPC).
      *  {@code partitionOffsets} holds numPartitions + 1 offsets. {@code hasRows} may be null,
-     *  see {@link MapOutputBatch}. */
+     *  see {@code MapOutputBatch}. */
     MapOutputBatch addBatch(int batchIndex, long[] partitionOffsets, boolean[] hasRows) {
         return batches.computeIfAbsent(batchIndex,
             i -> new MapOutputBatch(this, i, partitionOffsets, hasRows));
@@ -170,7 +170,7 @@ final class MapOutput {
         tearDown("REMOVED", null, cause);
     }
 
-    /** Tear down this state at removeApp: as {@link #cleanup}, but the .cdata files are left to
+    /** Tear down this state at removeApp: as {@code #cleanup}, but the .cdata files are left to
      *  the executor dirs' owner (YARN, or DiskBlockManager in local mode), which deletes them at
      *  app end. */
     void cleanupForAppRemoval(Throwable cause) {
@@ -230,14 +230,14 @@ final class MapOutput {
         trySeal();
     }
 
-    /** Set {@link #numBatches} once. Returns false for a duplicate. */
+    /** Set {@code #numBatches} once. Returns false for a duplicate. */
     synchronized boolean recordNumBatches(int n) {
         if (numBatches >= 0) return false;
         numBatches = n;
         return true;
     }
 
-    /** Complete the output future if {@link #readyToSeal}. Idempotent, and one caller wins. */
+    /** Complete the output future if {@code #readyToSeal}. Idempotent, and one caller wins. */
     void trySeal() {
         if (readyToSeal() && outputFuture.complete(this)) {
             GsmLife.event(lifeMap(), "SEALED", null);

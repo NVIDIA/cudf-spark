@@ -21,7 +21,7 @@ package com.nvidia.spark.rapids.gsm.store;
  * registries. Includes appId because one store can serve many apps (one store per NodeManager
  * in the YARN auxiliary service). The mapId is Spark's task attempt id, so each attempt of a map
  * has its own key. GSM does not support {@code spark.shuffle.useOldFetchProtocol=true}, where
- * the mapId is the partition id. {@link #toString()} renders {@code appId/shuffleId/mapId}.
+ * the mapId is the partition id. {@code #toString()} renders {@code appId/shuffleId/mapId}.
  */
 public final class MapOutputId {
     final String appId;

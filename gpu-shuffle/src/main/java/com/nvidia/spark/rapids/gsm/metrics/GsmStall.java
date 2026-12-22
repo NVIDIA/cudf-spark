@@ -23,7 +23,7 @@ import java.util.logging.Logger;
  * One greppable {@code [GSM_STALL]} log line for every budget stall in the GSM server. Every
  * blocking admission budget reports here.
  *
- * <p>{@link #proceed} logs when a caller acquires after waiting. Format:
+ * <p>{@code #proceed} logs when a caller acquires after waiting. Format:
  * <pre>[GSM_STALL] budget=&lt;name&gt; op=proceed waitedMs=&lt;ms&gt; held=&lt;used&gt;/&lt;limit&gt;MiB waiters=&lt;n&gt; ctx=&lt;who&gt;</pre>
  * Unknown numbers are {@code -1}, and a null context prints {@code -}. Nothing is formatted
  * when the logger is disabled.

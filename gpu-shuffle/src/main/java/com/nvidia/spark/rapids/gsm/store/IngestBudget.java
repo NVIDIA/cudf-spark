@@ -28,7 +28,7 @@ import java.util.logging.Logger;
 /**
  * Byte budget for the ingest staging slabs (the host buffers the device-to-host copy writes
  * into). It is a gate, not a pool: each borrow allocates a pinned-preferred
- * {@link HostMemoryBuffer} from cuDF's PinnedMemoryPool, and each release closes it back. The
+ * {@code HostMemoryBuffer} from cuDF's PinnedMemoryPool, and each release closes it back. The
  * cap bounds GSM ingest's share of the pinned pool, which in local mode is shared with cuDF and
  * the plugin.
  *
@@ -46,7 +46,7 @@ public final class IngestBudget {
     /** Bytes borrowed and not yet released. Guarded by this object's monitor. */
     private long usedBytes = 0L;
 
-    /** Threads blocked in {@link #borrow}. */
+    /** Threads blocked in {@code #borrow}. */
     private final AtomicInteger waiters = new AtomicInteger();
 
     public IngestBudget(long budgetBytes) {
@@ -74,7 +74,7 @@ public final class IngestBudget {
     /**
      * Borrow a {@code size}-byte slab, blocking until it fits in the budget. A borrow larger than
      * the whole budget is admitted only when nothing else is held, and blocks every other borrow
-     * until it is released. The caller must return the slab with {@link #release}.
+     * until it is released. The caller must return the slab with {@code #release}.
      */
     public HostMemoryBuffer borrow(long size) {
         if (size <= 0L) {

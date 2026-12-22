@@ -21,12 +21,12 @@ import com.nvidia.spark.rapids.gsm.GsmUtil;
 /**
  * One batch's instants on the write path and its codec-call sums, appended to the per-batch
  * {@code [GSM_TPUT]} line. A log reader gets the time each raw byte is held (slab borrow start
- * -> compress-done), the ingest wait at the {@link IngestBudget}, and per-call codec sums that
+ * -> compress-done), the ingest wait at the {@code IngestBudget}, and per-call codec sums that
  * add across batches, so the fixed per-call cost and the codec rate can be fit by least squares
  * over a whole run.
  *
- * <p>The store records the ingest instants itself: beginBatch entry ({@link #recordArrived}),
- * the slab borrow in beginBatch, and the copy end at {@link MapOutputBatchWrite#commit}, the
+ * <p>The store records the ingest instants itself: beginBatch entry ({@code #recordArrived}),
+ * the slab borrow in beginBatch, and the copy end at {@code MapOutputBatchWrite#commit}, the
  * first store call after the device-to-host copy. Group and codec records come from compressor
  * threads, drain records from drain threads.
  */

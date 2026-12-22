@@ -19,7 +19,7 @@ package com.nvidia.spark.rapids.gsm.store;
 import ai.rapids.cudf.HostMemoryBuffer;
 
 /**
- * The partitions' compressed blocks of one batch, as {@link CompressedBlockCache} sees them. The
+ * The partitions' compressed blocks of one batch, as {@code CompressedBlockCache} sees them. The
  * cache queues groups of them once they are on disk, takes a block when it evicts it, and takes
  * every remaining block when the batch is removed.
  */

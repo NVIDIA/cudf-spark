@@ -18,8 +18,8 @@ package com.nvidia.spark.rapids.gsm.store;
 import com.nvidia.spark.rapids.gsm.GsmUtil;
 
 /**
- * The per-batch log lines of a finalized {@link MapOutputBatchWrite}, built from the totals of
- * its two stages and its {@link WriteTimeline}. The write builds one at finalize.
+ * The per-batch log lines of a finalized {@code MapOutputBatchWrite}, built from the totals of
+ * its two stages and its {@code WriteTimeline}. The write builds one at finalize.
  */
 final class BatchWriteReport {
 
@@ -87,7 +87,7 @@ final class BatchWriteReport {
      * </ul>
      * {@code allocMsSum} is the compressed-buffer allocate time summed over compressor threads.
      * {@code drainMsSum} minus {@code writeMsSum} is the drains' file-lock wait and open time.
-     * The {@link WriteTimeline} fields follow (time in each pool, codec-call sums).
+     * The {@code WriteTimeline} fields follow (time in each pool, codec-call sums).
      */
     String throughputLine(long fsyncNs) {
         long d2hNs = timeline.d2hNs();

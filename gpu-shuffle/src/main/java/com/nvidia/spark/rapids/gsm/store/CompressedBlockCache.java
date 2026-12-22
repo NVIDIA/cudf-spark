@@ -33,23 +33,23 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * The compressed blocks held in host memory. They live in cudf's {@link PageableMemoryPool}, one
+ * The compressed blocks held in host memory. They live in cudf's {@code PageableMemoryPool}, one
  * per JVM. This class creates the pool if it does not exist yet, allocates each compressed block
- * from it, and evicts drained blocks to make room. It shuts the pool down at {@link #close} only
+ * from it, and evicts drained blocks to make room. It shuts the pool down at {@code #close} only
  * when it was created as the pool's owner.
  *
  * <p>Limit: the blocks allocated here hold at most {@code spark.cudf.gsm.maxCompressedCachedMB}
  * of the pool, or the whole pool if it is smaller. The limit applies when the pool was created
  * elsewhere with a different size.
  *
- * <p>Allocation: {@link #allocate} tries the pool. When the limit is reached, the pool is full,
+ * <p>Allocation: {@code #allocate} tries the pool. When the limit is reached, the pool is full,
  * or no free block is large enough (the native pool's best-fit free list fragments), it evicts
  * and retries. When
  * nothing can be evicted it waits for a drain to queue a group. It fails after
  * {@code spark.cudf.gsm.compressedPoolWaitTimeoutMs} (default 5 minutes, 0 waits without a
  * deadline).
  *
- * <p>Eviction: once a compression group is written to disk, {@link #onDrained} queues it.
+ * <p>Eviction: once a compression group is written to disk, {@code #onDrained} queues it.
  * Eviction takes groups from the head, so blocks are evicted in the order their drains finished.
  * Reads do not reorder the queue. A block not yet on disk is not queued, so it is not evicted.
  * An evicted block's memory returns to the pool when its last reference is released, which can
@@ -57,13 +57,13 @@ import java.util.logging.Logger;
  *
  * <p>Accounting: cudf's pool does not report its allocated bytes, so this class counts them
  * until each buffer's last close. The native pool ({@code pageable_pool_resource}) rounds every
- * allocation up to {@link #ALIGNMENT} bytes, and the count uses the same rounding.
+ * allocation up to {@code #ALIGNMENT} bytes, and the count uses the same rounding.
  *
  * <p>Zero budget ({@code maxCompressedCachedMB} 0): no block is held in memory once it is on
  * disk. The pool is not created. Each block is allocated with malloc, without a limit or a wait,
  * and is released as soon as its drain has written it, as with dropLocalAfterDisk. The blocks in
  * memory are then those between compression and their drain, which the writes bound: see
- * {@link MapOutputBatchWrite}.
+ * {@code MapOutputBatchWrite}.
  */
 public final class CompressedBlockCache implements Closeable {
 
@@ -81,7 +81,7 @@ public final class CompressedBlockCache implements Closeable {
      *  allocations in progress. */
     private final AtomicLong allocatedBytes = new AtomicLong();
 
-    /** Peak of {@link #allocatedBytes}. */
+    /** Peak of {@code #allocatedBytes}. */
     private final AtomicLong peakBytes = new AtomicLong();
 
     // ---- Allocation wait ----
@@ -89,14 +89,14 @@ public final class CompressedBlockCache implements Closeable {
     /** How long one wait for freed memory lasts. It bounds the delay after a missed signal. */
     private static final long FREE_WAIT_MS = 50L;
 
-    /** Shut the pool down at {@link #close}. */
+    /** Shut the pool down at {@code #close}. */
     private final boolean ownsPool;
 
     /** Allocation deadline in ms. 0 waits without a deadline. */
     private final long waitTimeoutMs;
 
     /** Signalled when a group is queued or an evict frees memory. Threads blocked in
-     *  {@link #allocate} wait on it. */
+     *  {@code #allocate} wait on it. */
     private final ReentrantLock waitLock = new ReentrantLock();
     private final Condition freed = waitLock.newCondition();
 
@@ -135,7 +135,7 @@ public final class CompressedBlockCache implements Closeable {
      * {@code spark.cudf.gsm.compressedPoolWaitTimeoutMs} and
      * {@code spark.cudf.gsm.compress.dropLocalAfterDisk}.
      *
-     * @param ownsPool true when GSM owns the pool and {@link #close} shuts it down: GSM as the
+     * @param ownsPool true when GSM owns the pool and {@code #close} shuts it down: GSM as the
      *     NodeManager's auxiliary service, or a standalone bench. False in local mode, where GSM
      *     runs in the executor and leaves the pool to the executor's process.
      * @throws IOException if the pool cannot be created
@@ -224,7 +224,7 @@ public final class CompressedBlockCache implements Closeable {
         return allocate(bytes, 1);
     }
 
-    /** As {@link #allocate(int)}, with the block's address a multiple of {@code alignment} (a
+    /** As {@code #allocate(int)}, with the block's address a multiple of {@code alignment} (a
      *  power of two). */
     HostMemoryBuffer allocate(int bytes, int alignment) {
         if (zeroBudget) {
@@ -387,7 +387,7 @@ public final class CompressedBlockCache implements Closeable {
 
     /** A group's blocks are on disk, so they can leave memory. Queue them for eviction as one
      *  node, or with dropLocalAfterDisk release them now. Wakes threads blocked in
-     *  {@link #allocate}. */
+     *  {@code #allocate}. */
     void onDrained(EvictableBlocks entry, int[] partitions, int[] sizeMiB) {
         if (dropLocalAfterDisk) {
             for (int i = 0; i < partitions.length; i++) {
@@ -404,7 +404,7 @@ public final class CompressedBlockCache implements Closeable {
 
     // ---- Eviction ----
 
-    /** What one {@link #evict} call did. A released block can stay pinned by another holder, so
+    /** What one {@code #evict} call did. A released block can stay pinned by another holder, so
      *  the allocator retries the pool to learn whether memory became available. */
     private static final class EvictResult {
 
@@ -428,7 +428,7 @@ public final class CompressedBlockCache implements Closeable {
      * Evict groups from the head until {@code needMiB} is freed or the queue is empty. Wakes
      * waiters if anything was freed.
      *
-     * <p>Every queued block is on disk: a group is queued by {@link #onDrained} only after the
+     * <p>Every queued block is on disk: a group is queued by {@code #onDrained} only after the
      * drain thread published its file offsets, and the queue's offer happens-before the poll
      * here. So no block is evicted from its only servable tier.
      */
@@ -480,7 +480,7 @@ public final class CompressedBlockCache implements Closeable {
     // ---- Teardown ----
 
     /** Release the entry's blocks still in memory (removeShuffle, removeApp, close). Its queue
-     *  nodes become stale: evict skips them and {@link #removeStaleGroups} drops them. */
+     *  nodes become stale: evict skips them and {@code #removeStaleGroups} drops them. */
     void releaseSlotsFor(EvictableBlocks entry) {
         boolean freedAny = false;
         for (int p = 0; p < entry.numPartitions(); p++) {
@@ -513,7 +513,7 @@ public final class CompressedBlockCache implements Closeable {
         return allocatedBytes.get();
     }
 
-    /** Peak of {@link #allocatedBytes}. */
+    /** Peak of {@code #allocatedBytes}. */
     long peakBytes() {
         return peakBytes.get();
     }

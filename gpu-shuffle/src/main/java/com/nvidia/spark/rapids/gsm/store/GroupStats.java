@@ -17,7 +17,7 @@ package com.nvidia.spark.rapids.gsm.store;
 
 /**
  * Timings and codec sums of one compress group, filled by the compressor thread that ran it and
- * passed to {@link CompressionListener#onGroupCompressed}. The codec sums are kept so the fixed
+ * passed to {@code CompressionListener#onGroupCompressed}. The codec sums are kept so the fixed
  * per-call cost and the codec rate can be fit by least squares over many groups.
  */
 final class GroupStats {
@@ -29,7 +29,7 @@ final class GroupStats {
     final long startNs;
     long endNs;
 
-    /** {@link CompressedBlockCache#allocate} time, summed. */
+    /** {@code CompressedBlockCache#allocate} time, summed. */
     long allocNs;
 
     long codecCalls;

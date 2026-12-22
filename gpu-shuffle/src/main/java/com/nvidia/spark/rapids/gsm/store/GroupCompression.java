@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 
 /**
- * The compression stage of one {@link MapOutputBatchWrite}, created when the write commits. It
- * is the {@link CompressionListener} of the write's batch: it passes each compressed partition
+ * The compression stage of one {@code MapOutputBatchWrite}, created when the write commits. It
+ * is the {@code CompressionListener} of the write's batch: it passes each compressed partition
  * and each finished group to the write, sums the groups' timings, and tells the write when the
  * batch is compressed. It talks only to its write.
  */
@@ -41,7 +41,7 @@ final class GroupCompression implements CompressionListener {
     /** Partitions per group, except the last. */
     private final int groupSize;
 
-    /** Set by {@link #onCompressed} if a group did not run. */
+    /** Set by {@code #onCompressed} if a group did not run. */
     private volatile boolean cancelled;
 
     // ---- Timing ----

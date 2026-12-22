@@ -25,8 +25,8 @@ import org.apache.spark.network.shuffle.ExecutorDiskUtils;
  * Resolves and removes the on-disk paths of GSM map output.
  *
  * <p>Files go into the {@code DiskBlockManager} dirs the executor registered
- * ({@link #registerExecutorDirs}), at the path its {@code DiskBlockManager} would use
- * ({@link ExecutorDiskUtils#getFilePath}). YARN deletes those dirs at app end. An unregistered
+ * ({@code #registerExecutorDirs}), at the path its {@code DiskBlockManager} would use
+ * ({@code ExecutorDiskUtils#getFilePath}). YARN deletes those dirs at app end. An unregistered
  * (app, exec) fails. There is no fallback dir.
  *
  * <p>The NodeManager user must be able to write the executor's dirs. That holds when the

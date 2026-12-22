@@ -33,12 +33,12 @@ import java.util.logging.Logger;
  * compressed bytes, and compress, queue, codec and file-write time. The executor's write time
  * does not include this cost, because compression runs after the store has taken the batch.
  *
- * <p>Each finalized batch is recorded with {@link #recordMapWriteCost}, and its
- * {@code [GSM] compressed} line is logged with {@link #logBatch}: at INFO if its compression
+ * <p>Each finalized batch is recorded with {@code #recordMapWriteCost}, and its
+ * {@code [GSM] compressed} line is logged with {@code #logBatch}: at INFO if its compression
  * took at least {@code spark.cudf.gsm.compress.logMs}, else at FINE. A shuffle's totals are
  * logged as {@code [GSM_COMP_SHUFFLE]} at most every 5 s while it is written, and once more as
  * {@code [GSM_WRITE_COST]}, with its most expensive maps, when it is removed
- * ({@link #removeShuffle}, {@link #removeApp}).
+ * ({@code #removeShuffle}, {@code #removeApp}).
  */
 public final class GsmCompressionStats {
 
@@ -114,7 +114,7 @@ public final class GsmCompressionStats {
     // ---- Log lines ----
 
     /** Log {@code [GSM_COMP_SHUFFLE]} for {@code shuffle} if its last one is at least
-     *  {@link #PROGRESS_LOG_NS} old. One caller wins a race. */
+     *  {@code #PROGRESS_LOG_NS} old. One caller wins a race. */
     private static void maybeLogProgress(ShuffleWriteCost shuffle) {
         long now = System.nanoTime();
         long last = shuffle.lastLogNs.get();
@@ -143,7 +143,7 @@ public final class GsmCompressionStats {
     }
 
     /** Log {@code [GSM_WRITE_COST]} for a removed shuffle: its totals and its
-     *  {@link #TOP_MAPS_REPORTED} most expensive maps by compress time. Nothing for null or a
+     *  {@code #TOP_MAPS_REPORTED} most expensive maps by compress time. Nothing for null or a
      *  shuffle with no batches. */
     private static void logWriteCost(ShuffleWriteCost shuffle) {
         if (shuffle == null || shuffle.batches.get() == 0L) {
@@ -239,7 +239,7 @@ public final class GsmCompressionStats {
         /** When the last {@code [GSM_COMP_SHUFFLE]} line was logged, 0 before the first. */
         final AtomicLong lastLogNs = new AtomicLong();
 
-        /** Per-map cost, at most {@link #MAX_TRACKED_MAPS} maps. */
+        /** Per-map cost, at most {@code #MAX_TRACKED_MAPS} maps. */
         final ConcurrentHashMap<Long, WriteCost> maps = new ConcurrentHashMap<>();
 
         ShuffleWriteCost(String appId, int shuffleId) {

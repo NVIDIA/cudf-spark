@@ -18,14 +18,14 @@ package com.nvidia.spark.rapids.gsm.store;
 import ai.rapids.cudf.HostMemoryBuffer;
 
 /**
- * What {@link GsmPartitionGroupedCompressor} reports for one submitted batch.
+ * What {@code GsmPartitionGroupedCompressor} reports for one submitted batch.
  *
  * <p>The compressor splits the batch into groups of partitions and runs each group on a
- * compressor thread. For a group it calls, in order: {@link #shouldRun} once, unless the batch is
- * already cancelled; {@link #onPartitionCompressed} for each non-empty partition it compressed;
- * {@link #onFailure} for each failure; and {@link #onGroupCompressed} once if the group ran. A
+ * compressor thread. For a group it calls, in order: {@code #shouldRun} once, unless the batch is
+ * already cancelled; {@code #onPartitionCompressed} for each non-empty partition it compressed;
+ * {@code #onFailure} for each failure; and {@code #onGroupCompressed} once if the group ran. A
  * group that does not run is cancelled. After every group is done, run or cancelled, it calls
- * {@link #onCompressed} exactly once. Different groups call from different threads.
+ * {@code #onCompressed} exactly once. Different groups call from different threads.
  */
 interface CompressionListener {
 
@@ -35,7 +35,7 @@ interface CompressionListener {
 
     /** Partition p was compressed into {@code block}, {@code compressedLen} bytes from
      *  {@code rawLen}. The compressor keeps its reference on the block and hands it over in
-     *  {@link #onGroupCompressed}, so a listener that keeps the block retains it. */
+     *  {@code #onGroupCompressed}, so a listener that keeps the block retains it. */
     void onPartitionCompressed(int p, HostMemoryBuffer block, int compressedLen, int rawLen);
 
     /** A partition or a group failed. {@code where} names it, e.g. {@code reduce=3} or

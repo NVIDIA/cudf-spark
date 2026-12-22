@@ -66,18 +66,18 @@ public class GsmNvtx {
     }
 
     /** Start an async range that may end on another thread; null when disabled. Close with
-     *  {@link #endRange(AutoCloseable)}. */
+     *  {@code #endRange(AutoCloseable)}. */
     public AutoCloseable startRange(String name) {
         return enabled ? new NvtxUniqueRange(name, DEFAULT_COLOR) : null;
     }
 
-    /** {@link #startRange(String)} for {@code name[detail]}; {@code detail} is only built when
+    /** {@code #startRange(String)} for {@code name[detail]}; {@code detail} is only built when
      *  NVTX is enabled. */
     public AutoCloseable startRange(String name, Supplier<String> detail) {
         return enabled ? new NvtxUniqueRange(name + "[" + detail.get() + "]", DEFAULT_COLOR) : null;
     }
 
-    /** End an async range previously returned by {@link #startRange(String)}. */
+    /** End an async range previously returned by {@code #startRange(String)}. */
     public void endRange(AutoCloseable handle) {
         if (handle != null) {
             try { handle.close(); } catch (Throwable ignored) { /* benign */ }
