@@ -165,15 +165,20 @@ object GpuShuffleCoalesceUtils {
       val newTargetSize = splitTargetSizeInHalfGpu(effectiveTarget).head
       val targetByteSize = newTargetSize.targetSize
 
-      var splitIndex = 1
-      var firstHalfSize = tableOperator.getDataLen(tables.head)
-      while (splitIndex < tables.length &&
-          firstHalfSize + tableOperator.getDataLen(tables(splitIndex)) <= targetByteSize) {
-        firstHalfSize += tableOperator.getDataLen(tables(splitIndex))
-        splitIndex += 1
+      var splitIndex = 0
+      var firstHalfSize = 0L
+      var i = 0
+      while (i < tables.length && splitIndex == 0) {
+        val tableSize = tableOperator.getDataLen(tables(i))
+        if (firstHalfSize + tableSize > targetByteSize && i > 0) {
+          splitIndex = i
+        } else {
+          firstHalfSize += tableSize
+        }
+        i += 1
       }
 
-      if (splitIndex == tables.length) {
+      if (splitIndex == 0) {
         splitIndex = tables.length / 2
         firstHalfSize = tables.take(splitIndex).map(tableOperator.getDataLen).sum
       }
@@ -601,20 +606,19 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
           }
           // Store the iterator so we can yield results one by one if splits occurred
           closeOnExcept(resultIter) { _ =>
-            if (resultIter.hasNext) {
-              val firstResult = resultIter.next()
-              closeOnExcept(firstResult) { _ =>
-                // If there are more results, store the iterator for subsequent calls
-                if (resultIter.hasNext) {
-                  pendingResultIter = Some(resultIter)
-                } else {
-                  resultIter.close()
-                }
-              }
-              firstResult
-            } else {
+            if (!resultIter.hasNext) {
               throw new IllegalStateException("withRetry returned empty iterator")
             }
+            val firstResult = resultIter.next()
+            closeOnExcept(firstResult) { _ =>
+              // If there are more results, store the iterator for subsequent calls
+              if (resultIter.hasNext) {
+                pendingResultIter = Some(resultIter)
+              } else {
+                resultIter.close()
+              }
+            }
+            firstResult
           }
         case None =>
           withRetryNoSplit(tablesSeq) { tablesSeq =>
@@ -635,16 +639,14 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
           if (batch.numRows > 0) {
             inputRowsMetric += batch.numRows()
             val tableColumn = batch.column(0).asInstanceOf[T]
-            val fitsTarget = !singleTableOnly && canAddToBatch(tableColumn)
+            batchCanGrow = canAddToBatch(tableColumn)
             serializedTables.addLast(tableColumn)
             // always add the first table to the batch even if its beyond the target limits
-            if (fitsTarget || numTablesInBatch == 0) {
+            if (batchCanGrow || numTablesInBatch == 0) {
               numTablesInBatch += 1
               numRowsInBatch += tableOperator.getNumRows(tableColumn)
               batchByteSize += tableOperator.getDataLen(tableColumn)
               batchCanGrow = !singleTableOnly && batchByteSize < targetBatchByteSize
-            } else {
-              batchCanGrow = false
             }
           } else {
             batch.close()

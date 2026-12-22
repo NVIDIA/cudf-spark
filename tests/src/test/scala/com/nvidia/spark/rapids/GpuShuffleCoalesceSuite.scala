@@ -440,34 +440,11 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
     }
   }
 
-  for (mode <- allSerModes.filter(_.kudoMode == RapidsConf.ShuffleKudoMode.CPU)) {
-    test(s"async ${mode.name} preserves the schema for all-zero and trailing zero-row input") {
-      withKudoSession {
-        withResource(buildBatch()) { orig =>
-          val bytes = mode.ser(orig)
-          val target = withResource(mode.deser(Seq(bytes)).next())(
-            GpuShuffleCoalesceUtils.getSerializedBufferSize)
-          assert(target > 0)
-          for (exactTarget <- Seq(false, true)) {
-            val first = if (exactTarget) mode.deser(Seq(bytes)) else Iterator.empty
-            val input = first ++ Iterator.fill(if (exactTarget) 1 else 2)(makeZeroRowBatch(mode))
-            val it = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
-              input, target, testTypes, mode.readOpt.copy(useAsync = true), noopMetrics)
-            withResource(it.asInstanceOf[GpuShuffleAsyncCoalesceIterator]) { reader =>
-              if (exactTarget) withResource(reader.next())(compareBatches(orig, _))
-              withResource(reader.next()) { empty =>
-                assertResult(0)(empty.numRows())
-                assertResult(testTypes.toSeq)(GpuColumnVector.extractTypes(empty).toSeq)
-              }
-              assert(!reader.hasNext)
-              assertResult(if (exactTarget) 1 else 0)(reader.executor.stats.numTasksScheduled)
-            }
-          }
-        }
-      }
-    }
-
-    test(s"async ${mode.name} reads three exact targets with one reservation") {
+  for {
+    mode <- allSerModes.filter(_.kudoMode == RapidsConf.ShuffleKudoMode.CPU)
+    (full, zeros) <- Seq((3, 0), (0, 2), (1, 1))
+  } {
+    test(s"async ${mode.name}: $full exact targets and $zeros zero-row batches, one reservation") {
       withKudoSession {
         withResource(buildBatch()) { orig =>
           val bytes = mode.ser(orig)
@@ -483,7 +460,9 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
           TrafficController.initialize(conf)
           val caller = Thread.currentThread()
           var callerReads = 0
-          val input = mode.deser(Seq.fill(3)(bytes)).map { cb =>
+          val batches = mode.deser(Seq.fill(full)(bytes)) ++ Iterator.fill(zeros)(
+            makeZeroRowBatch(mode))
+          val input = batches.map { cb =>
             if (Thread.currentThread() eq caller) callerReads += 1
             cb
           }
@@ -493,10 +472,15 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
             implicit val signaler: Signaler = ThreadSignaler
             failAfter(Span(10, Seconds)) {
               assert(reader.hasNext && callerReads == 0)
-              for (_ <- 1 to 3) withResource(reader.next())(compareBatches(orig, _))
+              for (_ <- 1 to full) withResource(reader.next())(compareBatches(orig, _))
+              if (zeros > 0) withResource(reader.next()) { empty =>
+                assertResult(0)(empty.numRows())
+                assertResult(testTypes.toSeq)(GpuColumnVector.extractTypes(empty).toSeq)
+              }
               assert(!reader.hasNext)
-              assertResult(1)(callerReads)
-              assertResult(2)(reader.executor.stats.numTasksScheduled)
+              assertResult(if (full == 0) zeros else 1)(callerReads)
+              val outputs = full + (if (zeros > 0) 1 else 0)
+              assertResult(outputs - 1)(reader.executor.stats.numTasksScheduled)
             }
           }
           assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
@@ -546,11 +530,11 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
           assert(halves.forall(_.targetSize.targetSize == 2 * perLen))
         }
         val Seq(first, second) = split(Seq.fill(3)(kudoBytes), 3 * perLen, perLen)
-        withResource(Seq(first)) { _ =>
-          withResource(GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(op, perLen)(second)) {
-            parts =>
-              assertResult(2 * perLen)(second.targetSize.targetSize)
-              assertResult(Seq(1, 1, 1))((first +: parts).map(_.length))
+        val retry = GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(op, perLen)
+        withResource(first: AutoCloseable) { _ =>
+          withResource(retry(second)) { parts =>
+            assertResult(2 * perLen)(second.targetSize.targetSize)
+            assertResult(Seq(1, 1, 1))((first +: parts).map(_.length))
           }
         }
         val zeroBytes = withResource(new ColumnarBatch(Array.empty, 5))(
