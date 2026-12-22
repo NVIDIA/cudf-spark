@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids
 
 import java.io.ObjectInputStream
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue, TimeUnit}
 
 import ai.rapids.cudf.{ColumnVector, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -85,10 +85,14 @@ private class ReadObjectDoublingBinaryScalaUDF(
 private object ParallelWorkerClassLoaderTracker {
   val readObjectObservations = new ConcurrentLinkedQueue[(Thread, ClassLoader)]()
   val applyObservations = new ConcurrentLinkedQueue[(Thread, ClassLoader)]()
+  @volatile var mutateInReadObject: ClassLoader = null
+  @volatile var mutateInApply: ClassLoader = null
 
   def clear(): Unit = {
     readObjectObservations.clear()
     applyObservations.clear()
+    mutateInReadObject = null
+    mutateInApply = null
   }
 }
 
@@ -101,14 +105,22 @@ private class ParallelWorkerClassLoaderTrackingUDF(
     val thread = Thread.currentThread()
     ParallelWorkerClassLoaderTracker.readObjectObservations.add(
       (thread, thread.getContextClassLoader))
+    val mutated = ParallelWorkerClassLoaderTracker.mutateInReadObject
+    if (mutated != null) {
+      thread.setContextClassLoader(mutated)
+    }
   }
 
   override def apply(x: Any): Any = {
+    val thread = Thread.currentThread()
     if (!recordedApply) {
       recordedApply = true
-      val thread = Thread.currentThread()
       ParallelWorkerClassLoaderTracker.applyObservations.add(
         (thread, thread.getContextClassLoader))
+    }
+    val mutated = ParallelWorkerClassLoaderTracker.mutateInApply
+    if (mutated != null) {
+      thread.setContextClassLoader(mutated)
     }
     if (shouldThrow) {
       throw new IllegalStateException("expected parallel udf failure")
@@ -219,6 +231,7 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
     val originalClassLoader = thread.getContextClassLoader
     val staleWorkerClassLoader = new ClassLoader(originalClassLoader) {}
     val taskClassLoader = new ClassLoader(originalClassLoader) {}
+    val mutatedClassLoader = new ClassLoader(originalClassLoader) {}
 
     try {
       thread.setContextClassLoader(staleWorkerClassLoader)
@@ -234,6 +247,29 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
         }
       }
       assert(thread.getContextClassLoader eq staleWorkerClassLoader)
+
+      // When previousClassLoader eq classLoader, TCCL mutations inside the body must still be
+      // undone in finally on both normal completion and failure.
+      thread.setContextClassLoader(taskClassLoader)
+      GpuCpuBridgeExpression.withThreadContextClassLoader(taskClassLoader) {
+        thread.setContextClassLoader(mutatedClassLoader)
+      }
+      assert(thread.getContextClassLoader eq taskClassLoader)
+
+      intercept[IllegalStateException] {
+        GpuCpuBridgeExpression.withThreadContextClassLoader(taskClassLoader) {
+          thread.setContextClassLoader(mutatedClassLoader)
+          throw new IllegalStateException("expected")
+        }
+      }
+      assert(thread.getContextClassLoader eq taskClassLoader)
+
+      // Even with a null target classLoader, mutations inside the body must be restored.
+      GpuCpuBridgeExpression.withThreadContextClassLoader(null) {
+        assert(thread.getContextClassLoader eq taskClassLoader)
+        thread.setContextClassLoader(mutatedClassLoader)
+      }
+      assert(thread.getContextClassLoader eq taskClassLoader)
     } finally {
       thread.setContextClassLoader(originalClassLoader)
     }
@@ -531,19 +567,23 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
 
   test("parallel CPU bridge workers bind and restore the task context classloader") {
     withGpuSparkSession(_ => {
-      val numRows = 500000
+      val numRows = 500001
       assert(GpuCpuBridgeThreadPool.shouldParallelize(numRows))
+      val expectedSubBatches = GpuCpuBridgeThreadPool.getSubBatchCount(numRows)
+      assert(expectedSubBatches >= 2)
 
       val callingThread = Thread.currentThread()
       val originalClassLoader = callingThread.getContextClassLoader
       // Prestart core workers while the calling thread still has its original TCCL so every
-      // worker thread's prior TCCL is distinct from taskClassLoader.
+      // worker thread's prior TCCL is known and distinct from taskClassLoader.
       val pool = GpuCpuBridgeThreadPool.getThreadPool
       pool.prestartAllCoreThreads()
       val initialWorkerClassLoaders = snapshotBridgeWorkerClassLoaders()
       assert(initialWorkerClassLoaders.nonEmpty)
 
       val taskClassLoader = new ClassLoader(originalClassLoader) {}
+      val mutatedInReadObjectClassLoader = new ClassLoader(originalClassLoader) {}
+      val mutatedInApplyClassLoader = new ClassLoader(originalClassLoader) {}
       assert(initialWorkerClassLoaders.values.forall(_ ne taskClassLoader))
 
       val serializer = new JavaSerializer(new SparkConf()).newInstance()
@@ -559,28 +599,55 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
         serializer.deserialize[GpuCpuBridgeExpression](serializer.serialize(bridge))
       }
 
-      def assertWorkerObservations(): Unit = {
+      def awaitPoolIdle(): Unit = {
+        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while ((pool.getActiveCount > 0 || pool.getCompletedTaskCount < pool.getTaskCount) &&
+            System.nanoTime() < deadlineNs) {
+          Thread.sleep(5)
+        }
+        assert(pool.getActiveCount == 0 && pool.getCompletedTaskCount == pool.getTaskCount,
+          s"CPU bridge thread pool did not become idle (active=${pool.getActiveCount}, " +
+            s"completed=${pool.getCompletedTaskCount}, total=${pool.getTaskCount})")
+      }
+
+      def assertWorkerObservations(
+          expectedSeenLoader: ClassLoader,
+          expectAllSubBatches: Boolean): Seq[Thread] = {
+        // On multi-sub-batch failure, cleanupFuturesOnFailure calls Future.cancel(false), which
+        // can return before a sibling worker exits its call()/finally block. Wait for all workers
+        // to become idle before checking their restored TCCLs.
+        awaitPoolIdle()
         val readObs = drainQueue(ParallelWorkerClassLoaderTracker.readObjectObservations)
         val applyObs = drainQueue(ParallelWorkerClassLoaderTracker.applyObservations)
-        assert(readObs.nonEmpty)
-        assert(applyObs.nonEmpty)
-        (readObs ++ applyObs).foreach { case (workerThread, seenLoader) =>
+        if (expectAllSubBatches) {
+          assert(readObs.size == expectedSubBatches)
+          assert(applyObs.size == expectedSubBatches)
+        } else {
+          assert(readObs.nonEmpty)
+          assert(applyObs.nonEmpty)
+        }
+        val observedThreads = (readObs ++ applyObs).map { case (workerThread, seenLoader) =>
           assert(workerThread ne callingThread)
           assert(workerThread.getName.startsWith("gpu-cpu-bridge-worker-"))
-          assert(seenLoader eq taskClassLoader)
-          val expectedRestored = initialWorkerClassLoaders.getOrElse(
-            workerThread,
-            fail(s"Unexpected worker thread ${workerThread.getName}"))
+          assert(seenLoader eq expectedSeenLoader)
+          assert(initialWorkerClassLoaders.contains(workerThread),
+            s"Unexpected worker thread ${workerThread.getName}")
+          workerThread
+        }
+        initialWorkerClassLoaders.foreach { case (workerThread, expectedRestored) =>
           assert(workerThread.getContextClassLoader eq expectedRestored)
         }
+        observedThreads
       }
 
       try {
-        callingThread.setContextClassLoader(taskClassLoader)
         withResource(Scalar.fromInt(7)) { scalar =>
           withResource(ColumnVector.fromScalar(scalar, numRows)) { cv =>
             val inputCol = GpuColumnVector.from(cv.incRefCount(), IntegerType)
             withResource(new ColumnarBatch(Array(inputCol), numRows)) { batch =>
+              // Case 1: previousClassLoader ne taskClassLoader.
+              callingThread.setContextClassLoader(taskClassLoader)
+
               ParallelWorkerClassLoaderTracker.clear()
               val normalBridge = makeDeserializedBridge(shouldThrow = false)
               withResource(normalBridge.columnarEval(batch)) { result =>
@@ -590,7 +657,7 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
                   assert(hostResult.getInt(numRows - 1) == 8)
                 }
               }
-              assertWorkerObservations()
+              assertWorkerObservations(taskClassLoader, expectAllSubBatches = true)
 
               ParallelWorkerClassLoaderTracker.clear()
               val failingBridge = makeDeserializedBridge(shouldThrow = true)
@@ -599,11 +666,56 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
               }
               assert(error.getCause.isInstanceOf[IllegalStateException])
               assert(error.getCause.getMessage == "expected parallel udf failure")
-              assertWorkerObservations()
+              assertWorkerObservations(taskClassLoader, expectAllSubBatches = false)
+
+              // Case 2: previousClassLoader eq taskClassLoader, while UDF readObject and apply
+              // mutate TCCL without restoring it.
+              var exercisedSameLoaderNormal = false
+              var exercisedSameLoaderFailing = false
+              initialWorkerClassLoaders.values.toSeq.distinct.foreach { workerClassLoader =>
+                callingThread.setContextClassLoader(workerClassLoader)
+
+                ParallelWorkerClassLoaderTracker.clear()
+                val mutatingNormalBridge = makeDeserializedBridge(shouldThrow = false)
+                ParallelWorkerClassLoaderTracker.mutateInReadObject =
+                  mutatedInReadObjectClassLoader
+                ParallelWorkerClassLoaderTracker.mutateInApply = mutatedInApplyClassLoader
+                withResource(mutatingNormalBridge.columnarEval(batch)) { result =>
+                  withResource(result.copyToHost()) { hostResult =>
+                    assert(hostResult.getRowCount == numRows)
+                    assert(hostResult.getInt(0) == 8)
+                    assert(hostResult.getInt(numRows - 1) == 8)
+                  }
+                }
+                val normalWorkers =
+                  assertWorkerObservations(workerClassLoader, expectAllSubBatches = true)
+                if (normalWorkers.exists(t => initialWorkerClassLoaders(t) eq workerClassLoader)) {
+                  exercisedSameLoaderNormal = true
+                }
+
+                ParallelWorkerClassLoaderTracker.clear()
+                val mutatingFailingBridge = makeDeserializedBridge(shouldThrow = true)
+                ParallelWorkerClassLoaderTracker.mutateInReadObject =
+                  mutatedInReadObjectClassLoader
+                ParallelWorkerClassLoaderTracker.mutateInApply = mutatedInApplyClassLoader
+                val mutatingError = intercept[SparkException] {
+                  mutatingFailingBridge.columnarEval(batch).close()
+                }
+                assert(mutatingError.getCause.isInstanceOf[IllegalStateException])
+                assert(mutatingError.getCause.getMessage == "expected parallel udf failure")
+                val failingWorkers =
+                  assertWorkerObservations(workerClassLoader, expectAllSubBatches = false)
+                if (failingWorkers.exists(t => initialWorkerClassLoaders(t) eq workerClassLoader)) {
+                  exercisedSameLoaderFailing = true
+                }
+              }
+              assert(exercisedSameLoaderNormal)
+              assert(exercisedSameLoaderFailing)
             }
           }
         }
       } finally {
+        ParallelWorkerClassLoaderTracker.clear()
         callingThread.setContextClassLoader(originalClassLoader)
       }
     })

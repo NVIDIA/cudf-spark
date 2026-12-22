@@ -52,6 +52,14 @@ private object ScalaUDFCloneTracker {
 
 private object ScalaUDFClassLoaderTracker {
   @volatile var seenClassLoader: ClassLoader = null
+  @volatile var seenApplyClassLoader: ClassLoader = null
+  @volatile var mutateInReadObject: ClassLoader = null
+
+  def clear(): Unit = {
+    seenClassLoader = null
+    seenApplyClassLoader = null
+    mutateInReadObject = null
+  }
 }
 
 private class IdentityTrackingUDF extends (Any => Any) with Serializable {
@@ -84,14 +92,26 @@ private class ReadResolveNonSerializableUDF(factor: Long) extends (Any => Any) w
   override def apply(value: Any): Any = value.asInstanceOf[Long] * factor
 }
 
-private class ContextClassLoaderTrackingUDF extends (Any => Any) with Serializable {
+private class ContextClassLoaderTrackingUDF(
+    shouldThrowInReadObject: Boolean = false) extends (Any => Any) with Serializable {
   private def readObject(in: ObjectInputStream): Unit = {
     in.defaultReadObject()
-    ScalaUDFClassLoaderTracker.seenClassLoader =
-      Thread.currentThread().getContextClassLoader
+    val thread = Thread.currentThread()
+    ScalaUDFClassLoaderTracker.seenClassLoader = thread.getContextClassLoader
+    val mutated = ScalaUDFClassLoaderTracker.mutateInReadObject
+    if (mutated != null) {
+      thread.setContextClassLoader(mutated)
+    }
+    if (shouldThrowInReadObject) {
+      throw new IllegalStateException("expected readObject failure")
+    }
   }
 
-  override def apply(value: Any): Any = value
+  override def apply(value: Any): Any = {
+    ScalaUDFClassLoaderTracker.seenApplyClassLoader =
+      Thread.currentThread().getContextClassLoader
+    value
+  }
 }
 
 private case class PreparedSubqueryExpression(
@@ -386,14 +406,14 @@ class BridgeHostColumnProjectionSuite extends AnyFunSuite {
   }
 
   test("projection binds and restores the task context classloader during UDF deserialization") {
-    val expr = ScalaUDF(new ContextClassLoaderTrackingUDF, LongType, Seq(Literal(1L)))
+    val expr = ScalaUDF(new ContextClassLoaderTrackingUDF(), LongType, Seq(Literal(1L)))
     val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
     val thread = Thread.currentThread()
     val originalClassLoader = thread.getContextClassLoader
     val taskClassLoader = getClass.getClassLoader
     val staleWorkerClassLoader = new ClassLoader(null) {}
 
-    ScalaUDFClassLoaderTracker.seenClassLoader = null
+    ScalaUDFClassLoaderTracker.clear()
     try {
       thread.setContextClassLoader(staleWorkerClassLoader)
       val projection =
@@ -402,6 +422,72 @@ class BridgeHostColumnProjectionSuite extends AnyFunSuite {
       assert(ScalaUDFClassLoaderTracker.seenClassLoader eq taskClassLoader)
       assert(thread.getContextClassLoader eq staleWorkerClassLoader)
     } finally {
+      ScalaUDFClassLoaderTracker.clear()
+      thread.setContextClassLoader(originalClassLoader)
+    }
+  }
+
+  test("projection restores context classloader when UDF readObject mutates it") {
+    val expr = ScalaUDF(new ContextClassLoaderTrackingUDF(), LongType, Seq(Literal(1L)))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+    val failingExpr = ScalaUDF(
+      new ContextClassLoaderTrackingUDF(shouldThrowInReadObject = true),
+      LongType,
+      Seq(Literal(1L)))
+    val (failingStripped, failingUdfBytes) =
+      BridgeHostColumnProjection.extractAndSerializeScalaUdfs(failingExpr)
+
+    val thread = Thread.currentThread()
+    val originalClassLoader = thread.getContextClassLoader
+    val taskClassLoader = getClass.getClassLoader
+    val staleWorkerClassLoader = new ClassLoader(null) {}
+    val mutatedClassLoader = new ClassLoader(originalClassLoader) {}
+    val resultType = GpuColumnVector.convertFrom(LongType, true)
+
+    try {
+      // Case 1: previousClassLoader eq taskClassLoader (task thread / already-bound worker).
+      ScalaUDFClassLoaderTracker.clear()
+      ScalaUDFClassLoaderTracker.mutateInReadObject = mutatedClassLoader
+      thread.setContextClassLoader(taskClassLoader)
+      val projection =
+        BridgeHostColumnProjection.create(Seq(stripped), udfBytes, taskClassLoader)
+      assert(ScalaUDFClassLoaderTracker.seenClassLoader eq taskClassLoader)
+      assert(thread.getContextClassLoader eq taskClassLoader)
+      withResource(new RapidsHostColumnBuilder(resultType, 1)) { builder =>
+        projection.apply(Iterator(InternalRow.empty), Array(builder))
+        withResource(builder.build()) { result =>
+          assert(result.getLong(0) == 1L)
+        }
+      }
+      assert(ScalaUDFClassLoaderTracker.seenApplyClassLoader eq taskClassLoader)
+
+      // Case 2: previousClassLoader ne taskClassLoader.
+      ScalaUDFClassLoaderTracker.clear()
+      ScalaUDFClassLoaderTracker.mutateInReadObject = mutatedClassLoader
+      thread.setContextClassLoader(staleWorkerClassLoader)
+      BridgeHostColumnProjection.create(Seq(stripped), udfBytes, taskClassLoader)
+      assert(ScalaUDFClassLoaderTracker.seenClassLoader eq taskClassLoader)
+      assert(thread.getContextClassLoader eq staleWorkerClassLoader)
+
+      // Case 3: null target classLoader.
+      ScalaUDFClassLoaderTracker.clear()
+      ScalaUDFClassLoaderTracker.mutateInReadObject = mutatedClassLoader
+      thread.setContextClassLoader(taskClassLoader)
+      BridgeHostColumnProjection.create(Seq(stripped), udfBytes, null)
+      assert(ScalaUDFClassLoaderTracker.seenClassLoader eq taskClassLoader)
+      assert(thread.getContextClassLoader eq taskClassLoader)
+
+      // Case 4: readObject mutates TCCL and throws while previousClassLoader eq taskClassLoader.
+      ScalaUDFClassLoaderTracker.clear()
+      ScalaUDFClassLoaderTracker.mutateInReadObject = mutatedClassLoader
+      thread.setContextClassLoader(taskClassLoader)
+      val error = intercept[IllegalStateException] {
+        BridgeHostColumnProjection.create(Seq(failingStripped), failingUdfBytes, taskClassLoader)
+      }
+      assert(error.getMessage == "expected readObject failure")
+      assert(thread.getContextClassLoader eq taskClassLoader)
+    } finally {
+      ScalaUDFClassLoaderTracker.clear()
       thread.setContextClassLoader(originalClassLoader)
     }
   }

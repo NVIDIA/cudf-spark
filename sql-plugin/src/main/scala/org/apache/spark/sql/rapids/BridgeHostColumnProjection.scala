@@ -421,22 +421,21 @@ object BridgeHostColumnProjection
       classLoader: ClassLoader): Array[AnyRef] = {
     val serializer = bridgeSerializer
     val buf = ByteBuffer.wrap(bytes)
-    if (classLoader != null) {
-      val thread = Thread.currentThread()
-      val previousClassLoader = thread.getContextClassLoader
-      val updateContextClassLoader = previousClassLoader ne classLoader
-      if (updateContextClassLoader) {
-        thread.setContextClassLoader(classLoader)
-      }
-      try {
+    val thread = Thread.currentThread()
+    val previousClassLoader = thread.getContextClassLoader
+    if (classLoader != null && (previousClassLoader ne classLoader)) {
+      thread.setContextClassLoader(classLoader)
+    }
+    try {
+      if (classLoader != null) {
         serializer.deserialize[Array[AnyRef]](buf, classLoader)
-      } finally {
-        if (updateContextClassLoader) {
-          thread.setContextClassLoader(previousClassLoader)
-        }
+      } else {
+        serializer.deserialize[Array[AnyRef]](buf)
       }
-    } else {
-      serializer.deserialize[Array[AnyRef]](buf)
+    } finally {
+      if (thread.getContextClassLoader ne previousClassLoader) {
+        thread.setContextClassLoader(previousClassLoader)
+      }
     }
   }
 
