@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -104,6 +104,3 @@ class CreatableRelationProviderRule[INPUT <: CreatableRelationProvider](
   override protected val confKeyPart: String = "output"
   override val operationName: String = "Output"
 }
-
-/** Trait to mark a GPU version of a CreatableRelationProvider */
-trait GpuCreatableRelationProvider extends CreatableRelationProvider

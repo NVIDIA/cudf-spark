@@ -97,7 +97,8 @@ class RapidsCoalesceShufflePartitionsSuite
       enableIOEncryption: Boolean = false)(f: SparkSession => Unit): Unit = {
     // The upstream suite creates a fresh session for each set of AQE parameters.
     val sparkConf =
-      RapidsSQLTestsBaseTrait.nativeSparkConf(new SparkConf(false), warehouse)
+      RapidsSQLTestsBaseTrait.nativeSparkConf(new SparkConf(false), warehouse,
+        strictGpu = suiteSettings.strictGpuValidation)
         .setMaster("local[*]")
         .setAppName("test")
         .set(UI_ENABLED, false)

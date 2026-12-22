@@ -107,6 +107,7 @@
       "sql-plugin/src/test/",
       "integration_tests/src/test/"
     ],
+    "shared_suite_roots": ["tests/src/test/oss-spark/scala/"],
     "scala_suite_mixins": [
       "RapidsTestsTrait",
       "RapidsSQLTestsTrait"

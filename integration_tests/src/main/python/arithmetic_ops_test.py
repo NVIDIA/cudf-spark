@@ -1137,8 +1137,6 @@ def test_cosh(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
             lambda spark : unary_op_df(spark, data_gen).selectExpr('cosh(a)'))
 
-@pytest.mark.skipif(has_dataproc_serverless_hyperbolic_backport(f.acosh, 1e200),
-                    reason="https://github.com/NVIDIA/cudf-spark/issues/17438")
 @approximate_float
 @pytest.mark.parametrize('data_gen', double_gens, ids=idfn)
 def test_acosh(data_gen):
@@ -1174,8 +1172,6 @@ def test_asin(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
             lambda spark : unary_op_df(spark, data_gen).selectExpr('asin(a)'))
 
-@pytest.mark.skipif(has_dataproc_serverless_hyperbolic_backport(f.asinh, -1e10),
-                    reason="https://github.com/NVIDIA/cudf-spark/issues/17438")
 @approximate_float
 @pytest.mark.parametrize('data_gen', _math_unary_input_gens, ids=idfn)
 def test_asinh(data_gen):
