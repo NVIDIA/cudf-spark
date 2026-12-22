@@ -25,7 +25,7 @@ import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.apache.commons.lang3.SerializationUtils
 import org.scalatest.Assertions
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkContext, SparkEnv}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
@@ -70,6 +70,24 @@ object TestUtils extends Assertions {
 
   def withMockTaskContext[T](completesTask: Boolean = false)(body: => T): T = {
     withTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0), completesTask)(body)
+  }
+
+  /**
+   * Runs `body` while a SparkEnv exists, starting a local SparkContext, but no SparkSession, if
+   * there is none. The Databricks `ShuffleExchangeExec` constructor reads the SparkEnv.
+   */
+  def withSparkEnv[T](body: => T): T = {
+    if (SparkEnv.get != null) {
+      body
+    } else {
+      val sc = new SparkContext(new SparkConf(false).setMaster("local[1]")
+        .setAppName("withSparkEnv"))
+      try {
+        body
+      } finally {
+        sc.stop()
+      }
+    }
   }
 
   // Spark caches the configured serializer in a JVM-global singleton, so suites that select a

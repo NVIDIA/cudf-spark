@@ -125,6 +125,9 @@ class ReductionEmptyBatchSuite extends SparkQueryCompareTestSuite {
   for (mode <- modes; (agg, ansi) <- aggs) {
     val exprs = if (mode.withDistinct) Seq("count(DISTINCT g)", agg) else Seq(agg)
     test(s"${mode.name} $agg over empty batches${if (ansi) ", ANSI" else ""}") {
+      if (agg.startsWith("approx_count_distinct")) {
+        skipIfDatabricks("https://github.com/NVIDIA/cudf-spark/issues/12388")
+      }
       val conf = new SparkConf()
         .set("spark.sql.shuffle.partitions", "2")
         .set("spark.sql.ansi.enabled", ansi.toString)

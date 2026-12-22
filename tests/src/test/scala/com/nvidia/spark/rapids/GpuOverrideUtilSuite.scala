@@ -85,7 +85,7 @@ class GpuOverrideUtilSuite extends AnyFunSuite {
     val previousSession = SparkSession.getActiveSession
     SparkSession.clearActiveSession()
     try {
-      SQLConf.withExistingConf(sqlConf)(body)
+      TestUtils.withSparkEnv(SQLConf.withExistingConf(sqlConf)(body))
     } finally {
       previousSession.foreach(SparkSession.setActiveSession)
     }

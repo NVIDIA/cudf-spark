@@ -230,8 +230,13 @@ class GpuRoundRobinShuffleSuite extends SparkQueryCompareTestSuite {
                 }
               })
           }
-          assert(error.getMessage.contains(
-            "A shuffle map stage with indeterminate output was failed and retried"))
+          val message = error.getMessage
+          // Databricks reruns the map stage, and the rerun's reader rejects it instead.
+          assert(message.contains(
+            "A shuffle map stage with indeterminate output was failed and retried") ||
+            VersionUtils.isDataBricks &&
+              message.contains("Cannot retry a GPU round-robin shuffle with indeterminate output"),
+            message)
         } finally {
           reducerCompleted.countDown()
         }

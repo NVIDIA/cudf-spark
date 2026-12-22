@@ -22,9 +22,11 @@ HERE = Path(__file__).resolve().parent
 DB = HERE.parents[2] / "jenkins/databricks"
 sys.path.insert(0, str(DB))  # Trusted checkout, also with python -I.
 from https_transport_v2 import WORKSPACE_URL, command_context, run_driver, workspace_api
-from workload_v2 import SUBMODULES, TEST_MODES, TEST_TYPES, gitlinks, validate_source
+from workload_v2 import SUBMODULES, TEST_MODES, TEST_TYPES, UNIT_TEST_MINUTES, gitlinks, validate_source
 
 ALLOWED_MODES = tuple(dict.fromkeys((*TEST_MODES, *VALID_MODES)))
+# Run the Scala unit tests once per pre-merge run, on the runtimes where they pass (#1320).
+UNIT_TEST_RUNTIMES = frozenset({"17.3"})
 
 CLEAN_ENV = {"PATH": os.defpath, "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1",
              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
@@ -159,6 +161,9 @@ def run_workload(phase, env, cluster_id, directory, source):
                 reduced=options[2] == "true")
     if targets is not None:
         plan["targets"] = targets
+    unit_tests = phase == "build" and mode == "CI_PART1" and runtime in UNIT_TEST_RUNTIMES
+    if unit_tests:
+        plan["unit_tests"] = True
     if phase == "test":
         plan["test_type"] = env["TEST_TYPE"]
     files = {"capture.py": (HERE / "capture_console.py").read_text()}
@@ -169,7 +174,8 @@ def run_workload(phase, env, cluster_id, directory, source):
         with command_context(call, cluster_id) as query:
             report, snapshot = run_driver(query, payload, hashlib.sha256(payload.encode()).hexdigest(),
                                           (HERE / "console_filter.py").read_text(),
-                                          deadline_seconds=(95 if phase == "build" else 275) * 60, label=phase)
+                                          deadline_seconds=((95 + (UNIT_TEST_MINUTES if unit_tests else 0))
+                                                            if phase == "build" else 275) * 60, label=phase)
             outcome = finish_phase(plan, report, snapshot)
     except RuntimeError as exc:
         if outcome is not None:
@@ -213,5 +219,13 @@ def finish_phase(plan, report, snapshot):
             and total > 0
         )
         if (total <= skipped and not targeted_skipped_ok) or failed or report.get("ready") != expected:
+            return rc or 1
+    if plan.get("unit_tests"):
+        counts = report.get("unit_junit")
+        if not isinstance(counts, list) or len(counts) != 3 or any(type(x) is not int or not 0 <= x <= 10**8 for x in counts):
+            return rc or 1
+        total, skipped, failed = counts
+        print(f"Databricks Scala unit test JUnit: {total} cases, {skipped} skipped, {failed} failed", flush=True)
+        if total <= skipped or failed:
             return rc or 1
     return rc if rc or stage == "complete" else 1

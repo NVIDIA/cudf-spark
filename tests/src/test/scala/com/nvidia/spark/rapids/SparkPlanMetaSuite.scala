@@ -32,6 +32,10 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class SparkPlanMetaSuite extends SparkQueryCompareTestSuite {
   test("AQE exchange conversion preserves all tags") {
+    TestUtils.withSparkEnv(aqeExchangeConversionPreservesAllTags())
+  }
+
+  private def aqeExchangeConversionPreservesAllTags(): Unit = {
     val child = RangeExec(Range(0L, 10L, 1L, Some(1)))
     val exchanges = Seq(
       BroadcastExchangeExec(IdentityBroadcastMode, child),

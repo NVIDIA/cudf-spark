@@ -39,6 +39,8 @@ TEST_TYPES = ("developer", "pre-commit", "nightly")
 TARGET_RE = re.compile(r"(?:[a-z0-9_]+/)*[a-z0-9_]+_test\.py(?:::test_[a-zA-Z0-9_]+)?")
 MAX_TARGETS = 256
 PLUGIN_JAR_RE = re.compile(r"(?:cudf-spark|rapids-4-spark)_2\.13-.+\.jar")
+# Extra build-phase minutes for the Scala unit tests that build.sh runs when RUN_UNIT_TESTS=true
+UNIT_TEST_MINUTES = 60
 CI_PART2_BASE_FILES = frozenset({
     "json_test.py", "get_json_test.py", "orc_test.py", "parquet_test.py",
     "parquet_testing_test.py", "sort_test.py", "window_function_test.py",
@@ -195,6 +197,19 @@ def junit(root, *, exclude=()):
             failed += case.find("failure") is not None or case.find("error") is not None
         empty_report |= total - skipped == before
     return [total, skipped, failed], empty_report
+
+
+def unit_junit(root):
+    """Return aggregate case counts from the ScalaTest reports of the parallel unit-test runner."""
+    total = skipped = failed = 0
+    for path in sorted(root.glob("spark*/surefire-reports/wave-*/TEST-*.xml")):
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError("Invalid unit test report")
+        for case in ET.parse(path).getroot().iter("testcase"):
+            total += 1
+            skipped += case.find("skipped") is not None
+            failed += case.find("failure") is not None or case.find("error") is not None
+    return [total, skipped, failed]
 
 
 def junit_targeted(root, targets, test_root, *, exclude=()):
@@ -874,15 +889,17 @@ def _merge_consoles(destination, passes):
 def run_phase(plan, files, work):
     """Run one build or test phase and report its exit code and verification evidence."""
     phase, mode, runtime = plan["phase"], plan["mode"], plan["runtime"]
+    unit_tests = plan.get("unit_tests", False)
     if (phase not in ("build", "test") or mode not in TEST_MODES
             or (phase == "test" and mode == "BUILD_ONLY")
             or (phase == "test" and plan.get("test_type") not in TEST_TYPES)
+            or type(unit_tests) is not bool or (unit_tests and (phase, mode) != ("build", "CI_PART1"))
             or type(plan["reduced"]) is not bool or not re.fullmatch(r"\d+\.\d+", runtime)
             or not re.fullmatch(r"\d+\.\d+\.\d+", plan["spark"])):
         raise ValueError("Invalid phase inputs")
     targets = validate_targets(plan.get("targets"), mode=mode, phase=phase)
     validate_source(plan["source"])
-    rc, counts, ready, stage, detail = 0, None, [], "runtime", None
+    rc, counts, unit_counts, ready, stage, detail = 0, None, None, [], "runtime", None
     targeted_skipped_ok = False
     executed = False
     failed_junit_sections = []
@@ -904,6 +921,8 @@ def run_phase(plan, files, work):
         if phase == "build":
             stage = "checkout"
             checkout(plan["source"], SOURCE)
+            if unit_tests:
+                env["RUN_UNIT_TESTS"] = "true"
         else:
             stage = "test-inputs"
             verify_checkout(plan["source"], SOURCE)
@@ -922,7 +941,7 @@ def run_phase(plan, files, work):
             capture = ["bash", str(work / "run-test-command.sh"), *capture]
         stage_launchers(plan["source"]["revision"], phase, work)
         stage = phase
-        budget_seconds = (75 if phase == "build" else 270) * 60
+        budget_seconds = ((75 + (UNIT_TEST_MINUTES if unit_tests else 0)) if phase == "build" else 270) * 60
         deadline = time.monotonic() + budget_seconds
         executed = True
         if phase == "test":
@@ -934,6 +953,12 @@ def run_phase(plan, files, work):
         if phase == "build":
             if not rc and mode == "BUILD_ONLY":
                 verify_build_jar(SOURCE / "scala2.13/dist/target")
+            if unit_tests:
+                stage = phase if rc else "junit"
+                unit_counts = unit_junit(SOURCE / "scala2.13/tests/target")
+                # A failed build.sh keeps its own exit; the counts still show which tests ran.
+                if not rc and (unit_counts[0] <= unit_counts[1] or unit_counts[2]):
+                    raise ValueError("Missing or failed unit tests")
         else:
             # A missing receipt is secondary evidence when the command itself failed.
             failed_command = bool(rc)
@@ -1050,6 +1075,8 @@ def run_phase(plan, files, work):
         except (OSError, ValueError, ET.ParseError, LookupError):
             pass  # Best-effort diagnostics must never mask the phase exit or receipt.
     result = {"ok": rc == 0, "exit": rc, "stage": stage, "junit": counts, "ready": ready, "detail": detail}
+    if unit_tests:
+        result["unit_junit"] = unit_counts
     if targeted_skipped_ok:
         result["targeted_skipped_ok"] = True
     return result

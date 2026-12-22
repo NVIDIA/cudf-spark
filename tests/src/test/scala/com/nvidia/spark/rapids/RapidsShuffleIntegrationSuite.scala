@@ -94,10 +94,7 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
   private var spark: SparkSession = _
   private var eventListener: ShuffleDiskSavingsEventListener = _
 
-  private def shuffleManagerClass: String = {
-    val shimVersion = ShimLoader.getShimVersion
-    s"com.nvidia.spark.rapids.spark${shimVersion.toString.replace(".", "")}.RapidsShuffleManager"
-  }
+  private def shuffleManagerClass: String = ShimLoader.getRapidsShuffleManagerClass
 
   /**
    * Create SparkSession with custom configuration.
@@ -541,6 +538,8 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
   private def startUcxReclaimSession(
       gateOn: Boolean,
       extraConf: Map[String, String]): RapidsShuffleIntegrationSuite.ReclaimTestListener = {
+    // UcxShuffleReclaim.refusal keeps the reclaim off on Databricks.
+    assume(!gateOn || !VersionUtils.isDataBricks, "UCX shuffle reclaim does not run on Databricks")
     val conf = new SparkConf()
       .setMaster("local[2]")
       .setAppName("RapidsShuffleIntegrationTest")
