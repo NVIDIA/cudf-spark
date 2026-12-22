@@ -699,7 +699,7 @@ object GpuOverrides extends Logging {
       case p =>
         // see if the root processing node of the current subplan will translate to the GPU
         val meta = GpuOverrides.wrapAndTagPlan(p, conf)
-        meta.canThisBeReplaced
+        meta.canThisBeReplaced && p.getTagValue(RapidsMeta.requiredCpuPlanTag).isEmpty
     }
   }
 
@@ -1226,7 +1226,7 @@ object GpuOverrides extends Logging {
       explain: String): String = {
     val wrap = wrapAndTagPlan(updatedPlan, conf)
     val reasonsToNotReplaceEntirePlan = wrap.getReasonsNotToReplaceEntirePlan
-    if (conf.allowDisableEntirePlan && reasonsToNotReplaceEntirePlan.nonEmpty) {
+    if (reasonsToNotReplaceEntirePlan.nonEmpty) {
       "Can't replace any part of this plan due to: " +
         s"${reasonsToNotReplaceEntirePlan.mkString(",")}"
     } else {
@@ -1429,7 +1429,7 @@ case class GpuOverrides(sparkSession: SparkSession = null) extends Rule[SparkPla
       wrap.entirePlanWillNotWork("Delta Lake metadata queries are not efficient on GPU")
     }
     val reasonsToNotReplaceEntirePlan = wrap.getReasonsNotToReplaceEntirePlan
-    if (conf.allowDisableEntirePlan && reasonsToNotReplaceEntirePlan.nonEmpty) {
+    if (reasonsToNotReplaceEntirePlan.nonEmpty) {
       GpuOverrides.PlanDisabled(reasonsToNotReplaceEntirePlan)
     } else {
       val optimizations = GpuOverrides.getOptimizations(wrap, conf)

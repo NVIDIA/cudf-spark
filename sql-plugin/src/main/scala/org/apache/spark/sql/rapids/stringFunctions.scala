@@ -39,7 +39,6 @@ import com.nvidia.spark.rapids.shims.{NullIntolerantShim, ShimExpression, SparkS
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.util.{GenericArrayData, StringUtils => CatalystStringUtils}
 import org.apache.spark.sql.errors.ConvUtils
-import org.apache.spark.sql.execution.{LimitExec, SparkPlan, TakeOrderedAndProjectExec}
 import org.apache.spark.sql.rapids.catalyst.expressions._
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -1801,24 +1800,9 @@ class SubstringIndexMeta(
       val reason = "substring_index with Int.MinValue requires row-wise evaluation"
       willNotWorkOnGpu(reason)
 
-      // A batch conversion anywhere below a limit can read too many rows. Walk to the
-      // root first so that an outer limit can stop before an inner one. An ordered limit
-      // can also stop early when its input is already sorted.
-      def keepRowsThroughLimit(meta: RapidsMeta[_, _, _]): Boolean = {
-        val needsRows = meta.parent.exists(keepRowsThroughLimit) ||
-          meta.wrapped.isInstanceOf[LimitExec] ||
-          meta.wrapped.isInstanceOf[TakeOrderedAndProjectExec]
-        meta.wrapped match {
-          case plan: SparkPlan if needsRows =>
-            // Ancestors have not initialized their reasons yet. checkExistingTags reads
-            // the plan tag when each ancestor is visited.
-            val tag = RapidsMeta.gpuSupportedTag
-            plan.setTagValue(tag, plan.getTagValue(tag).getOrElse(Set.empty) + reason)
-          case _ =>
-        }
-        needsRows
-      }
-      parent.foreach(keepRowsThroughLimit)
+      // Actions such as Dataset.isEmpty can stop early without a physical limit. Keep
+      // this query on Spark's row path so a batch cannot evaluate rows Spark would skip.
+      entirePlanMustRunOnCpu(reason)
     }
   }
 

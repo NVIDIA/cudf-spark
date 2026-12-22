@@ -66,6 +66,7 @@ final class NoRuleDataFromReplacementRule extends DataFromReplacementRule {
 
 object RapidsMeta {
   val gpuSupportedTag = TreeNodeTag[Set[String]]("rapids.gpu.supported")
+  private[rapids] val requiredCpuPlanTag = TreeNodeTag[String]("rapids.plan.requiresCpu")
   private[rapids] final val NOT_ALL_EXPRS_REPLACEABLE_MSG = "not all expressions can be replaced"
   private[rapids] final val CANNOT_CONVERT_TO_GPU_MSG = "Cannot be converted to GPU"
 
@@ -212,6 +213,20 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
     // to run any of the child query stages on the GPU
     willNotWorkOnGpu(because)
     childPlans.foreach(_.entirePlanWillNotWork(because))
+  }
+
+  /** Require row execution for correctness, including when optional plan fallback is off. */
+  final def entirePlanMustRunOnCpu(because: String): Unit = parent match {
+    case Some(ancestor) => ancestor.entirePlanMustRunOnCpu(because)
+    case None => wrapped match {
+      case plan: SparkPlan =>
+        val tag = RapidsMeta.requiredCpuPlanTag
+        if (!plan.getTagValue(tag).contains(because)) {
+          // AQE can plan a query stage separately from the expression that tagged the plan.
+          plan.foreach(_.setTagValue(tag, because))
+        }
+      case _ =>
+    }
   }
 
   final def shouldBeRemoved(because: String): Unit =
@@ -708,8 +723,16 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
   }
 
   def getReasonsNotToReplaceEntirePlan: Set[String] = {
-    val childReasons = childPlans.flatMap(_.getReasonsNotToReplaceEntirePlan)
-    entirePlanExcludedReasons ++ childReasons
+    wrapped.getTagValue(RapidsMeta.requiredCpuPlanTag) match {
+      case Some(reason) => Set(reason)
+      case None =>
+        val childReasons = childPlans.flatMap(_.getReasonsNotToReplaceEntirePlan)
+        if (conf.allowDisableEntirePlan) {
+          entirePlanExcludedReasons ++ childReasons
+        } else {
+          childReasons.toSet
+        }
+    }
   }
 
   // For adaptive execution we have to ensure we mark everything properly

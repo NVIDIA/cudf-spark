@@ -812,6 +812,15 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
     }
   }
 
+  private def validatePlanForTests(plan: SparkPlan, conf: RapidsConf): Unit = {
+    if (conf.isTestEnabled) {
+      assertIsOnTheGpu(plan, conf)
+      // Generate the canonicalized plan to check that canonicalization completes.
+      plan.canonicalized
+      validateExecsInGpuPlan(plan, conf)
+    }
+  }
+
   def detectAndTagFinalColumnarOutput(plan: SparkPlan): SparkPlan = plan match {
     case d: DeserializeToObjectExec if d.child.isInstanceOf[GpuColumnarToRowExec] =>
       val gpuColumnar = d.child.asInstanceOf[GpuColumnarToRowExec]
@@ -975,7 +984,8 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       GpuOverrideUtil.withActiveSession(sparkSession) {
     GpuOverrideUtil.tryOverride { plan =>
     this.rapidsConf = new RapidsConf(plan.conf)
-    if (rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU) {
+    val gpuSqlEnabled = rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU
+    if (gpuSqlEnabled && plan.getTagValue(RapidsMeta.requiredCpuPlanTag).isEmpty) {
       GpuOverrides.logDuration(rapidsConf.shouldExplain,
         t => f"GPU plan transition optimization took $t%.2f ms") {
         var updatedPlan = DeltaProvider().pruneFileMetadata(plan)
@@ -1007,13 +1017,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         if (rapidsConf.exportColumnarRdd) {
           updatedPlan = detectAndTagFinalColumnarOutput(updatedPlan)
         }
-        if (rapidsConf.isTestEnabled) {
-          assertIsOnTheGpu(updatedPlan, rapidsConf)
-          // Generate the canonicalized plan to ensure no incompatibilities.
-          // The plan itself is not currently checked.
-          updatedPlan.canonicalized
-          validateExecsInGpuPlan(updatedPlan, rapidsConf)
-        }
+        validatePlanForTests(updatedPlan, rapidsConf)
 
         // Some distributions of Spark don't properly transform the plan after the
         // plugin performs its final transformations of the plan. In this case, we 
@@ -1043,7 +1047,11 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         updatedPlan
       }
     } else {
-      PCBSNullSafeRowToColumnarExec.replaceUnsupportedTransition(plan)
+      val cpuPlan = PCBSNullSafeRowToColumnarExec.replaceUnsupportedTransition(plan)
+      if (gpuSqlEnabled) {
+        validatePlanForTests(cpuPlan, rapidsConf)
+      }
+      cpuPlan
     }
     }(sparkPlan)
   }
