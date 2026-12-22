@@ -80,7 +80,8 @@ is recorded. A plan that is executed again is recorded again before Spark 4.0; f
 an executed plan's RDD, so running the same Dataset again records it once.
 
 **Iceberg scans.** Only batch query scans without partition-key grouping, delete files or input
-file expressions participate in split history. Runtime filters can change the selected tasks
+file expressions participate in split history. Scans with deletes can still use adaptive
+grouping, which accounts for both data and delete files. Runtime filters can change the tasks
 between planning calls. The planner uses the latest history key and selected data bytes for
 both lookup and recording. This byte count excludes Spark's file open cost.
 
@@ -90,9 +91,10 @@ read option. A learned split can override the table property `read.split.target-
 the session default `spark.sql.iceberg.read.split-size` (Iceberg 1.12+).
 
 When `spark.cudf.sql.history.scanSplit.enabled` is off or no usable history entry exists,
-the planner falls back to [Spark's adaptive file scan target](../../../../../../../../../docs/additional-functionality/iceberg-per-table-scan-options.md#adaptive-gpu-split-sizing)
-if Iceberg would adapt the split. Otherwise it keeps Iceberg's original groups. Disabling
-adaptive sizing alone leaves history lookup and recording enabled when configured.
+the planner falls back to [Spark's file scan sizing and packing](../../../../../../../../../docs/additional-functionality/iceberg-per-table-scan-options.md#adaptive-gpu-split-sizing)
+for eligible Parquet scans with adaptive sizing and no preferred locations. Otherwise it
+keeps Iceberg's original groups. Disabling adaptive sizing alone leaves history lookup and
+recording enabled when configured.
 
 Driver log lines, kept stable for tooling:
 

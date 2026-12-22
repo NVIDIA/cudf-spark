@@ -27,6 +27,7 @@ import com.nvidia.spark.rapids.perf.{ExecutionEndCallbacks, PlanKey, RegistersFo
   ScanContext, ScanHistoryKey, ScanSplitHeuristic, SplitTotals}
 import org.apache.iceberg.{MetadataColumns, ScanTaskGroup}
 import org.apache.iceberg.spark.GpuSparkReadConf
+import org.apache.iceberg.spark.source.grouping.TaskGroupPlanner
 import org.apache.iceberg.types.Types
 
 import org.apache.spark.SparkContext
@@ -76,16 +77,19 @@ abstract class GpuSparkScan(val cpuScan: Scan,
     new GpuSparkBatch(GpuSparkScanAccess.toBatch(cpuScan), this)
   }
 
+  @transient private[source] lazy val taskGroupPlanner = new TaskGroupPlanner(this)
+
   /** Preserve the original file boundaries for input file expressions. */
   @transient private[source] lazy val sizable: Boolean =
     !queryUsesInputFile && GpuSparkScan.sizable(cpuScan)
 
   /**
-   * History key at this planning (runtime filters can change it); None when history is off or
-   * the scan is not sizable.
+   * History estimates the ratio of decoded bytes to data bytes. Delete reads can change that
+   * ratio, so they use adaptive grouping without consulting or training history. A runtime
+   * filter may prune every file with deletes, so check the current tasks on each lookup.
    */
   def historyKey(): Option[PlanKey] = ScanSplitHeuristic.historyKey {
-    if (!sizable) {
+    if (!sizable || GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(cpuScan))) {
       None
     } else {
       // History sizes only batch query scans; read their runtime filters, and no other scan's.
@@ -115,9 +119,11 @@ abstract class GpuSparkScan(val cpuScan: Scan,
 
   /** Notes a planning; the scan's exec queues the newest for recording when it runs. */
   def notePlanning(plannedSplits: Int, listedBytes: => Long, key: Option[PlanKey]): Unit =
-    for (totals <- splitTotals; scanKey <- key; sized <- ScanHistoryKey.of(scanKey, listedBytes)) {
-      planned = Some(ScanContext.forObservation(sized, plannedSplits, () => totals.drain()))
-    }
+    planned = for {
+      scanKey <- key
+      totals <- splitTotals
+      sized <- ScanHistoryKey.of(scanKey, listedBytes)
+    } yield ScanContext.forObservation(sized, plannedSplits, () => totals.drain())
 
   /** Whether a planning of this scan is to be recorded; its readers then count their bytes. */
   def plannedForRecording: Boolean = planned.isDefined
@@ -157,8 +163,7 @@ object GpuSparkScan extends Logging {
 
   /**
    * Only batch query scans without partition-key grouping are eligible for split sizing.
-   * This check is stable for the lifetime of the scan. The planner checks for delete files
-   * separately because runtime filters can change the set of selected files.
+   * This check is stable for the lifetime of the scan. Delete files affect only history.
    */
   def sizable(cpuScan: Scan): Boolean =
     try {

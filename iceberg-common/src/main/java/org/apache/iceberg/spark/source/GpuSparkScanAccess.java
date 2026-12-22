@@ -35,8 +35,11 @@ import org.apache.iceberg.spark.SparkReadConf;
 import org.apache.iceberg.spark.SparkReadOptions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.TableScanUtil;
+import org.apache.spark.broadcast.Broadcast;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.connector.read.Batch;
+import org.apache.spark.sql.connector.read.HasPartitionKey;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.connector.read.Statistics;
@@ -308,16 +311,65 @@ public final class GpuSparkScanAccess {
     return readField(batch, Schema.class, "expectedSchema", "projection");
   }
 
+  /**
+   * Builds GPU reader partitions over new groups from a single unkeyed Iceberg batch.
+   *
+   * <p>All input partitions share a table broadcast and case sensitivity. Reuse that context
+   * without serializing an original group with every new group or broadcasting the table again.
+   * The GPU batch supplies its own expected schema and Hadoop configuration.
+   *
+   * @param template a partition from the original batch
+   * @param groups groups with no partition key or Iceberg locality constraints
+   * @return one input partition per group
+   */
+  @SuppressWarnings("unchecked")
+  public static InputPartition[] regroupPartitions(
+      InputPartition template, List<ScanTaskGroup<ScanTask>> groups) {
+    Broadcast<Table> table = readField(template, Broadcast.class, "tableBroadcast");
+    boolean caseSensitive = isCaseSensitive(template);
+    InputPartition[] result = new InputPartition[groups.size()];
+    for (int i = 0; i < groups.size(); i++) {
+      result[i] = new RegroupedPartition(table, caseSensitive, groups.get(i));
+    }
+    return result;
+  }
+
+  private static final class RegroupedPartition implements HasPartitionKey {
+    private static final long serialVersionUID = 1L;
+
+    private final Broadcast<Table> tableBroadcast;
+    private final boolean caseSensitive;
+    private final ScanTaskGroup<ScanTask> group;
+
+    private RegroupedPartition(
+        Broadcast<Table> tableBroadcast, boolean caseSensitive, ScanTaskGroup<ScanTask> group) {
+      this.tableBroadcast = tableBroadcast;
+      this.caseSensitive = caseSensitive;
+      this.group = group;
+    }
+
+    @Override
+    public InternalRow partitionKey() {
+      return InternalRow.empty();
+    }
+  }
+
   public static Table table(InputPartition partition) {
-    return sparkInputPartition(partition).table();
+    return partition instanceof RegroupedPartition
+        ? ((RegroupedPartition) partition).tableBroadcast.value()
+        : sparkInputPartition(partition).table();
   }
 
   public static boolean isCaseSensitive(InputPartition partition) {
-    return sparkInputPartition(partition).isCaseSensitive();
+    return partition instanceof RegroupedPartition
+        ? ((RegroupedPartition) partition).caseSensitive
+        : sparkInputPartition(partition).isCaseSensitive();
   }
 
   public static ScanTaskGroup<ScanTask> taskGroup(InputPartition partition) {
-    return sparkInputPartition(partition).taskGroup();
+    return partition instanceof RegroupedPartition
+        ? ((RegroupedPartition) partition).group
+        : sparkInputPartition(partition).taskGroup();
   }
 
   private static SparkScan sparkScan(Scan scan) {

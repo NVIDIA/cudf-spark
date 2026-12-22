@@ -16,43 +16,62 @@
 
 package org.apache.iceberg.spark.source.grouping;
 
-import java.util.List;
-
 import com.nvidia.spark.rapids.perf.PlanKey;
 import com.nvidia.spark.rapids.perf.ScanSplitHeuristic;
-import org.apache.iceberg.ScanTask;
-import org.apache.spark.sql.SparkSession;
+import org.apache.iceberg.spark.source.GpuSparkScanAccess;
+import org.apache.spark.sql.connector.read.Batch;
+import org.apache.spark.sql.connector.read.InputPartition;
+import org.apache.spark.sql.connector.read.Scan;
 import scala.Option;
 
 /**
- * Uses a learned split size when the scan has a usable history entry.
+ * Applies a learned split on the driver, falling back to the configured policy on a miss.
  *
- * <p>The fallback supplies the default target for a missed lookup or a split that cannot satisfy
- * the history size limits. Runtime filters can change both the history key and the selected
- * bytes, so the planner creates a new instance for each planning call.
+ * <p>A learned target can require smaller ranges than Iceberg originally planned. Use the
+ * unsplit scan tasks for that case. The adaptive fallback works on the existing partitions.
  */
 final class HistoryGroupingPolicy implements TaskGroupingPolicy {
-  private final TaskGroupingPolicy fallback;
+  // The heuristic returns its supplied default on a miss. All usable splits are positive.
+  private static final long NO_LEARNED_SPLIT = 0L;
+
+  private final Scan scan;
+  private final Batch batch;
   private final Option<PlanKey> historyKey;
   private final long listedBytes;
+  private final TaskGroupingPolicy fallback;
 
   /**
-   * Uses the same key and byte count that the GPU scan will record when it executes.
+   * Binds history lookup to one batch so pruning changes both lookup and recording.
    *
-   * @param fallback policy to use when history cannot supply a split size
-   * @param historyKey key for the current scan and its runtime filters
-   * @param listedBytes data bytes used for history lookup and recording, excluding open costs
+   * @param scan scan providing the unsplit tasks and Spark session
+   * @param batch Iceberg batch for the current filters
+   * @param historyKey plan key including those filters
+   * @param listedBytes selected data bytes before opening files
+   * @param fallback grouping policy to use when history has no usable split
    */
-  HistoryGroupingPolicy(TaskGroupingPolicy fallback, Option<PlanKey> historyKey, long listedBytes) {
-    this.fallback = fallback;
+  HistoryGroupingPolicy(
+      Scan scan,
+      Batch batch,
+      Option<PlanKey> historyKey,
+      long listedBytes,
+      TaskGroupingPolicy fallback) {
+    this.scan = scan;
+    this.batch = batch;
     this.historyKey = historyKey;
     this.listedBytes = listedBytes;
+    this.fallback = fallback;
   }
 
   @Override
-  public long splitSize(
-      SparkSession spark, List<? extends ScanTask> tasks, long icebergSplitBytes) {
-    long fallbackBytes = fallback.splitSize(spark, tasks, icebergSplitBytes);
-    return ScanSplitHeuristic.learnedFileSplit(historyKey, spark, () -> listedBytes, fallbackBytes);
+  public InputPartition[] regroup(InputPartition[] partitions) {
+    long targetBytes = ScanSplitHeuristic.learnedFileSplit(
+        historyKey, GpuSparkScanAccess.sparkSession(scan), () -> listedBytes, NO_LEARNED_SPLIT);
+    if (targetBytes == NO_LEARNED_SPLIT) {
+      return fallback.regroup(partitions);
+    }
+    if (targetBytes == GpuSparkScanAccess.splitSize(scan)) {
+      return partitions;
+    }
+    return GpuSparkScanAccess.planInputPartitions(scan, batch, targetBytes);
   }
 }

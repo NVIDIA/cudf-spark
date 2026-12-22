@@ -19,7 +19,6 @@ package org.apache.iceberg.spark.source
 import java.util.Objects
 
 import org.apache.iceberg.SchemaParser
-import org.apache.iceberg.spark.source.grouping.TaskGroupPlanner
 
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory}
@@ -38,6 +37,10 @@ class GpuSparkBatch(
       parentScan.splitTotals.filter(_ => parentScan.plannedForRecording))
   }
 
+  // Spark can ask for the partition count before scheduling the batch. Share the same groups.
+  @transient private[source] lazy val cpuPartitions: Array[InputPartition] =
+    parentScan.taskGroupPlanner.planInputPartitions(cpuBatch)
+
   override def planInputPartitions(): Array[InputPartition] = {
     val expectedSchema = GpuSparkScanAccess.expectedSchema(cpuBatch)
     val expectedSchemaString = SchemaParser.toJson(expectedSchema)
@@ -48,7 +51,6 @@ class GpuSparkBatch(
     val hadoopConf = sparkContext.broadcast(
       new SerializableConfiguration(sparkContext.hadoopConfiguration))
 
-    val cpuPartitions = TaskGroupPlanner.planInputPartitions(parentScan, cpuBatch)
     cpuPartitions.map { partition =>
       new GpuSparkInputPartition(partition,
         parentScan.rapidsConf,
