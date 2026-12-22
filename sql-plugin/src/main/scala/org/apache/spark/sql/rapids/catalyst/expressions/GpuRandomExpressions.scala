@@ -74,15 +74,28 @@ object GpuExpressionRetryable {
    * while preserving the runtime guard against retrying without a checkpoint.
    */
   def withNoRetryContext[T](retryables: Seq[Retryable])(block: => T): T = {
-    val exprRetryables = retryables.collect { case r: GpuExpressionRetryable => r }
-    if (exprRetryables.isEmpty) {
+    if (retryables.isEmpty) {
       block
     } else {
-      exprRetryables.foreach(_.noRetryContextDepth += 1)
-      try {
+      var hasCheckedExprRetryables = false
+      retryables.foreach {
+        case r: GpuExpressionRetryable if r.doContextCheck() =>
+          r.noRetryContextDepth += 1
+          hasCheckedExprRetryables = true
+        case _ =>
+      }
+      if (!hasCheckedExprRetryables) {
         block
-      } finally {
-        exprRetryables.foreach(_.noRetryContextDepth -= 1)
+      } else {
+        try {
+          block
+        } finally {
+          retryables.foreach {
+            case r: GpuExpressionRetryable if r.doContextCheck() =>
+              r.noRetryContextDepth -= 1
+            case _ =>
+          }
+        }
       }
     }
   }
