@@ -110,12 +110,23 @@ final class MapOutput {
 
     // ---- Batches ----
 
-    /** Add batch {@code batchIndex}, or return the existing one (a duplicate RPC).
-     *  {@code partitionOffsets} holds numPartitions + 1 offsets. {@code hasRows} may be null,
-     *  see {@code MapOutputBatch}. */
+    /** Add batch {@code batchIndex}. {@code partitionOffsets} holds numPartitions + 1 offsets.
+     *  {@code hasRows} may be null, see {@code MapOutputBatch}.
+     *
+     *  @throws IllegalArgumentException if the batch's partition count differs from the map's
+     *  @throws IllegalStateException if batch {@code batchIndex} was already added */
     MapOutputBatch addBatch(int batchIndex, long[] partitionOffsets, boolean[] hasRows) {
-        return batches.computeIfAbsent(batchIndex,
-            i -> new MapOutputBatch(this, i, partitionOffsets, hasRows));
+        if (partitionOffsets.length - 1 != numPartitions) {
+            throw new IllegalArgumentException("[GSM] batch " + batchIndex + " has "
+                + (partitionOffsets.length - 1) + " partitions, map has " + numPartitions
+                + ": " + describe());
+        }
+        MapOutputBatch fresh = new MapOutputBatch(this, batchIndex, partitionOffsets, hasRows);
+        if (batches.putIfAbsent(batchIndex, fresh) != null) {
+            throw new IllegalStateException("[GSM] duplicate batch " + batchIndex + ": "
+                + describe());
+        }
+        return fresh;
     }
 
     /** Return every batch's compressed-mem slots. */

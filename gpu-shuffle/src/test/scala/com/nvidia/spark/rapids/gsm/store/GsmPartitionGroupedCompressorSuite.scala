@@ -29,8 +29,9 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
 /** The compressor against a recording CompressionListener, with no store: every group is
- *  reported once, onCompressed comes exactly once, and cancellation by the listener, by
- *  close and by dropCancelled. */
+ *  reported once, onCompressed comes exactly once, partitions without rows are skipped,
+ *  cancellation by the listener, by close and by dropCancelled, and close freeing the codec
+ *  scratch. */
 class GsmPartitionGroupedCompressorSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   private val Parts = 8
@@ -45,7 +46,8 @@ class GsmPartitionGroupedCompressorSuite extends AnyFunSuite with BeforeAndAfter
   }
 
   /** Records every call. Releases the blocks it is handed. */
-  private class Recorder(@volatile var run: Boolean = true) extends CompressionListener {
+  private class Recorder(@volatile var run: Boolean = true, emptyParts: Set[Int] = Set.empty)
+      extends CompressionListener {
     val compressed = new ConcurrentLinkedQueue[Integer]()
     val failures = new ConcurrentLinkedQueue[String]()
     val groups = new AtomicInteger()
@@ -55,6 +57,7 @@ class GsmPartitionGroupedCompressorSuite extends AnyFunSuite with BeforeAndAfter
     @volatile var cancelled: Option[Boolean] = None
 
     override def shouldRun(start: Int, end: Int): Boolean = run
+    override def isEmptyPartition(p: Int): Boolean = emptyParts.contains(p)
     override def onPartitionCompressed(p: Int, block: HostMemoryBuffer, compressedLen: Int,
                                        rawLen: Int): Unit = compressed.add(p)
     override def onFailure(where: String, cause: Throwable): Unit = failures.add(where)
@@ -89,14 +92,16 @@ class GsmPartitionGroupedCompressorSuite extends AnyFunSuite with BeforeAndAfter
       none.decompress(src, srcOff, srcLen, dst, dstOff, rawLen)
   }
 
+  private def compressorConf(threads: Int, groupSize: Int): GsmConf =
+    new GsmConf(Map(
+      "spark.cudf.gsm.codecCompressThreads" -> threads.toString,
+      "spark.cudf.gsm.compress.groupSize" -> groupSize.toString).asJava)
+
   private def withCompressor(codec: GsmCodec = new GsmNoneCodec, threads: Int = 2,
                              groupSize: Int = 2)(body: GsmPartitionGroupedCompressor => Unit)
       : Unit = {
-    val conf = new GsmConf(Map(
-      "spark.cudf.gsm.codecCompressThreads" -> threads.toString,
-      "spark.cudf.gsm.compress.groupSize" -> groupSize.toString).asJava)
     val c = new GsmPartitionGroupedCompressor(blockCache, new GsmCompressor(codec, 1L << 20),
-      conf)
+      compressorConf(threads, groupSize))
     try body(c) finally c.close()
   }
 
@@ -134,6 +139,15 @@ class GsmPartitionGroupedCompressorSuite extends AnyFunSuite with BeforeAndAfter
         l.await()
         assert(l.compressed.asScala.toSeq.map(_.intValue).sorted === Seq(1, 3))
         assert(l.cancelled === Some(false))
+
+        // Partitions without rows are skipped even with a non-empty byte range.
+        val noRows = new Recorder(emptyParts = Set(1, 3))
+        c.submit(slab, Offsets, noRows)
+        noRows.await()
+        assert(noRows.compressed.asScala.toSeq.map(_.intValue).sorted === Seq(0, 2, 4, 5, 6, 7))
+        assert(noRows.blocksHanded.get === Parts - 2)
+        assert(noRows.failures.isEmpty)
+        assert(noRows.cancelled === Some(false))
       }
     }
   }
@@ -167,7 +181,7 @@ class GsmPartitionGroupedCompressorSuite extends AnyFunSuite with BeforeAndAfter
     }
   }
 
-  test("close cancels the queued groups and lets the running one finish") {
+  test("close cancels the queued groups and waits for the running one to finish") {
     val entered = new CountDownLatch(1)
     val release = new CountDownLatch(1)
     val blocking = new HookedCodec(() => {
@@ -179,8 +193,13 @@ class GsmPartitionGroupedCompressorSuite extends AnyFunSuite with BeforeAndAfter
       withCompressor(blocking, threads = 1, groupSize = 2) { c =>
         c.submit(slab, Offsets, l)
         assert(entered.await(20, TimeUnit.SECONDS))
-        c.close()
+        val closer = new Thread(() => c.close())
+        closer.start()
+        Thread.sleep(200)
+        assert(closer.isAlive, "close returned while a group was running")
         release.countDown()
+        closer.join(TimeUnit.SECONDS.toMillis(20))
+        assert(!closer.isAlive)
         l.await()
       }
       assert(l.groups.get === 1)
@@ -214,6 +233,21 @@ class GsmPartitionGroupedCompressorSuite extends AnyFunSuite with BeforeAndAfter
         assert(b.cancelled === Some(false))
       }
     }
+  }
+
+  test("close frees the codec scratch once no group is running") {
+    val codec = new GsmCompressor(new GsmNoneCodec, 1L << 20)
+    val c = new GsmPartitionGroupedCompressor(blockCache, codec, compressorConf(2, 2))
+    withSlab { slab =>
+      val l = new Recorder
+      c.submit(slab, Offsets, l)
+      l.await()
+    }
+    assert(codec.retainedScratchBytes() > 0L)
+    c.close()
+    assert(codec.retainedScratchBytes() === 0L)
+    c.close()
+    assert(codec.retainedScratchBytes() === 0L)
   }
 
   test("submit after close reports onCompressed(true) at once") {

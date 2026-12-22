@@ -134,6 +134,11 @@ final class MapOutputBatch implements EvictableBlocks {
         return Arrays.copyOf(partitionOffsetsInBatch, partitionOffsetsInBatch.length);
     }
 
+    /** True if partition p has no rows (raw length 0), as recorded at construction. */
+    boolean isEmptyPartition(int p) {
+        return partitionRawLengths[p] == 0L;
+    }
+
     /** Raw bytes of the whole batch. */
     long rawBytes() {
         return partitionOffsetsInBatch[partitionOffsetsInBatch.length - 1];

@@ -25,6 +25,7 @@ import com.nvidia.spark.rapids.gsm.metrics.GsmStat;
 import ai.rapids.cudf.HostMemoryBuffer;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 
@@ -86,8 +87,10 @@ final class GroupDiskSink {
             new GroupDrain(reduceIds, lens, sizeMiB, n, totalBytes));
     }
 
-    /** Fsync the .cdata file if any drain wrote to it. Returns the time it took. */
-    long sync() {
+    /** Fsync the .cdata file if any drain wrote to it. Returns the time it took.
+     *
+     *  @throws IOException if the fsync fails */
+    long sync() throws IOException {
         if (!wroteToDisk) {
             return 0L;
         }

@@ -33,6 +33,9 @@ interface CompressionListener {
      *  every group of the batch that has not started. */
     boolean shouldRun(int start, int end);
 
+    /** Partition p has no rows: skip it even if its byte range is not empty. */
+    boolean isEmptyPartition(int p);
+
     /** Partition p was compressed into {@code block}, {@code compressedLen} bytes from
      *  {@code rawLen}. The compressor keeps its reference on the block and hands it over in
      *  {@code #onGroupCompressed}, so a listener that keeps the block retains it. */

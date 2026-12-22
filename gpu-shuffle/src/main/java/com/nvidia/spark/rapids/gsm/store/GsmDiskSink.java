@@ -35,6 +35,9 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
@@ -70,7 +73,7 @@ import java.util.logging.Logger;
  * The file's next offset advances by the padded length, so every group starts aligned. The
  * padding is never read, because readers use the recorded block offsets.
  */
-public final class GsmDiskSink implements Closeable {
+public class GsmDiskSink implements Closeable {
 
     private static final Logger LOG = Logger.getLogger(GsmDiskSink.class.getName());
 
@@ -108,6 +111,10 @@ public final class GsmDiskSink implements Closeable {
 
     /** Per-file append queues (perFileQueue only). A queue is removed when it empties. */
     private final ConcurrentHashMap<File, FileQueue> fileQueues = new ConcurrentHashMap<>();
+
+    /** Set first in {@code #close}. A file queue refuses appends once it is set, so close can
+     *  find and fail every append that will not run. */
+    private volatile boolean closed;
 
     /** A file's queued appends. Guarded by this object's monitor. */
     private static final class FileQueue {
@@ -187,13 +194,42 @@ public final class GsmDiskSink implements Closeable {
      */
     public void submitAppend(File file, HostMemoryBuffer[] blocks, int[] lens, int n,
                              DrainListener listener) {
-        long submitNs = System.nanoTime();
-        Runnable task = () -> runAppend(file, blocks, lens, n, submitNs, listener);
+        AppendTask task = new AppendTask(file, blocks, lens, n, System.nanoTime(), listener);
         try {
             enqueue(file, task);
         } catch (RejectedExecutionException e) {
+            task.reject(e);
+        }
+    }
+
+    /** One group append. {@code #reject} reports it failed without running it. */
+    private final class AppendTask implements Runnable {
+        private final File file;
+        private final HostMemoryBuffer[] blocks;
+        private final int[] lens;
+        private final int n;
+        private final long submitNs;
+        private final DrainListener listener;
+
+        AppendTask(File file, HostMemoryBuffer[] blocks, int[] lens, int n, long submitNs,
+                   DrainListener listener) {
+            this.file = file;
+            this.blocks = blocks;
+            this.lens = lens;
+            this.n = n;
+            this.submitNs = submitNs;
+            this.listener = listener;
+        }
+
+        @Override
+        public void run() {
+            runAppend(file, blocks, lens, n, submitNs, listener);
+        }
+
+        /** Release the block references and report {@code cause} to the listener. */
+        void reject(Throwable cause) {
             releaseAll(blocks, n);
-            listener.onFailed(e);
+            listener.onFailed(cause);
         }
     }
 
@@ -230,14 +266,19 @@ public final class GsmDiskSink implements Closeable {
     /** Run {@code task} on the drain pool. With perFileQueue it goes on the file's queue.
      *  Throws RejectedExecutionException once the sink is closed, and then the task did not run
      *  and will not. */
-    private void enqueue(File file, Runnable task) {
+    private void enqueue(File file, AppendTask task) {
         if (!perFileQueue) {
-            pool.submit(task);
+
+            // execute, not submit: shutdownNow then returns the AppendTask, not a FutureTask.
+            pool.execute(task);
             return;
         }
         FileQueue q = fileQueues.computeIfAbsent(file, f -> new FileQueue());
         boolean start;
         synchronized (q) {
+            if (closed) {
+                throw new RejectedExecutionException("[GSM] disk sink closed");
+            }
             q.tasks.add(task);
             start = !q.running;
             q.running = true;
@@ -455,9 +496,11 @@ public final class GsmDiskSink implements Closeable {
     }
 
     /** fsync and close a batch's .cdata file, once per batch at finalize. Readers do not wait
-     *  for it, because a block is served once its write returns. Errors are ignored. If the file
-     *  is not open here but exists, it is opened only to fsync it. */
-    public void forceIfExists(File file) {
+     *  for it, because a block is served once its write returns. If the file is not open here
+     *  but exists, it is opened only to fsync it. The channel is closed even if the fsync fails.
+     *
+     *  @throws IOException if the fsync fails */
+    public void forceIfExists(File file) throws IOException {
         if (file == null) {
             return;
         }
@@ -465,24 +508,27 @@ public final class GsmDiskSink implements Closeable {
         synchronized (channelCache) {
             cached = channelCache.remove(file);
         }
-        try {
-            if (cached != null) {
+        if (cached != null) {
 
-                // The write lock waits for a group append still writing to the file.
-                synchronized (cached) {
-                    if (cached.ch.isOpen()) {
-                        cached.ch.force(false);
-                        cached.ch.close();
+            // The write lock waits for a group append still writing to the file.
+            synchronized (cached) {
+                try (FileChannel ch = cached.ch) {
+                    if (ch.isOpen()) {
+                        force(ch);
                     }
                 }
-            } else if (file.exists()) {
-                try (RandomAccessFile raf = new RandomAccessFile(file, "rw");
-                     FileChannel ch = raf.getChannel()) {
-                    ch.force(false);
-                }
             }
-        } catch (Throwable ignored) {
+        } else if (file.exists()) {
+            try (RandomAccessFile raf = new RandomAccessFile(file, "rw");
+                 FileChannel ch = raf.getChannel()) {
+                force(ch);
+            }
         }
+    }
+
+    /** fsync {@code ch}'s data. Overridden by tests to fail it. */
+    protected void force(FileChannel ch) throws IOException {
+        ch.force(false);
     }
 
     /** {@code ExtendedOpenOption.DIRECT}, looked up by reflection so the module builds for
@@ -498,20 +544,45 @@ public final class GsmDiskSink implements Closeable {
 
     // ---- Close ----
 
-    /** Stop the drain pool, close the open files and free the directIO staging buffers. */
+    /** Stop the drain pool, fail every append that will not run, close the open files and free
+     *  the directIO staging buffers. Every append's listener hears exactly one outcome. */
     @Override
     public void close() {
+        closed = true;
+        List<Runnable> dropped = Collections.emptyList();
         pool.shutdown();
         try {
             if (!pool.awaitTermination(CLOSE_WAIT_SECONDS, TimeUnit.SECONDS)) {
                 LOG.warning("[GSM] drain pool did not terminate in " + CLOSE_WAIT_SECONDS
                     + "s, forcing");
-                pool.shutdownNow();
+                dropped = pool.shutdownNow();
             }
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            pool.shutdownNow();
+            dropped = pool.shutdownNow();
         }
+
+        // Appends that will not run report onFailed, so their writes finalize. With
+        // perFileQueue they are still on their file's queue: each is taken under the queue's
+        // lock, so a drainFile still running either took it already or never will.
+        RejectedExecutionException cause =
+            new RejectedExecutionException("[GSM] disk sink closed");
+        for (Runnable r : dropped) {
+            if (r instanceof AppendTask) {
+                ((AppendTask) r).reject(cause);
+            }
+        }
+        for (FileQueue q : fileQueues.values()) {
+            List<Runnable> left;
+            synchronized (q) {
+                left = new ArrayList<>(q.tasks);
+                q.tasks.clear();
+            }
+            for (Runnable r : left) {
+                ((AppendTask) r).reject(cause);
+            }
+        }
+        fileQueues.clear();
         for (OpenFile of : channelCache.values()) {
             try {
                 of.ch.close();

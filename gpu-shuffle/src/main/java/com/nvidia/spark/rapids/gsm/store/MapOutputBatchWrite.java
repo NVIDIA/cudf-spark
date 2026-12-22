@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.gsm.metrics.GsmLife;
 
 import ai.rapids.cudf.HostMemoryBuffer;
 
+import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -239,6 +240,11 @@ public final class MapOutputBatchWrite {
         return batch.numPartitions();
     }
 
+    /** True if partition p has no rows. */
+    boolean isEmptyPartition(int p) {
+        return batch.isEmptyPartition(p);
+    }
+
     /** Raw bytes of the batch, the size of its slab. */
     long totalBytes() {
         return batch.rawBytes();
@@ -407,7 +413,14 @@ public final class MapOutputBatchWrite {
         long fsyncNs = 0L;
         BatchWriteReport report = null;
         try {
-            fsyncNs = sink == null ? 0L : sink.sync();
+            if (sink != null) {
+                try {
+                    fsyncNs = sink.sync();
+                } catch (IOException | RuntimeException e) {
+                    LOG.severe("[GSM] fsync failed " + describe() + ": " + e);
+                    fail(e);
+                }
+            }
             long compMs = compression.elapsedMs();
             if (compression.isCancelled()) {
                 failMapOutputIfFailed("compress cancelled");
@@ -416,10 +429,13 @@ public final class MapOutputBatchWrite {
                 map.lifeTable();
                 report = new BatchWriteReport(describe(), batch.rawBytes(),
                     batch.compressedBytes(), !isFailed(), timeline, compression, sink);
-                map.recordWriteCost(pipeline.compressionStats, compMs,
-                    GsmUtil.nanosToMillis(compression.queueNsMax()),
-                    GsmUtil.nanosToMillis(compression.codecNs()), report.fileWriteMs(),
-                    batch.rawBytes(), batch.compressedBytes());
+                // A removed map's shuffle has already been dropped from the stats.
+                if (!map.isRemoved()) {
+                    map.recordWriteCost(pipeline.compressionStats, compMs,
+                        GsmUtil.nanosToMillis(compression.queueNsMax()),
+                        GsmUtil.nanosToMillis(compression.codecNs()), report.fileWriteMs(),
+                        batch.rawBytes(), batch.compressedBytes());
+                }
                 BatchWriteReport r = report;
                 pipeline.compressionStats.logBatch(compMs, () -> r.summary(compMs));
                 failMapOutputIfFailed(null);

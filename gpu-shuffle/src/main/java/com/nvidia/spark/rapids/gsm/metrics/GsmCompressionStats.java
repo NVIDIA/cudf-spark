@@ -93,6 +93,11 @@ public final class GsmCompressionStats {
         maybeLogProgress(shuffle);
     }
 
+    /** Whether (appId, shuffleId) has write cost recorded and not yet removed. */
+    public boolean hasShuffle(String appId, int shuffleId) {
+        return shuffles.containsKey(key(appId, shuffleId));
+    }
+
     // ---- Removal ----
 
     /** The shuffle was removed: log its write cost and drop it. */

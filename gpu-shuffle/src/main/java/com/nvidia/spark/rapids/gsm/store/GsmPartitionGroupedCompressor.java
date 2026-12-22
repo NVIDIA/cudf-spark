@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
@@ -57,8 +58,11 @@ public final class GsmPartitionGroupedCompressor {
     /** Allocates the compressed blocks. */
     private final CompressedBlockCache blockCache;
 
-    /** Codec and per-thread scratch. */
+    /** Codec and per-thread scratch. Owned: {@code #close} closes it. */
     private final GsmCompressor compressor;
+
+    /** How long {@code #close} waits for running groups before leaving the scratch allocated. */
+    private static final long CLOSE_WAIT_SECONDS = 30L;
 
     /** Compressor pool size. */
     private final int compressorThreads;
@@ -148,6 +152,20 @@ public final class GsmPartitionGroupedCompressor {
         }
         for (Runnable r : unstarted) {
             ((GroupTask) r).batch.cancelGroup();
+        }
+
+        // The codec's per-thread scratch is freed only once no group is running.
+        boolean terminated = false;
+        try {
+            terminated = compressPool.awaitTermination(CLOSE_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        if (terminated) {
+            compressor.close();
+        } else {
+            LOG.warning("[GSM] compress pool did not terminate in " + CLOSE_WAIT_SECONDS
+                + "s, leaving the codec scratch allocated");
         }
     }
 
@@ -309,10 +327,15 @@ public final class GsmPartitionGroupedCompressor {
         }
     }
 
-    /** Compress partition p into an exact-size block. Returns null for an empty partition or a
-     *  failure, which is reported to the listener. Throws for a partition over 2 GiB, which
-     *  fails the whole group. */
+    /** Compress partition p into an exact-size block. Returns null for an empty partition (no
+     *  rows, or no bytes) or a failure, which is reported to the listener. Throws for a
+     *  partition over 2 GiB, which fails the whole group. */
     private CompressedPartition compressPartition(Batch batch, int p, GroupStats stats) {
+        // A partition without rows is skipped whatever its byte range (a GPU split header).
+        if (batch.listener.isEmptyPartition(p)) {
+            return null;
+        }
+
         // The raw span is compressed through an int-indexed ByteBuffer. A span over 2 GiB would
         // be truncated, so fail instead.
         long rawOffset = batch.partitionOffsets[p];

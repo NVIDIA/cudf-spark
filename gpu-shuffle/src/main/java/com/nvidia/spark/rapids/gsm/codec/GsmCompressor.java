@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids.gsm.codec;
 import ai.rapids.cudf.HostMemoryBuffer;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
  * Compresses one partition with a {@code GsmCodec} into a per-thread cuDF
@@ -26,11 +27,16 @@ import java.nio.ByteBuffer;
  * java.nio.Bits). The scratch is reused per thread and grown up to {@code scratchRetainCap}.
  * Larger inputs get a transient buffer so one oversized partition cannot pin a huge scratch.
  */
-public final class GsmCompressor {
+public final class GsmCompressor implements AutoCloseable {
 
     private final GsmCodec codec;
     private final int scratchRetainCap;
     private final ThreadLocal<HostMemoryBuffer> threadScratch = new ThreadLocal<>();
+
+    /** Every live retained scratch, so {@code #close} can free them. A ThreadLocal cannot be
+     *  reached from another thread. */
+    private final ConcurrentLinkedQueue<HostMemoryBuffer> allScratch =
+        new ConcurrentLinkedQueue<>();
 
     /**
      * @param codec the codec Spark's reader expects ({@code GsmCodec#fromConf})
@@ -63,9 +69,11 @@ public final class GsmCompressor {
             scratchBuf = threadScratch.get();
             if (scratchBuf == null || scratchBuf.getLength() < maxComp) {
                 if (scratchBuf != null) {
+                    allScratch.remove(scratchBuf);
                     try { scratchBuf.close(); } catch (Throwable ignored) {}
                 }
                 scratchBuf = HostMemoryBuffer.allocate(Math.max(maxComp, 64 * 1024), false);
+                allScratch.add(scratchBuf);
                 threadScratch.set(scratchBuf);
             }
         } else {
@@ -78,6 +86,24 @@ public final class GsmCompressor {
         view.position(0);
         view.limit(written);
         return new Scratch(view, transientBuf);
+    }
+
+    /** Bytes of the retained per-thread scratch buffers. */
+    public long retainedScratchBytes() {
+        long total = 0L;
+        for (HostMemoryBuffer b : allScratch) {
+            total += b.getLength();
+        }
+        return total;
+    }
+
+    /** Free every thread's retained scratch. Call only once no thread is compressing. */
+    @Override
+    public void close() {
+        HostMemoryBuffer b;
+        while ((b = allScratch.poll()) != null) {
+            try { b.close(); } catch (Throwable ignored) {}
+        }
     }
 
     /** Compressed-bytes view plus the optional transient buffer that {@code #close()} frees. */

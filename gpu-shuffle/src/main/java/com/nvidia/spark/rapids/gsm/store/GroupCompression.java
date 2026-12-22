@@ -79,6 +79,11 @@ final class GroupCompression implements CompressionListener {
     }
 
     @Override
+    public boolean isEmptyPartition(int p) {
+        return write.isEmptyPartition(p);
+    }
+
+    @Override
     public void onPartitionCompressed(int p, HostMemoryBuffer block, int compressedLen,
                                       int rawLen) {
         write.partitionCompressed(p, block, compressedLen, rawLen);

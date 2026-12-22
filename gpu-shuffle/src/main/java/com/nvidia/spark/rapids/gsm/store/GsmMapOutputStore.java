@@ -23,6 +23,7 @@ import com.nvidia.spark.rapids.gsm.metrics.GsmLife;
 import java.io.Closeable;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -63,6 +64,10 @@ public class GsmMapOutputStore implements Closeable {
      *  created on the map's first batch or SealMap, and removed at removeApp or removeShuffle. */
     private final ConcurrentHashMap<MapOutputId, MapOutput> mapOutputs =
         new ConcurrentHashMap<>();
+
+    /** Removed (appId, shuffleId)s, keyed with mapId -1. A batch or SealMap for one throws, so
+     *  a message that arrives after removeShuffle cannot recreate a map. Dropped at removeApp. */
+    private final Set<MapOutputId> removedShuffles = ConcurrentHashMap.newKeySet();
 
     // ---- Parts ----
 
@@ -112,7 +117,8 @@ public class GsmMapOutputStore implements Closeable {
         MapOutput map = getOrCreate(appId, execId, shuffleId, mapId, numPartitions);
         long totalBytes = partitionOffsets[numPartitions];
 
-        // A duplicate batch RPC reuses the existing batch.
+        // A duplicate batch, or a partition count unlike the map's, throws before anything is
+        // borrowed.
         MapOutputBatch batch = map.addBatch(batchIndex, partitionOffsets, hasRows);
         GsmLife.event(GsmLife.batch(shuffleId, mapId, batchIndex), "INGESTED",
             "parts=" + numPartitions + " raw=" + totalBytes);
@@ -164,18 +170,44 @@ public class GsmMapOutputStore implements Closeable {
         return mapOutputs.get(key(appId, shuffleId, mapId));
     }
 
-    /** The map output, created on its first message (a batch or SealMap). */
+    /** The map output, created on its first message (a batch or SealMap).
+     *
+     *  @throws IllegalStateException if the map's shuffle was removed */
     private MapOutput getOrCreate(
             String appId, String execId, int shuffleId, long mapId, int numPartitions) {
+        MapOutputId shuffleKey = shuffleKey(appId, shuffleId);
+        if (removedShuffles.contains(shuffleKey)) {
+            throw shuffleRemoved(shuffleKey);
+        }
+        MapOutputId k = key(appId, shuffleId, mapId);
         AtomicBoolean created = new AtomicBoolean(false);
-        MapOutput map = mapOutputs.computeIfAbsent(key(appId, shuffleId, mapId), id -> {
+        MapOutput map = mapOutputs.computeIfAbsent(k, id -> {
             created.set(true);
             return new MapOutput(fileManager, blockCache, id, execId, numPartitions);
         });
         if (created.get()) {
+
+            // removeShuffle adds the tombstone before it sweeps, so either its sweep saw this
+            // map or this check sees the tombstone. remove(k, map) picks one tear-down.
+            if (removedShuffles.contains(shuffleKey)) {
+                IllegalStateException e = shuffleRemoved(shuffleKey);
+                if (mapOutputs.remove(k, map)) {
+                    map.cleanup(e);
+                }
+                throw e;
+            }
             map.lifeCreated();
         }
         return map;
+    }
+
+    private static MapOutputId shuffleKey(String appId, int shuffleId) {
+        return key(appId, shuffleId, -1L);
+    }
+
+    private static IllegalStateException shuffleRemoved(MapOutputId shuffleKey) {
+        return new IllegalStateException("[GSM] shuffle removed: app=" + shuffleKey.appId
+            + " shuffle=" + shuffleKey.shuffleId);
     }
 
     // ---- Removal ----
@@ -199,6 +231,7 @@ public class GsmMapOutputStore implements Closeable {
             removed++;
         }
         afterRemoval(removed);
+        removedShuffles.removeIf(k -> k.appId.equals(appId));
         compressionStats.removeApp(appId);
         fileManager.removeApp(appId);
         return removed;
@@ -207,6 +240,7 @@ public class GsmMapOutputStore implements Closeable {
     /** Remove every map output of (appId, shuffleId) owned by this GSM, whichever executor on
      *  this host ingested it. Returns the number removed. */
     public int removeShuffle(String appId, int shuffleId) {
+        removedShuffles.add(shuffleKey(appId, shuffleId));
         int removed = 0;
         for (MapOutputId k : mapOutputs.keySet()) {
             if (!(k.appId.equals(appId) && k.shuffleId == shuffleId)) {

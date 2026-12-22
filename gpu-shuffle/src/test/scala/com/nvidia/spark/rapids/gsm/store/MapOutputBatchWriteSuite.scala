@@ -16,8 +16,9 @@
 
 package com.nvidia.spark.rapids.gsm.store
 
-import java.io.File
+import java.io.{File, IOException}
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.util.concurrent.{CountDownLatch, CyclicBarrier, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
@@ -31,7 +32,8 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
 /** The life of a MapOutputBatchWrite against a real store: commit to finalize, abort, a codec
- *  failure, and an app removed while its groups are queued. Needs a GPU for the pinned slabs. */
+ *  failure, an fsync failure, duplicate and mismatched batches, partitions without rows, and a
+ *  shuffle or app removed while its groups are queued. Needs a GPU for the pinned slabs. */
 class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   private val App = "app_1"
@@ -68,7 +70,7 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
   /** A store over the shared sink and budget, with its own compressor. It uses the shared block
    *  cache, or with {@code zeroBudget} its own cache with a 0-byte pageable budget. */
   private class Store(codec: GsmCodec, threads: Int, groupSize: Int, diskOff: Boolean,
-                      zeroBudget: Boolean) {
+                      zeroBudget: Boolean, sink: GsmDiskSink) {
     private val storeConf = new GsmConf(Map(
       "spark.cudf.gsm.codecCompressThreads" -> threads.toString,
       "spark.cudf.gsm.compress.groupSize" -> groupSize.toString,
@@ -79,7 +81,7 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
     val stats = new GsmCompressionStats(200L)
     val compressor = new GsmPartitionGroupedCompressor(cache,
       new GsmCompressor(codec, 1L << 20), storeConf)
-    val store = new GsmMapOutputStore(fileManager, cache, compressor, diskSink, budget,
+    val store = new GsmMapOutputStore(fileManager, cache, compressor, sink, budget,
       stats, storeConf)
 
     def close(): Unit = compressor.close()
@@ -87,20 +89,20 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   private def withStore(codec: GsmCodec = new GsmNoneCodec, threads: Int = 2,
                         groupSize: Int = 2, diskOff: Boolean = false,
-                        zeroBudget: Boolean = false)
+                        zeroBudget: Boolean = false, sink: GsmDiskSink = diskSink)
                        (body: Store => Unit): Unit = {
-    val s = new Store(codec, threads, groupSize, diskOff, zeroBudget)
+    val s = new Store(codec, threads, groupSize, diskOff, zeroBudget, sink)
     try body(s) finally s.close()
   }
 
-  /** The .cdata file holds every partition of the slab {@link #fill} wrote, uncompressed (the
-   *  none codec). Groups are appended in the order their drains run, so each partition is found
-   *  by its first byte. */
-  private def assertFileHoldsSlab(file: File): Unit = {
+  /** The .cdata file holds partitions {@code parts} of the slab {@link #fill} wrote, and no
+   *  other, uncompressed (the none codec). Groups are appended in the order their drains run, so
+   *  each partition is found by its first byte. */
+  private def assertFileHoldsSlab(file: File, parts: Seq[Int] = 0 until Parts): Unit = {
     val bytes = Files.readAllBytes(file.toPath)
-    assert(bytes.length === Parts * PartBytes)
-    val firstByte = (0 until Parts).map(p => ((p * PartBytes) % 251).toByte -> p).toMap
-    val found = (0 until Parts).map { chunk =>
+    assert(bytes.length === parts.size * PartBytes)
+    val firstByte = parts.map(p => ((p * PartBytes) % 251).toByte -> p).toMap
+    val found = parts.indices.map { chunk =>
       val start = (chunk * PartBytes).toInt
       val p = firstByte.getOrElse(bytes(start), fail(s"chunk $chunk starts no partition"))
       var i = 0
@@ -110,7 +112,7 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
       }
       p
     }
-    assert(found.sorted === (0 until Parts))
+    assert(found.sorted === parts.sorted)
   }
 
   private def begin(s: Store, shuffleId: Int, offsets: Array[Long] = Offsets,
@@ -135,6 +137,15 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
   }
 
   private def map(s: Store, shuffleId: Int): MapOutput = s.store.lookup(App, shuffleId, 0L)
+
+  /** A disk sink whose fsync always fails. */
+  private class FailingFsyncSink extends GsmDiskSink(2, new GsmNvtx(false), false, false, false) {
+    override protected def force(ch: FileChannel): Unit =
+      throw new IOException("injected fsync failure")
+  }
+
+  private def causes(t: Throwable): Seq[Throwable] =
+    Iterator.iterate(t)(_.getCause).takeWhile(_ != null).toSeq
 
   /** GsmNoneCodec with {@code beforeCompress} run before each compress call. */
   private class HookedCodec(beforeCompress: () => Unit) extends GsmCodec {
@@ -165,8 +176,17 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
       val file = m.cdataFile(0)
       eventually("drained")(file.exists() && file.length() == m.compressedBytes())
       assert(m.compressedBytes() === Parts * PartBytes)
+      eventually("write cost recorded")(s.stats.hasShuffle(App, sh))
       s.store.removeShuffle(App, sh)
       eventually("file unlinked")(!file.exists())
+      assert(!s.stats.hasShuffle(App, sh))
+
+      // A batch or SealMap that arrives after removeShuffle does not recreate the map.
+      intercept[IllegalStateException](begin(s, sh))
+      intercept[IllegalStateException](s.store.sealMap(App, Exec, sh, 0L, 1, Parts))
+      assert(map(s, sh) === null)
+      assert(budget.usedBytes() === 0L)
+      assert(!s.stats.hasShuffle(App, sh))
     }
   }
 
@@ -184,7 +204,7 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
-  test("commit twice throws, and abort after commit is a no-op") {
+  test("commit twice throws, abort after commit is a no-op, and a duplicate batch throws") {
     withStore() { s =>
       val sh = shuffleIds.incrementAndGet()
       val w = begin(s, sh)
@@ -196,6 +216,15 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
       eventually("seal")(m.isOutputDone)
       assert(!m.isOutputFailed)
       eventually("slab returned")(budget.usedBytes() == 0L)
+      val file = m.cdataFile(0)
+      eventually("drained")(file.exists() && file.length() == Parts * PartBytes)
+
+      // The same batch again borrows nothing and leaves the first write's blocks and file.
+      intercept[IllegalStateException](begin(s, sh))
+      assert(budget.usedBytes() === 0L)
+      assert(m.isOutputDone && !m.isOutputFailed)
+      assert(m.compressedBytes() === Parts * PartBytes)
+      assertFileHoldsSlab(file)
       s.store.removeShuffle(App, sh)
     }
   }
@@ -401,5 +430,88 @@ class MapOutputBatchWriteSuite extends AnyFunSuite with BeforeAndAfterAll {
       assert(m.isOutputDone && !m.isOutputFailed)
       s.store.removeShuffle(App, sh)
     }
+  }
+
+  test("a batch whose partition count differs from the map's throws and borrows nothing") {
+    withStore() { s =>
+      val sh = shuffleIds.incrementAndGet()
+      val w = begin(s, sh, isFinal = false)
+      fill(w)
+      w.commit()
+      eventually("slab returned")(budget.usedBytes() == 0L)
+      val wider = Array.tabulate(Parts + 2)(_ * PartBytes)
+      intercept[IllegalArgumentException] {
+        s.store.beginBatch(App, Exec, sh, 0L, 1, true, Parts + 1, wider, null)
+      }
+      assert(budget.usedBytes() === 0L)
+      assert(!map(s, sh).isOutputDone)
+      s.store.removeShuffle(App, sh)
+    }
+  }
+
+  test("partitions without rows are neither compressed nor written") {
+    withStore() { s =>
+      val sh = shuffleIds.incrementAndGet()
+      val hasRows = Array(true, false, true, true)
+      val w = s.store.beginBatch(App, Exec, sh, 0L, 0, true, Parts, Offsets, hasRows)
+      fill(w)
+      w.commit()
+      val m = map(s, sh)
+      eventually("seal")(m.isOutputDone)
+      assert(!m.isOutputFailed)
+      val file = m.cdataFile(0)
+      eventually("drained")(file.exists() && file.length() == (Parts - 1) * PartBytes)
+      assert(m.compressedBytes() === (Parts - 1) * PartBytes)
+      assertFileHoldsSlab(file, Seq(0, 2, 3))
+      s.store.removeShuffle(App, sh)
+    }
+  }
+
+  test("a write that finalizes after removeShuffle records no write cost") {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val blocking = new HookedCodec(() => {
+      entered.countDown()
+      release.await(20, TimeUnit.SECONDS)
+    })
+
+    // One group, so it is running (not cancelled) when the shuffle is removed. A 0-byte budget,
+    // so commit returns only after finalize.
+    withStore(blocking, threads = 1, groupSize = Parts, zeroBudget = true) { s =>
+      val sh = shuffleIds.incrementAndGet()
+      val w = begin(s, sh)
+      fill(w)
+      val writer = new Thread(() => {
+        try w.commit() catch { case _: Throwable => }
+      })
+      writer.start()
+      assert(entered.await(20, TimeUnit.SECONDS))
+      s.store.removeShuffle(App, sh)
+      release.countDown()
+      writer.join(TimeUnit.SECONDS.toMillis(20))
+      assert(!writer.isAlive)
+      assert(!s.stats.hasShuffle(App, sh))
+      assert(budget.usedBytes() === 0L)
+      assert(map(s, sh) === null)
+    }
+  }
+
+  test("an fsync failure fails the write: with a 0-byte budget commit throws") {
+    val failing = new FailingFsyncSink
+    try {
+      withStore(zeroBudget = true, sink = failing) { s =>
+        val sh = shuffleIds.incrementAndGet()
+        val w = begin(s, sh)
+        fill(w)
+        val e = intercept[IllegalStateException](w.commit())
+        assert(causes(e).exists(c => c.isInstanceOf[IOException]
+          && c.getMessage == "injected fsync failure"), e.toString)
+        val m = map(s, sh)
+        assert(m.isOutputFailed)
+        assert(budget.usedBytes() === 0L)
+        s.store.removeShuffle(App, sh)
+        eventually("file unlinked")(!m.cdataFile(0).exists())
+      }
+    } finally failing.close()
   }
 }
