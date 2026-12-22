@@ -92,10 +92,6 @@ spark-rapids/
 │   ├── src/main/scala/            # Main Scala sources
 │   │   └── com/nvidia/spark/rapids/
 │   │       ├── GpuOverrides.scala       # GPU operator registry & fallback rules
-│   │       ├── RapidsConf.scala         # Configuration registry, enums, and accessors
-│   │       ├── RapidsConfEntries.scala  # General, test, and debug configuration entries
-│   │       ├── RapidsConfResourceEntries.scala # Resource and memory configuration entries
-│   │       ├── RapidsConfSqlEntries.scala # SQL and file-format configuration entries
 │   │       ├── Arm.scala                # Resource management (withResource/closeOnExcept)
 │   │       ├── RmmRapidsRetryIterator.scala  # OOM retry framework
 │   │       ├── SpillableColumnarBatch.scala  # Spillable GPU batch wrapper
@@ -103,7 +99,12 @@ spark-rapids/
 │   │       └── spill/SpillFramework.scala    # Spill-to-host/disk framework
 │   └── src/main/spark{VERSION}/   # Spark version-specific shims
 │       └── scala/                 #   e.g., spark330/, spark341/, spark400/
-├── sql-plugin-api/                # Plugin API definitions
+├── sql-plugin-api/                # Plugin API definitions and root-safe helpers
+│   └── src/main/scala/com/nvidia/spark/rapids/
+│       ├── RapidsConf.scala         # Configuration registry, enums, and accessors
+│       ├── RapidsConfEntries.scala  # General, test, and debug configuration entries
+│       ├── RapidsConfResourceEntries.scala # Resource and memory configuration entries
+│       └── RapidsConfSqlEntries.scala # SQL and file-format configuration entries
 ├── shuffle-plugin/                # GPU shuffle optimization
 ├── tests/                         # Scala unit tests
 │   ├── src/test/scala/            #   Main test sources
@@ -132,8 +133,10 @@ new declarations according to category:
 - Add test, debug, and remaining general entries to `RapidsConfEntries.scala`.
 
 Keep the configuration registry and enumerations owned by `RapidsConf` in `RapidsConf.scala`
-to preserve their initialization order. Define independent enumerations and sealed value types
-in a module shared by their consumers, such as `sql-plugin-api` when the type is root-safe. See
+to preserve their initialization order. These files are in the root-safe `sql-plugin-api`
+module, so configuration declarations can use only types available there. Define independent
+enumerations and sealed value types in a module shared by their consumers, such as
+`sql-plugin-api` when the type is root-safe. See
 [`Adding Configuration Properties`](docs/dev/README.md#adding-configuration-properties) for
 the complete contributor guidance.
 

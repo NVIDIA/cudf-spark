@@ -149,7 +149,7 @@
                                     </and>
                                     <ac:then>
                                         <!-- requires Spark jvm args for newer Java versions -->
-                                        <java classname="com.nvidia.spark.rapids.RapidsConf"
+                                        <java classname="com.nvidia.spark.rapids.RapidsConfDocs"
                                               failonerror="true" 
                                               fork="true"
                                               jvmargs="${jdk9plus.args}">
