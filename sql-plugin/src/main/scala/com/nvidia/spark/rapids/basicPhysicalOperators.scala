@@ -221,8 +221,15 @@ object GpuProjectExec {
    */
   def projectAndCloseWithRetrySingleBatch(sb: SpillableColumnarBatch,
       boundExprs: Seq[Expression]): ColumnarBatch = {
+    projectAndCloseWithRetrySingleBatch(sb, boundExprs, hasRetryables = true)
+  }
+
+  private[rapids] def projectAndCloseWithRetrySingleBatch(
+      sb: SpillableColumnarBatch,
+      boundExprs: Seq[Expression],
+      hasRetryables: Boolean): ColumnarBatch = {
     withResource(sb) { _ =>
-      projectWithRetrySingleBatch(sb, boundExprs)
+      projectWithRetrySingleBatch(sb, boundExprs, hasRetryables)
     }
   }
 
@@ -235,6 +242,13 @@ object GpuProjectExec {
    */
   def projectWithRetrySingleBatch(sb: SpillableColumnarBatch,
       boundExprs: Seq[Expression]): ColumnarBatch = {
+    projectWithRetrySingleBatch(sb, boundExprs, hasRetryables = true)
+  }
+
+  private[rapids] def projectWithRetrySingleBatch(
+      sb: SpillableColumnarBatch,
+      boundExprs: Seq[Expression],
+      hasRetryables: Boolean): ColumnarBatch = {
     // For retryable expressions, use split-retry: on GPU OOM, halve the input
     // batch by rows and re-run on each half. This recovers from cuDF-internal
     // scratch allocations that the pre-split estimator cannot see (e.g. regex
@@ -245,7 +259,11 @@ object GpuProjectExec {
     // full input batch and stitched row-by-row to the retryable results.
     if (RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get) &&
         boundExprs.forall(_.asInstanceOf[GpuExpression].retryable)) {
-      val retryables = GpuExpressionsUtils.collectRetryables(boundExprs)
+      val retryables = if (hasRetryables) {
+        GpuExpressionsUtils.collectRetryables(boundExprs)
+      } else {
+        Seq.empty
+      }
       // runWithSplitRetry takes ownership of the SpillableColumnarBatch; bump
       // the ref count so the caller (which is responsible for closing `sb`,
       // per this method's contract) doesn't double-close it.
@@ -256,10 +274,32 @@ object GpuProjectExec {
     // These cannot be retried.
     val (retryableExprs, notRetryableExprs) = boundExprs.partition(
       _.asInstanceOf[GpuExpression].retryable)
-    val retryables = GpuExpressionsUtils.collectRetryables(retryableExprs)
+
+    if (notRetryableExprs.nonEmpty && retryableExprs.isEmpty) {
+      val notRetryableInnerRetryables = if (hasRetryables) {
+        GpuExpressionsUtils.collectRetryables(notRetryableExprs)
+      } else {
+        Seq.empty
+      }
+      return withResource(sb.getColumnarBatch()) { cb =>
+        GpuExpressionRetryable.withNoRetryContext(notRetryableInnerRetryables) {
+          project(cb, notRetryableExprs)
+        }
+      }
+    }
+
+    val retryables = if (hasRetryables) {
+      GpuExpressionsUtils.collectRetryables(retryableExprs)
+    } else {
+      Seq.empty
+    }
 
     val snd = if (notRetryableExprs.nonEmpty) {
-      val notRetryableInnerRetryables = GpuExpressionsUtils.collectRetryables(notRetryableExprs)
+      val notRetryableInnerRetryables = if (hasRetryables) {
+        GpuExpressionsUtils.collectRetryables(notRetryableExprs)
+      } else {
+        Seq.empty
+      }
       withResource(sb.getColumnarBatch()) { cb =>
         GpuExpressionRetryable.withNoRetryContext(notRetryableInnerRetryables) {
           Some(SpillableColumnarBatch(project(cb, notRetryableExprs),
@@ -273,6 +313,9 @@ object GpuProjectExec {
     withResource(snd) { snd =>
       RmmRapidsRetryIterator.withRetryNoSplit {
         retryables.foreach(_.checkpoint())
+        // Keep reading back `snd` inside `withRestoreOnRetry`: if readback throws a
+        // retryable OOM after `retryables` already advanced state, their checkpoint
+        // must be restored before the next retry attempt.
         withRestoreOnRetry(retryables) {
           val retryableResults = withResource(sb.getColumnarBatch()) { cb =>
             // For now we are just going to run all of these and deal with losing work...
@@ -285,26 +328,35 @@ object GpuProjectExec {
             // There was a mix of retryable and non-retryable expressions.
             withResource(retryableResults) { _ =>
               withResource(snd.get.getColumnarBatch()) { nd =>
-                var ndAt = 0
-                var retryableAt = 0
-                val outputColumns = ArrayBuffer[ColumnVector]()
-                boundExprs.foreach { expr =>
-                  if (expr.asInstanceOf[GpuExpression].retryable) {
-                    outputColumns += retryableResults.column(retryableAt)
-                    retryableAt += 1
-                  } else {
-                    outputColumns += nd.column(ndAt)
-                    ndAt += 1
-                  }
-                }
-                GpuColumnVector.incRefCounts(
-                  new ColumnarBatch(outputColumns.toArray, sb.numRows()))
+                stitchMixedProjectResults(boundExprs, retryableResults, nd, sb.numRows())
               }
             }
           }
         }
       }
     }
+  }
+
+  private def stitchMixedProjectResults(
+      boundExprs: Seq[Expression],
+      retryableResults: ColumnarBatch,
+      nonRetryableResults: ColumnarBatch,
+      numRows: Int): ColumnarBatch = {
+    var ndAt = 0
+    var retryableAt = 0
+    var outAt = 0
+    val outputColumns = new Array[ColumnVector](boundExprs.length)
+    boundExprs.foreach { expr =>
+      if (expr.asInstanceOf[GpuExpression].retryable) {
+        outputColumns(outAt) = retryableResults.column(retryableAt)
+        retryableAt += 1
+      } else {
+        outputColumns(outAt) = nonRetryableResults.column(ndAt)
+        ndAt += 1
+      }
+      outAt += 1
+    }
+    GpuColumnVector.incRefCounts(new ColumnarBatch(outputColumns, numRows))
   }
 
   /**
@@ -1067,6 +1119,7 @@ case class GpuProjectExec(
         }
       }
     } else {
+      val hasRetryables = retryables.nonEmpty
       @tailrec
       def recurse(
           boundExprs: Seq[Seq[GpuExpression]],
@@ -1076,9 +1129,9 @@ case class GpuProjectExec(
         case exprSet :: tail =>
           val projectSb = NvtxRegistry.PROJECT_TIER {
             val projectResult = if (recurseCloseInputBatch) {
-              GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprSet)
+              GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprSet, hasRetryables)
             } else {
-              GpuProjectExec.projectWithRetrySingleBatch(sb, exprSet)
+              GpuProjectExec.projectWithRetrySingleBatch(sb, exprSet, hasRetryables)
             }
             SpillableColumnarBatch(projectResult, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
           }
