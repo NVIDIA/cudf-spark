@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids.gsm.codec;
 
 import net.jpountz.lz4.LZ4Compressor;
+import net.jpountz.lz4.LZ4Exception;
 import net.jpountz.lz4.LZ4Factory;
 import net.jpountz.lz4.LZ4FastDecompressor;
 import net.jpountz.xxhash.XXHash32;
@@ -131,14 +132,21 @@ public final class GsmLz4Codec implements GsmCodec {
         return o + HEADER_LENGTH - dstOff;
     }
 
+    /** The decompressor Spark's {@code LZ4CompressionCodec} reads with. It decodes until the
+     *  output is full and returns the compressed bytes it read, which must equal the header's
+     *  compressed length. */
     private static final LZ4FastDecompressor DECOMPRESSOR =
         LZ4Factory.fastestInstance().fastDecompressor();
 
     /**
      * Decodes one LZ4Block stream ({@code #compress}'s output, or Spark's
      * {@code LZ4CompressionCodec}) of {@code srcLen} bytes at {@code srcOff} into exactly
-     * {@code rawLen} bytes at {@code dstOff}. Concatenated streams decode as one. Checksums are
-     * not verified. The block size is read from each chunk header, so any block size decodes.
+     * {@code rawLen} bytes at {@code dstOff}. Concatenated streams decode as one. The block size
+     * is read from each chunk header, so any block size decodes.
+     *
+     * <p>Each chunk is validated as lz4-java's {@code LZ4BlockInputStream} validates it (the
+     * reader of Spark's lz4 streams): the header fields, the checksum of the decoded bytes, and
+     * an end block with checksum 0. A chunk that fails any of them throws IOException.
      */
     @Override
     public void decompress(ByteBuffer src, int srcOff, int srcLen,
@@ -149,26 +157,49 @@ public final class GsmLz4Codec implements GsmCodec {
         int o = dstOff;
         int produced = 0;
         while (i + HEADER_LENGTH <= end) {
+            int at = i - srcOff;
             for (int m = 0; m < MAGIC.length; m++) {
                 if (in.get(i + m) != MAGIC[m]) {
-                    throw new IOException("lz4: bad block magic at offset " + (i - srcOff));
+                    throw new IOException("lz4: bad block magic at offset " + at);
                 }
             }
-            int method = in.get(i + MAGIC.length) & 0xF0;
+            int token = in.get(i + MAGIC.length) & 0xFF;
+            int method = token & 0xF0;
+            int maxOriginalLen = 1 << (LEVEL_BASE + (token & 0x0F));
             int compressedLen = in.getInt(i + MAGIC.length + 1);
             int originalLen = in.getInt(i + MAGIC.length + 5);
+            int check = in.getInt(i + MAGIC.length + 9);
             int payload = i + HEADER_LENGTH;
+            if ((method != METHOD_RAW && method != METHOD_LZ4)
+                    || originalLen < 0 || originalLen > maxOriginalLen || compressedLen < 0
+                    || (originalLen == 0) != (compressedLen == 0)
+                    || (method == METHOD_RAW && compressedLen != originalLen)) {
+                throw new IOException(String.format(
+                    "lz4: bad block header at offset %d (token 0x%02x, compressed %d, "
+                        + "original %d)", at, token, compressedLen, originalLen));
+            }
             if (originalLen == 0) {
+                if (check != 0) {
+                    throw new IOException("lz4: end block at offset " + at + " has checksum "
+                        + check);
+                }
                 i = payload;
                 continue;  // end block of one stream; concatenated streams may follow
             }
-            if (compressedLen < 0 || originalLen < 0 || payload + compressedLen > end
-                    || produced + originalLen > rawLen) {
+
+            // Compared by subtraction: a huge length must not overflow past the check.
+            if (compressedLen > end - payload || originalLen > rawLen - produced) {
                 throw new IOException(String.format(
                     "lz4: block at offset %d (compressed %d, original %d) exceeds input %d or "
-                        + "output %d", i - srcOff, compressedLen, originalLen, srcLen, rawLen));
+                        + "output %d", at, compressedLen, originalLen, srcLen, rawLen));
             }
-            decodePayload(src, payload, method, compressedLen, dst, o, originalLen);
+            decodePayload(src, payload, method, compressedLen, dst, o, originalLen, at);
+            int actual = xxHash32.hash(dst, o, originalLen, SEED) & 0xFFFFFFF;
+            if (actual != check) {
+                throw new IOException(String.format(
+                    "lz4: block at offset %d checksum 0x%07x, header says 0x%07x",
+                    at, actual, check));
+            }
             o += originalLen;
             produced += originalLen;
             i = payload + compressedLen;
@@ -180,14 +211,12 @@ public final class GsmLz4Codec implements GsmCodec {
         }
     }
 
+    /** Decode one chunk's payload. The caller has validated the header: {@code method} is raw
+     *  or lz4, and a raw chunk's lengths are equal. {@code blockOffset} is for messages. */
     private static void decodePayload(ByteBuffer src, int at, int method, int compressedLen,
-                                      ByteBuffer dst, int dstOff, int originalLen)
-            throws IOException {
+                                      ByteBuffer dst, int dstOff, int originalLen,
+                                      int blockOffset) throws IOException {
         if (method == METHOD_RAW) {
-            if (compressedLen != originalLen) {
-                throw new IOException("lz4: raw block length " + compressedLen + " != "
-                    + originalLen);
-            }
             ByteBuffer s = src.duplicate();
             s.limit(at + originalLen);
             s.position(at);
@@ -195,10 +224,21 @@ public final class GsmLz4Codec implements GsmCodec {
             d.limit(dstOff + originalLen);
             d.position(dstOff);
             d.put(s);
-        } else if (method == METHOD_LZ4) {
-            DECOMPRESSOR.decompress(src, at, dst, dstOff, originalLen);
-        } else {
-            throw new IOException("lz4: unknown block method " + method);
+            return;
+        }
+        int read;
+        try {
+            read = DECOMPRESSOR.decompress(src, at, dst, dstOff, originalLen);
+        } catch (LZ4Exception | IndexOutOfBoundsException e) {
+
+            // The JNI decompressor throws LZ4Exception on a malformed payload; the Java ones
+            // lz4-java falls back to also throw IndexOutOfBoundsException.
+            throw new IOException("lz4: block at offset " + blockOffset + " does not decode", e);
+        }
+        if (read != compressedLen) {
+            throw new IOException(String.format(
+                "lz4: block at offset %d read %d compressed bytes, header says %d",
+                blockOffset, read, compressedLen));
         }
     }
 
