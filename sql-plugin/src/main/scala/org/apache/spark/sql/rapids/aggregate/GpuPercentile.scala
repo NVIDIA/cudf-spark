@@ -135,32 +135,14 @@ case class GpuPercentileWithFrequency(childExpr: Expression, percentage: GpuLite
                                       frequencyExpr: Expression, isReduction: Boolean,
                                       isInputOrderDescending: Boolean)
   extends GpuPercentile(childExpr, percentage, isReduction, isInputOrderDescending) {
-  private def makeHistogramExpr(values: Expression, frequencies: Expression): Expression = {
+  override lazy val inputProjection: Seq[Expression] = {
     val outputType: DataType = if(isReduction) {
       StructType(Seq(StructField("value", childExpr.dataType), StructField("frequency", LongType)))
     } else {
       histogramBufferType
     }
-    GpuCreateHistogramIfValid(values, frequencies, isReduction, outputType)
+    Seq(GpuCreateHistogramIfValid(childExpr, frequencyExpr, isReduction, outputType))
   }
-
-  override lazy val inputProjection: Seq[Expression] =
-    Seq(makeHistogramExpr(childExpr, frequencyExpr))
-
-  // FILTERed rows are excluded by giving them a null frequency, which
-  // GpuCreateHistogramIfValid skips. The value expression is only filtered when it has
-  // side effects so rejected rows cannot trigger exceptions (e.g. a failing CAST).
-  override def filteredInputProjection(filter: Expression): Seq[Expression] = {
-    val filteredValues = childExpr match {
-      case ge: GpuExpression if ge.hasSideEffects =>
-        GpuIf(filter, childExpr, GpuLiteral(null, childExpr.dataType))
-      case _ => childExpr
-    }
-    val filteredFrequencies =
-      GpuIf(filter, frequencyExpr, GpuLiteral(null, frequencyExpr.dataType))
-    Seq(makeHistogramExpr(filteredValues, filteredFrequencies))
-  }
-
   override lazy val updateAggregates: Seq[CudfAggregate] =
     Seq(CudfMergeHistogram(histogramBufferType))
 }
@@ -177,7 +159,6 @@ case class GpuCreateHistogramIfValid(valuesExpr: Expression, frequenciesExpr: Ex
   override def dataType: DataType = outputType
   override def prettyName: String = "create_histogram_if_valid"
   override def nullable: Boolean = false
-  override def hasSideEffects: Boolean = true
   override def children: Seq[Expression] = Seq(valuesExpr, frequenciesExpr)
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {

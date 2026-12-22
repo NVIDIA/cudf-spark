@@ -75,11 +75,7 @@ case class GpuCreateArray(children: Seq[Expression], useStringTypeWhenEmpty: Boo
           children(index).columnarEval(batch).getBase
       }
 
-      val elementDType = if (columns.nonEmpty) {
-        columns(0).getType
-      } else {
-        GpuColumnVector.getRapidsType(dataType.elementType)
-      }
+      val elementDType =  GpuColumnVector.getRapidsType(dataType.elementType)
       // calling makeList with a nested DType and no columns is an error, but we will never
       // hit this case, because in Spark the type of `array()` is either `ArrayType(NullType)`
       // or `ArrayType(StringType)`.

@@ -290,6 +290,27 @@ case class GpuAggregateExpression(origAggregateFunction: GpuAggregateFunction,
   override def sql: String = aggregateFunction.sql(isDistinct)
 }
 
+object AggregateResultIds {
+  // Some runtimes expose a sequence of resultIds instead of a single resultId.
+  private[aggregate] def apply(aggregateExpression: AggregateExpression): Seq[ExprId] = {
+    try {
+      val resultMethod = aggregateExpression.getClass.getMethod("resultId")
+      Seq(resultMethod.invoke(aggregateExpression).asInstanceOf[ExprId])
+    } catch {
+      case _: Exception =>
+        val resultMethod = aggregateExpression.getClass.getMethod("resultIds")
+        resultMethod.invoke(aggregateExpression).asInstanceOf[Seq[ExprId]]
+    }
+  }
+
+  def single(aggregateExpression: AggregateExpression): Option[ExprId] = scala.util.Try {
+    apply(aggregateExpression) match {
+      case Seq(id) => Option(id)
+      case _ => None
+    }
+  }.toOption.flatten
+}
+
 case class GpuAggregateExpressionMeta(
     aggregateExpression: AggregateExpression,
     override val conf: RapidsConf,
@@ -304,16 +325,7 @@ case class GpuAggregateExpressionMeta(
   override val childExprs: Seq[BaseExprMeta[_]] = childrenExprMeta ++ filter.toSeq
 
   override def convertToGpuImpl(): GpuExpression = {
-    // Handle the case where AggregateExpression has the resultIds parameter containing a
-    // sequence of ExprIds instead of a single resultId.
-    val resultId = try {
-      val resultMethod = aggregateExpression.getClass.getMethod("resultId")
-      resultMethod.invoke(aggregateExpression).asInstanceOf[ExprId]
-    } catch {
-      case _: Exception =>
-        val resultMethod = aggregateExpression.getClass.getMethod("resultIds")
-        resultMethod.invoke(aggregateExpression).asInstanceOf[Seq[ExprId]].head
-    }
+    val resultId = AggregateResultIds(aggregateExpression).head
     GpuAggregateExpression(
       childExprs.head.convertToGpu().asInstanceOf[GpuAggregateFunction],
       aggregateExpression.mode,
