@@ -18,12 +18,12 @@
 # This script installs dependencies required to build RAPIDS Accelerator for Apache Spark on DB.
 # All the environments can be overwritten by shell variables:
 #   SPARKSRCTGZ: Archive file location of the plugin repository. Default is empty.
-#   BASE_SPARK_VERSION: Spark version [3.2.1, 3.3.0]. Default is pulled from current instance.
+#   BASE_SPARK_VERSION: Spark version. Default is read from the current instance.
 #   MVN_OPT: Options to be passed to the MVN commands. Note that "-DskipTests" is hardcoded in the
 #       build command.
 # Usage:
-# - build for DB10.4/Spark 3.2.1:
-#       `BASE_SPARK_VERSION=3.2.1 ./jenkins/databricks/build.sh`
+# - build for DBR 17.3/Spark 4.0.0:
+#       `BASE_SPARK_VERSION=4.0.0 ./jenkins/databricks/build.sh`
 # The Databricks runtime jars are not installed into the local Maven repository. Instead,
 # thirdparty/spark-rapids-common/spark-home-deps/gen-spark-home-deps.py renders
 # shim-deps/databricks/pom.xml.template into a BOM that references
@@ -70,26 +70,44 @@ initialize()
         JAR_FILE_NAME=${JAR_FILE_NAME:-"apache-maven-3.8.1-bin.tar.gz"}
         MAVEN_CACHE_FILE=${MAVEN_CACHE_FILE:-"$DBFS_CACHE_DIR/$JAR_FILE_NAME"}
         MAVEN_URL=${MAVEN_URL:-"https://archive.apache.org/dist/maven/maven-3/3.8.1/binaries/$JAR_FILE_NAME"}
-        # Create cache directory if it doesn't exist
-        mkdir -p "$DBFS_CACHE_DIR"        
-        # Check if file exists in DBFS cache
-        if [[ -f "$MAVEN_CACHE_FILE" ]]; then
-            echo "Found Maven in DBFS cache, copying to /tmp..."
-            cp "$MAVEN_CACHE_FILE" "/tmp/$JAR_FILE_NAME"
-        else
-            echo "Maven not found in DBFS cache, downloading from archive.apache.org..."
-            if wget "$MAVEN_URL" -P /tmp; then
-                echo "Download successful, caching to DBFS..."
-                cp "/tmp/$JAR_FILE_NAME" "$MAVEN_CACHE_FILE" || true
+        (
+            stage=$(mktemp -d "$HOME/.maven-install.XXXXXXXX")
+            tmp_cache=""
+            trap 'rm -rf -- "$stage"; if [[ -n "$tmp_cache" ]]; then rm -f -- "$tmp_cache" || true; fi' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            mkdir "$stage/cached"
+            if [[ -f "$MAVEN_CACHE_FILE" ]] && tar -xzf "$MAVEN_CACHE_FILE" -C "$stage/cached" &&
+                    [[ -f "$stage/cached/apache-maven-3.8.1/bin/mvn" && -x "$stage/cached/apache-maven-3.8.1/bin/mvn" ]]; then
+                echo "Using cached Maven distribution"
+                mv -- "$stage/cached/apache-maven-3.8.1" "$HOME/"
             else
-                echo "Download failed"
-                exit 1
+                # A truncated cache may have extracted some files. Start the download in a clean directory.
+                rm -rf -- "$stage/cached"
+                mkdir "$stage/download"
+                echo "Cached Maven distribution missing or unusable; downloading from $MAVEN_URL..."
+                wget --tries=3 --timeout=60 --waitretry=5 -O "$stage/archive" "$MAVEN_URL"
+                tar -xzf "$stage/archive" -C "$stage/download"
+                [[ -f "$stage/download/apache-maven-3.8.1/bin/mvn" && -x "$stage/download/apache-maven-3.8.1/bin/mvn" ]]
+                mv -- "$stage/download/apache-maven-3.8.1" "$HOME/"
+                cache_dir=$(dirname -- "$MAVEN_CACHE_FILE")
+                if [[ ! -d "$MAVEN_CACHE_FILE" ]] && mkdir -p -- "$cache_dir" &&
+                        tmp_cache=$(mktemp "$cache_dir/.maven-cache.XXXXXXXX"); then
+                    if cp -- "$stage/archive" "$tmp_cache" &&
+                            { mv -f -- "$tmp_cache" "$MAVEN_CACHE_FILE" ||
+                              { rm -f -- "$MAVEN_CACHE_FILE" && mv -- "$tmp_cache" "$MAVEN_CACHE_FILE"; }; }; then
+                        tmp_cache=""
+                    else
+                        rm -f -- "$tmp_cache" || true
+                        tmp_cache=""
+                        echo "Could not cache Maven in DBFS; using the downloaded distribution" >&2
+                    fi
+                else
+                    echo "Could not cache Maven in DBFS; using the downloaded distribution" >&2
+                fi
             fi
-        fi
-        
-        tar xf "/tmp/$JAR_FILE_NAME" -C $HOME
-        rm -f "/tmp/$JAR_FILE_NAME"
-        sudo ln -s $HOME/apache-maven-3.8.1/bin/mvn /usr/local/bin/mvn
+        )
+        sudo ln -sf -- "$HOME/apache-maven-3.8.1/bin/mvn" /usr/local/bin/mvn
     fi
 
     # Set JDK 17 as the default for nightly builds across both:
@@ -114,12 +132,9 @@ initialize()
     fi
 
     DBR_VER=$(cat /databricks/DBR_VERSION)
-    if [ $DBR_VER == '14.3' ] || [ $DBR_VER == '17.3' ] || [ $DBR_VER == '18.3' ]; then
-        DBR_VER=$(echo $DBR_VER | sed 's/\.//g')
-        # We are appending 143 in addition to the base spark version because Databricks 14.3
-        # and Databricks 15.4 are both based on spark version 3.5.0. Similarly, we are appending 173
-        # for Databricks 17.3 and 183 for Databricks 18.3 to identify their exact runtimes.
-        BUILDVER="$BUILDVER$DBR_VER"
+    if [[ "$DBR_VER" == '17.3' || "$DBR_VER" == '18.3' ]]; then
+        # The Databricks build version identifies both the Spark and DBR versions.
+        BUILDVER="$BUILDVER${DBR_VER//./}"
     fi
 
     # Databricks runtime jars referenced as system-scoped dependencies.

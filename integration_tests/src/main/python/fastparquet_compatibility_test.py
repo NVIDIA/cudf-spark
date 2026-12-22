@@ -23,7 +23,13 @@ from asserts import assert_gpu_and_cpu_are_equal_collect
 from data_gen import *
 from fastparquet_utils import get_fastparquet_result_canonicalizer
 from parquet_test_utils import copy_from_local
-from spark_session import spark_version, with_cpu_session, with_gpu_session
+from spark_session import (
+    is_before_spark_340,
+    is_spark_35x,
+    spark_version_tuple,
+    with_cpu_session,
+    with_gpu_session,
+)
 
 
 def fastparquet_unavailable():
@@ -100,6 +106,9 @@ rebase_write_corrected_conf = {
     'spark.sql.parquet.int96RebaseModeInWrite': 'CORRECTED'
 }
 
+legacy_fastparquet_valid_row_count = 2047
+malformed_legacy_fastparquet_row_count = 2048
+
 pandas_min_date = date(year=1677, month=9, day=22)   # Pandas.Timestamp.min, rounded up.
 pandas_max_date = date(year=2262, month=4, day=11)   # Pandas.Timestamp.max, rounded down.
 pandas_min_datetime = datetime(1677, 9, 21, 00, 12, 44, 0,
@@ -166,7 +175,7 @@ def read_parquet(
 
 @pytest.mark.skipif(condition=fastparquet_unavailable(),
                     reason="fastparquet is required for testing fastparquet compatibility")
-@pytest.mark.skipif(condition=spark_version() < "3.4.0",
+@pytest.mark.skipif(condition=is_before_spark_340(),
                     reason="spark.createDataFrame(pandasDF) fails with prior versions of Spark: "
                            "\"AttributeError: 'DataFrame' object has no attribute 'iteritems'. "
                            "Did you mean: 'isetitem'?\"")
@@ -237,7 +246,7 @@ def test_reading_file_written_by_spark_cpu(data_gen, spark_tmp_path):
 
 @pytest.mark.skipif(condition=fastparquet_unavailable(),
                     reason="fastparquet is required for testing fastparquet compatibility")
-@pytest.mark.skipif(condition=spark_version() < "3.4.0",
+@pytest.mark.skipif(condition=is_before_spark_340(),
                     reason="spark.createDataFrame(pandasDF) fails with prior versions of Spark: "
                            "\"AttributeError: 'DataFrame' object has no attribute 'iteritems'. "
                            "Did you mean: 'isetitem'?\"")
@@ -327,16 +336,8 @@ def test_reading_file_written_with_gpu(spark_tmp_path, column_gen):
     DoubleGen(nullable=True),
     DecimalGen(nullable=False),
     DecimalGen(nullable=True),
-    pytest.param(
-        StringGen(nullable=False),
-        marks=pytest.mark.xfail(reason="String columns written with fastparquet are read differently between "
-                                       "Apache Spark, and the Spark RAPIDS plugin. "
-                                       "See https://github.com/NVIDIA/spark-rapids/issues/9387.")),
-    pytest.param(
-        StringGen(nullable=True),
-        marks=pytest.mark.xfail(reason="String columns written with fastparquet are read differently between "
-                                       "Apache Spark, and the Spark RAPIDS plugin. "
-                                       "See https://github.com/NVIDIA/spark-rapids/issues/9387.")),
+    StringGen(nullable=False),
+    StringGen(nullable=True),
     pytest.param(
         DateGen(nullable=False,
                 start=pandas_min_date,
@@ -359,17 +360,14 @@ def test_reading_file_written_with_gpu(spark_tmp_path, column_gen):
                                        "\"TypeError: Casting to unit-less dtype 'datetime64' is not supported. "
                                        "Pass e.g. 'datetime64[ns]' instead.\" This test has a workaround in "
                                        "test_reading_file_rewritten_with_fastparquet.")),
-    pytest.param(
-        ArrayGen(IntegerGen(nullable=False), nullable=False),
-        marks=pytest.mark.xfail(reason="spark.toPandas() problem: toPandas() converts Array columns into String. "
-                                       "The test then fails with the same problem as with String columns. "
-                                       "See https://github.com/NVIDIA/spark-rapids/issues/9387."
-                                       "This test has a workaround in test_reading_file_rewritten_with_fastparquet.")),
+    ArrayGen(IntegerGen(nullable=False), nullable=False),
 ], ids=idfn)
 def test_reading_file_written_with_fastparquet(column_gen, spark_tmp_path):
     """
     This test writes data-gen output with fastparquet, and checks that both Apache Spark and the RAPIDS plugin
     read the written data correctly.
+    Fastparquet serializes array inputs as JSON byte arrays, so those cases compare the resulting
+    string values rather than native Parquet arrays.
     """
     suffix = "/FASTPARQUET_WRITE_PATH"
     data_path = spark_tmp_path + suffix
@@ -379,9 +377,21 @@ def test_reading_file_written_with_fastparquet(column_gen, spark_tmp_path):
     def write_with_fastparquet(spark, data_gen):
         import fastparquet
         #  TODO: (future) Compression settings?
-        dataframe = gen_df(spark, data_gen, 2048)
+        # Fastparquet releases before 2026.9.0 can emit an extra definition-level
+        # group when a nullable page's value count is divisible by eight. Keep this
+        # legacy-writer coverage on a valid page; the malformed page is tested below.
+        dataframe = gen_df(spark, data_gen, legacy_fastparquet_valid_row_count)
         os.makedirs(name=local_base_path, exist_ok=True)
-        fastparquet.write(local_data_path, dataframe.toPandas())
+        pandas_df = dataframe.toPandas()
+        if isinstance(column_gen, StringGen):
+            # Fastparquet 2024.5.0 does not recognize pandas 3's inferred str dtype.
+            pandas_df['a'] = pandas_df['a'].astype(object)
+        elif isinstance(column_gen, ArrayGen):
+            # Arrow-backed toPandas returns ndarrays, while Fastparquet's JSON encoder
+            # accepts Python lists. Preserve the array values across either conversion path.
+            pandas_df['a'] = pandas_df['a'].map(
+                lambda value: value.tolist() if isinstance(value, np.ndarray) else value)
+        fastparquet.write(local_data_path, pandas_df)
         try:
             # Copy out to cluster's filesystem (possibly HDFS).
             copy_from_local(spark=spark, local_source=local_data_path, hdfs_target=data_path)
@@ -401,6 +411,59 @@ def test_reading_file_written_with_fastparquet(column_gen, spark_tmp_path):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.read.parquet(data_path),
         rebase_write_corrected_conf)
+
+
+def malformed_legacy_fastparquet_read(std_input_path, ignore_corrupt_files):
+    # The fixture was written with fastparquet 2024.5.0's default fastparquet.write:
+    # a[i] = float(i) for 2,048 rows, with a[i] = NaN when i % 10 == 0.
+    data_path = (
+        std_input_path +
+        "/fastparquet-2024.5.0-nullable-double-2048.parquet"
+    )
+    conf = copy_and_update(
+        rebase_write_corrected_conf,
+        {
+            "spark.sql.files.ignoreCorruptFiles": str(ignore_corrupt_files).lower(),
+            "spark.sql.parquet.enableVectorizedReader": "true",
+        },
+    )
+    return lambda spark: spark.read.parquet(data_path).collect(), conf
+
+
+@pytest.mark.skipif(
+    not (is_spark_35x() and spark_version_tuple() >= (3, 5, 10)),
+    reason="Spark 3.5.10 introduced strict bit-packed group validation")
+@pytest.mark.parametrize("ignore_corrupt_files", [False, True], ids=["raised", "ignored"])
+def test_cpu_reading_malformed_file_written_with_legacy_fastparquet(
+        std_input_path, ignore_corrupt_files):
+    """Verify that the CPU vectorized reader rejects or ignores the malformed page."""
+    read, conf = malformed_legacy_fastparquet_read(std_input_path, ignore_corrupt_files)
+    if ignore_corrupt_files:
+        assert with_cpu_session(read, conf=conf) == []
+    else:
+        with pytest.raises(Exception, match="ParquetDecodingException"):
+            with_cpu_session(read, conf=conf)
+
+
+@pytest.mark.skipif(
+    not (is_spark_35x() and spark_version_tuple() >= (3, 5, 10)),
+    reason="Spark 3.5.10 introduced strict bit-packed group validation")
+@pytest.mark.parametrize("ignore_corrupt_files", [False, True], ids=["raised", "ignored"])
+def test_gpu_reading_malformed_file_matches_cpu(
+        std_input_path, ignore_corrupt_files):
+    """Accept only the known mismatch where GPU returns every malformed-file row."""
+    read, conf = malformed_legacy_fastparquet_read(std_input_path, ignore_corrupt_files)
+    try:
+        gpu_rows = with_gpu_session(read, conf=conf)
+    except Exception as error:
+        if not ignore_corrupt_files and "ParquetDecodingException" in str(error):
+            return
+        raise
+
+    if ignore_corrupt_files and gpu_rows == []:
+        return
+    assert len(gpu_rows) == malformed_legacy_fastparquet_row_count
+    pytest.xfail("GPU returns the malformed file's rows; see issue #17613")
 
 
 @pytest.mark.skipif(condition=fastparquet_unavailable(),
@@ -481,7 +544,7 @@ def test_reading_file_rewritten_with_fastparquet(column_gen, time_format, spark_
         """
         import fastparquet
         hdfs_tmp_data_path = hdfs_data_path + "_tmp"
-        spark_df = gen_df(spark, data_gen, 2048)
+        spark_df = gen_df(spark, data_gen, legacy_fastparquet_valid_row_count)
         # 1. Write to HDFS with Spark.
         spark_df.repartition(1).write.mode("overwrite").parquet(hdfs_tmp_data_path)
         # Make local base directory.

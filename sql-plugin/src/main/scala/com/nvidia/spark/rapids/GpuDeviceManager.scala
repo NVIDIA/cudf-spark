@@ -19,10 +19,12 @@ package com.nvidia.spark.rapids
 import java.util.concurrent.ThreadFactory
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import ai.rapids.cudf._
 import com.nvidia.spark.rapids.jni.DeviceAttr
+import com.nvidia.spark.rapids.jni.NativeFileSource
 import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.parquet.HybridScanPipeline
 import com.nvidia.spark.rapids.spill.SpillFramework
@@ -106,8 +108,7 @@ object GpuDeviceManager extends Logging {
 
   // Never split below 100 MiB (but this is really just for testing)
   def getSplitUntilSize: Long = {
-    val conf = new RapidsConf(SQLConf.get)
-    conf.splitUntilSizeOverride
+    RapidsConf.SPLIT_UNTIL_SIZE_OVERRIDE.get(SQLConf.get)
         .getOrElse(Math.max(poolSizeLimit / 8, 100 * 1024 * 1024))
   }
 
@@ -155,9 +156,9 @@ object GpuDeviceManager extends Logging {
     addr
   }
 
-  def getGPUAddrFromResources(resources: Map[String, ResourceInformation],
-      conf: RapidsConf): Option[Int] = {
-    val sparkGpuResourceName = conf.getSparkGpuResourceName
+  private def getGPUAddrFromResources(
+      resources: Map[String, ResourceInformation],
+      sparkGpuResourceName: String): Option[Int] = {
     if (resources.contains(sparkGpuResourceName)) {
       logDebug(s"Spark resources contain: $sparkGpuResourceName")
       val addrs = resources(sparkGpuResourceName).addresses
@@ -174,10 +175,22 @@ object GpuDeviceManager extends Logging {
     }
   }
 
+  def getGPUAddrFromResources(resources: Map[String, ResourceInformation],
+      conf: RapidsConf): Option[Int] = {
+    getGPUAddrFromResources(resources, conf.getSparkGpuResourceName)
+  }
+
   // Initializes the GPU if Spark assigned one.
   // Returns either the GPU addr Spark assigned or None if Spark didn't assign one.
   def initializeGpu(resources: Map[String, ResourceInformation], conf: RapidsConf): Option[Int] = {
     getGPUAddrFromResources(resources, conf).map(setGpuDeviceAndAcquire(_))
+  }
+
+  private def initializeGpu(
+      resources: Map[String, ResourceInformation],
+      sparkConf: SparkConf): Option[Int] = {
+    getGPUAddrFromResources(resources, RapidsConf.SPARK_GPU_RESOURCE_NAME.get(sparkConf))
+      .map(setGpuDeviceAndAcquire(_))
   }
 
   def initializeGpuAndMemory(resources: Map[String, ResourceInformation],
@@ -237,13 +250,14 @@ object GpuDeviceManager extends Logging {
   def initializeFromTask(): Unit = {
     if (threadGpuInitialized.get() == false) {
       val resources = getResourcesFromTaskContext
-      val conf = new RapidsConf(SparkEnv.get.conf)
+      val sparkConf = SparkEnv.get.conf
       if (rmmTaskInitEnabled) {
-        val numCores = RapidsPluginUtils.estimateCoresOnExec(SparkEnv.get.conf)
+        val conf = new RapidsConf(sparkConf)
+        val numCores = RapidsPluginUtils.estimateCoresOnExec(sparkConf)
         initializeGpuAndMemory(resources, conf, numCores)
       } else {
         // just set the device if provided so task thread uses right GPU
-        initializeGpu(resources, conf)
+        initializeGpu(resources, sparkConf)
       }
       threadGpuInitialized.set(true)
     }
@@ -384,13 +398,6 @@ object GpuDeviceManager extends Logging {
   def rmmModeFromConf(
       conf: RapidsConf,
       features: Option[ArrayBuffer[String]] = None): Int = {
-    // Old config warning
-    val oldPoolConfKey = "spark.rapids.memory.gpu.pooling.enabled"
-    if (conf.rapidsConfMap.containsKey(oldPoolConfKey)) {
-      logWarning(s"Found '$oldPoolConfKey' is being used, but it will be ignored " +
-        s"since it is completely dropped now.")
-    }
-
     var init = conf.rmmPool match {
       case c if "default".equalsIgnoreCase(c) =>
         if (Cuda.isPtdsEnabled) {
@@ -543,7 +550,7 @@ object GpuDeviceManager extends Logging {
       // nonPinnedLimit == -1 means off-heap limit tracking is disabled (unlimited).
       // Derive a concrete total from hardware so the MT read limit is still meaningful.
       // Note: this feature is off by default
-      // (spark.rapids.sql.multiThreadedRead.memoryLimit.enabled defaults to false), so the risk
+      // (spark.cudf.sql.multiThreadedRead.memoryLimit.enabled defaults to false), so the risk
       // of this approximation affecting users is low. The
       // underlying hardware-derived calculation has known limitations — in particular, it may not
       // account correctly for spark.memory.offHeap.size in all environments (see
@@ -737,6 +744,9 @@ object GpuDeviceManager extends Logging {
           val conf = rapidsConf.getOrElse(new RapidsConf(sparkConf))
           initializePinnedPoolAndOffHeapLimits(gpu, conf, sparkConf)
           initializeRmmGpuPool(gpu, conf)
+          if (conf.isParquetHybridScanEnabled) {
+            initializeKvikio(conf)
+          }
           // we want to initialize this last because we want to take advantage
           // of pinned memory if it is configured
           initializeSpillAndMemoryEvents(conf)
@@ -744,6 +754,54 @@ object GpuDeviceManager extends Logging {
           singletonMemoryInitialized = Initialized
         }
       }
+    }
+  }
+
+  @volatile private var kvikioInitialized = false
+
+  /**
+   * Set KvikIO's compatibility mode and thread count, which libcudf takes only once per process,
+   * so this must run before the first libcudf file read: at startup if hybrid scan is enabled,
+   * else before the first native read of a session that enables it. Compatibility mode ON reads
+   * with POSIX rather than cuFile.
+   */
+  private[rapids] def isKvikioInitialized: Boolean = kvikioInitialized
+
+  private[rapids] def initializeKvikio(conf: RapidsConf): Unit = {
+    if (!kvikioInitialized) {
+      synchronized {
+        if (!kvikioInitialized) {
+          val numThreads = kvikioNumThreads(conf)
+          val compatMode = NativeFileSource.CompatMode.ON
+          logInfo(s"KvikIO reads with compatibility mode $compatMode and $numThreads threads")
+          // TODO: this has no effect if another libcudf file read set KvikIO up first, and
+          // nothing detects that. The plugin's other readers and writers use host buffers, not
+          // libcudf file sources, so it is unlikely; a cuDF change reporting whether KvikIO was
+          // already set up would let this warn.
+          NativeFileSource.setUpKvikio(compatMode, numThreads)
+          kvikioInitialized = true
+        }
+      }
+    }
+  }
+
+  /**
+   * KvikIO's thread count: the config if set, else KvikIO's own environment variable, which the
+   * explicit count passed to libcudf would otherwise override, else the multithreaded reader's
+   * thread count, since each native read blocks its calling thread.
+   */
+  private def kvikioNumThreads(conf: RapidsConf): Int = {
+    // KvikIO fails its setup if these aliases are both set and disagree, so either one will do.
+    val envName = Seq("KVIKIO_NTHREADS", "KVIKIO_NUM_THREADS").find(sys.env.contains)
+    val fromEnv = envName.flatMap(name => Try(sys.env(name).trim.toInt).toOption.filter(_ > 0))
+    conf.readerKvikioNumThreads match {
+      case Some(threads) =>
+        envName.filterNot(_ => fromEnv.contains(threads)).foreach { name =>
+          logWarning(s"KvikIO uses ${RapidsConf.READER_KVIKIO_NUM_THREADS.key}=$threads " +
+            s"threads rather than $name=${sys.env(name)}")
+        }
+        threads
+      case None => fromEnv.getOrElse(conf.multiThreadReadNumThreads)
     }
   }
 

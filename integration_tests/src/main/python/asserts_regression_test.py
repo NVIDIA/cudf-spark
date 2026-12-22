@@ -15,8 +15,14 @@
 import pytest
 
 import asserts
-from asserts import assert_equal, collect_plan_nodes
-from spark_session import with_cpu_session, with_gpu_session
+from pyspark.sql import Row
+from asserts import assert_equal, assert_equal_with_local_sort, collect_plan_nodes
+from marks import incompat
+from spark_session import _get_plugin_conf, with_cpu_session, with_gpu_session
+
+
+_canonical_incompat = 'spark.cudf.sql.incompatibleOps.enabled'
+_legacy_incompat = 'spark.rapids.sql.incompatibleOps.enabled'
 
 
 def _patch_cpu_gpu_sessions(monkeypatch):
@@ -143,6 +149,50 @@ def test_assert_equal_row_count_mismatch_raises_assertion_error(capsys):
     assert "+1" in diff_lines
 
 
+def test_assert_equal_map_equal_regardless_of_insertion_order():
+    assert_equal({'a': 1, 'b': 2}, {'b': 2, 'a': 1})
+
+
+@pytest.mark.parametrize('cpu,gpu', [
+    ({'a': 1, 'b': 2}, {'a': 1, 'b': 3}),   # same keys, different value
+    ({'a': 1, 'b': 2}, {'a': 2, 'b': 1}),   # values attached to the wrong keys
+    ({'a': 1, 'b': 2}, {'a': 1}),           # entry missing on GPU
+    ({'a': 1}, {'a': 1, 'b': 2}),           # extra entry on GPU
+    ({'a': 1}, {'b': 1}),                   # different key
+], ids=['value', 'swapped_values', 'missing_entry', 'extra_entry', 'key'])
+def test_assert_equal_map_mismatch_raises_assertion_error(cpu, gpu):
+    # Guards against the dict branch becoming a no-op again (it once compared None to None).
+    with pytest.raises(AssertionError):
+        assert_equal(cpu, gpu)
+
+
+def test_assert_equal_nested_map_and_nan_key():
+    nan = float('nan')
+    # Nested map values and NaN keys go through the _RowCmp ordering the dict branch relies on.
+    assert_equal({'x': {2: 'b', 1: 'a'}, 'y': {}}, {'y': {}, 'x': {1: 'a', 2: 'b'}})
+    assert_equal({nan: 1, 1.0: 2, -1.0: 3}, {-1.0: 3, 1.0: 2, float('nan'): 1})
+
+
+@pytest.mark.parametrize('cpu,gpu', [
+    ({'x': {1: 'a', 2: 'b'}}, {'x': {1: 'a', 2: 'c'}}),       # nested value differs
+    ({'x': {1: 'a', 2: 'b'}}, {'x': {1: 'a'}}),               # nested entry missing
+    ({float('nan'): 1, 1.0: 2}, {float('nan'): 9, 1.0: 2}),   # value under a NaN key differs
+    ({float('nan'): 1}, {1.0: 1}),                            # NaN key vs. regular key
+], ids=['nested_value', 'nested_missing_entry', 'nan_key_value', 'nan_key_vs_regular'])
+def test_assert_equal_nested_map_and_nan_key_mismatch_raises_assertion_error(cpu, gpu):
+    with pytest.raises(AssertionError):
+        assert_equal(cpu, gpu)
+
+
+def test_assert_equal_with_local_sort_handles_nan_rows():
+    # The cudf UDF tests rely on this to compare unordered results that contain NaN.
+    cpu = [Row(id=2, v=float('nan')), Row(id=1, v=float('nan'))]
+    gpu = [Row(id=1, v=float('nan')), Row(id=2, v=float('nan'))]
+    assert_equal_with_local_sort(cpu, gpu)
+    with pytest.raises(AssertionError):
+        assert_equal_with_local_sort([Row(id=1, v=1.0)], [Row(id=1, v=2.0)])
+
+
 @pytest.mark.parametrize('deduplicate', [False, True])
 def test_collect_plan_nodes_handles_adaptive_stages_and_reuse(deduplicate):
     # The fixture deliberately keeps wrappers opaque to ordinary children traversal.
@@ -196,3 +246,18 @@ def test_collect_plan_nodes_handles_adaptive_stages_and_reuse(deduplicate):
     assert result.count(producer) == (1 if deduplicate else 2)
     assert result.count(reused) == (1 if deduplicate else 2)
     assert result.count(stage) == (1 if deduplicate else 2)
+
+
+@pytest.mark.parametrize('name', [_canonical_incompat, _legacy_incompat],
+                         ids=['canonical', 'legacy'])
+def test_incompat_conf_needs_the_marker_under_either_name(name):
+    with pytest.raises(AssertionError, match='incompat fixture'):
+        asserts._prep_incompat_conf({name: 'true'})
+
+
+@incompat
+@pytest.mark.parametrize('name', [_canonical_incompat, _legacy_incompat],
+                         ids=['canonical', 'legacy'])
+def test_incompat_marker_wins_over_either_name(name):
+    conf = asserts._prep_incompat_conf({name: 'false'})
+    assert _get_plugin_conf(conf, _canonical_incompat) == 'true'

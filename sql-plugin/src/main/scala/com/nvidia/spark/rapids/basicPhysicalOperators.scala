@@ -62,7 +62,8 @@ class GpuProjectExecMeta(
 
   override def convertToGpu(): GpuExec = {
     // Force list to avoid recursive Java serialization of lazy list Seq implementation
-    val gpuExprs = childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList
+    val gpuExprs = GpuNativeExpressionPlanner.wrapProjectList(
+      childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList, conf)
     val gpuChild = childPlans.head.convertIfNeeded()
     val projectList = GpuProjectAstPlanner.wrapProjectOutputs(
       gpuExprs, proj.conf, conf.isProjectAstEnabled, conf.isProjectAstJitEnabled)
@@ -1325,7 +1326,8 @@ case class GpuFilterExecMeta(
   rule: DataFromReplacementRule
 ) extends SparkPlanMeta[FilterExec](filter, conf, parentMetaOpt, rule) {
   override def convertToGpu(): GpuExec = {
-    GpuFilterExec(childExprs.head.convertToGpu(),
+    GpuFilterExec(
+      GpuNativeExpressionPlanner.wrapExpression(childExprs.head.convertToGpu(), conf),
       childPlans.head.convertIfNeeded())()
   }
 }
@@ -1766,7 +1768,22 @@ case class GpuRangeExec(
 }
 
 
-case class GpuUnionExec(children: Seq[SparkPlan]) extends ShimSparkPlan with GpuExec {
+object GpuUnionExec {
+  // GpuUnionExecShim implementations retain Spark's SQLConf-based API. Use a private snapshot
+  // that always enables partitioning when this node was stamped non-plain, rather than consulting
+  // the live session conf again.
+  private lazy val partitioningAwareUnionConf = {
+    val snapshot = new SQLConf()
+    snapshot.setConfString("spark.sql.unionOutputPartitioning", "true")
+    snapshot
+  }
+}
+
+case class GpuUnionExec(children: Seq[SparkPlan])(
+    val isPlainUnion: Boolean) extends ShimSparkPlan with GpuExec {
+
+  override def otherCopyArgs: Seq[AnyRef] =
+    Seq[AnyRef](isPlainUnion.asInstanceOf[java.lang.Boolean])
 
   // updating nullability to make all the children consistent
   override def output: Seq[Attribute] = {
@@ -1784,7 +1801,12 @@ case class GpuUnionExec(children: Seq[SparkPlan]) extends ShimSparkPlan with Gpu
   }
 
   override def outputPartitioning: Partitioning =
-    GpuUnionExecShim.getOutputPartitioning(children, output, conf)
+    if (isPlainUnion) {
+      UnknownPartitioning(0)
+    } else {
+      GpuUnionExecShim.getOutputPartitioning(
+        children, output, GpuUnionExec.partitioningAwareUnionConf)
+    }
 
   // The smallest of our children
   override def outputBatching: CoalesceGoal =
@@ -1796,11 +1818,16 @@ case class GpuUnionExec(children: Seq[SparkPlan]) extends ShimSparkPlan with Gpu
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
+    // Read this before creating child RDDs. A child such as an adaptive cache scan can sharpen
+    // its partitioning when executed, but this invocation must build the same union RDD that its
+    // caller observed from outputPartitioning.
+    val partitioning = outputPartitioning
+    val rdds = children.map(_.executeColumnar())
 
     GpuUnionExecShim.unionColumnarRdds(
       sparkContext,
-      children.map(_.executeColumnar()),
-      outputPartitioning,
+      rdds,
+      partitioning,
       numOutputRows,
       numOutputBatches)
   }

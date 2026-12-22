@@ -603,17 +603,20 @@ case class GpuMicrosToTimestamp(child: Expression) extends GpuNumberToTimestampU
   }
 }
 
-sealed trait TimeParserPolicy extends Serializable
-object LegacyTimeParserPolicy extends TimeParserPolicy
-object ExceptionTimeParserPolicy extends TimeParserPolicy
-object CorrectedTimeParserPolicy extends TimeParserPolicy
-
 object GpuToTimestamp {
-  // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED
-  // or EXCEPTION. It is possible that other formats may be supported but these are the only
-  // ones that we have tests for.
+  private[rapids] final val ISO_DATE_FORMAT = "yyyy-MM-dd"
+
+  // EXCEPTION parsing can report CORRECTED/LEGACY disagreements for these formats. Until the
+  // runtime provides complete side-effect and ANSI failure-ordering semantics for those errors,
+  // only CORRECTED parsing is compatible on the GPU.
+  val CORRECTED_ONLY_PARSING_FORMATS = Set("a", "mm:ss a")
+
+  // We are compatible with Spark for these formats when the timeParserPolicy is CORRECTED.
+  // Except for CORRECTED_ONLY_PARSING_FORMATS, they are also compatible with EXCEPTION. It is
+  // possible that other formats may be supported but these are the only ones that we have tests
+  // for.
   val CORRECTED_COMPATIBLE_FORMATS = Set(
-    "yyyy-MM-dd",
+    ISO_DATE_FORMAT,
     "yyyy/MM/dd",
     "yyyy-MM",
     "yyyy/MM",
@@ -627,7 +630,9 @@ object GpuToTimestamp {
     "MM-yyyy",
     "MM/dd/yyyy",
     "MM-dd-yyyy",
-    "MMyyyy"
+    "MMyyyy",
+    "a",
+    "mm:ss a"
   )
 
   // These patterns use the JNI parser's fractional-second and offset tokens. Their
@@ -647,7 +652,7 @@ object GpuToTimestamp {
   // is possible that other formats may be supported but these are the only ones that we have
   // tests for.
   val LEGACY_COMPATIBLE_FORMATS = Set(
-    "yyyy-MM-dd",
+    ISO_DATE_FORMAT,
     "yyyy-mm-dd",
     "yyyy/MM/dd",
     "dd-MM-yyyy",
@@ -736,6 +741,9 @@ object GpuToTimestamp {
       failOnError: Boolean,
       exceptionPolicy: Boolean,
       zoneId: ZoneId): ColumnVector = {
+
+    require(!exceptionPolicy || !CORRECTED_ONLY_PARSING_FORMATS.contains(sparkFormat),
+      s"EXCEPTION parsing format '$sparkFormat' is not supported on the GPU")
 
     // `tsVector` will be closed in replaceSpecialDates
     val tsVector = if (isSimpleSparkFormat(sparkFormat, isLegacy = false)) {
@@ -979,7 +987,7 @@ class FromUnixTimeMeta(a: FromUnixTime,
    */
   private val FORMATS_BY_CONVERSION: Map[String, (String, FmtConverter)] = Map(
     // spark format -> (intermediate format, converter)
-    "yyyyMMdd" -> (("yyyy-MM-dd",
+    "yyyyMMdd" -> ((GpuToTimestamp.ISO_DATE_FORMAT,
       col => {
         withResource(Scalar.fromString("-")) { dashStr =>
           withResource(Scalar.fromString("")) { emptyStr =>

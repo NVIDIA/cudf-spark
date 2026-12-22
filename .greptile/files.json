@@ -5,7 +5,7 @@
       "description": "GPU operator override registry and fallback rules"
     },
     {
-      "path": "sql-plugin/src/main/scala/com/nvidia/spark/rapids/RapidsConf.scala",
+      "path": "sql-plugin-api/src/main/scala/com/nvidia/spark/rapids/RapidsConf.scala",
       "description": "Configuration keys and defaults"
     },
     {

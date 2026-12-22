@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -54,7 +54,6 @@ class GpuReadCSVFileFormat extends CSVFileFormat with GpuReadFileFormatWithMetri
       sqlConf.csvColumnPruning,
       sqlConf.sessionLocalTimeZone,
       sqlConf.columnNameOfCorruptRecord)
-    val rapidsConf = new RapidsConf(sqlConf)
     val factory = GpuCSVPartitionReaderFactory(
       sqlConf,
       broadcastedHadoopConf,
@@ -62,15 +61,17 @@ class GpuReadCSVFileFormat extends CSVFileFormat with GpuReadFileFormatWithMetri
       requiredSchema,
       partitionSchema,
       csvOpts,
-      rapidsConf.maxReadBatchSizeRows,
-      rapidsConf.maxReadBatchSizeBytes,
-      rapidsConf.maxGpuColumnSizeBytes,
+      RapidsConf.MAX_READER_BATCH_SIZE_ROWS.get(sqlConf),
+      RapidsConf.MAX_READER_BATCH_SIZE_BYTES.get(sqlConf),
+      RapidsConf.MAX_GPU_COLUMN_SIZE_BYTES.get(sqlConf),
       metrics,
       options)
     PartitionReaderIterator.buildReader(factory)
   }
 
   override def isPerFileReadEnabled(conf: RapidsConf): Boolean = true
+
+  override def usesPushedFilters: Boolean = false
 
   override def createMultiFileReaderFactory(
       broadcastedConf: Broadcast[SerializableConfiguration],

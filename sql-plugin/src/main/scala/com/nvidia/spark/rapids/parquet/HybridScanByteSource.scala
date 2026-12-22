@@ -16,6 +16,10 @@
 
 package com.nvidia.spark.rapids.parquet
 
+import java.io.{File, FileNotFoundException}
+import java.util.{List => JList}
+
+import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{ByteRange, DeviceMemoryBuffer, HostMemoryBuffer}
@@ -24,12 +28,16 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.filecache.FileCache
+import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, ParquetColumnarInputFile, ResolvingRapidsFileIO}
+import com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO
+import com.nvidia.spark.rapids.jni.NativeFileSource
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
 import com.nvidia.spark.rapids.parquet.HybridScanPipeline.HostBufferLayout
-import com.nvidia.spark.rapids.parquet.ParquetPartitionReader.LocalCopy
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileSystem, Path, RawLocalFileSystem}
+
+import org.apache.spark.{SparkConf, SparkEnv}
+import org.apache.spark.internal.Logging
 
 /**
  * Where a hybrid scan read's bytes come from.
@@ -89,10 +97,8 @@ private[parquet] class HybridScanFileByteSource(
     fileIO: RapidsFileIO,
     filePath: Path,
     execMetrics: Map[String, GpuMetric],
-    rangeReader: HybridScanRangeReader) extends HybridScanByteSource {
-
-  def this(fileIO: RapidsFileIO, filePath: Path, execMetrics: Map[String, GpuMetric]) =
-    this(fileIO, filePath, execMetrics, new RapidsFileIORangeReader(execMetrics))
+    rangeReader: HybridScanRangeReader,
+    fileSize: Long = -1L) extends HybridScanByteSource {
 
   override def fetchToHostBuffer(
       ranges: Array[ByteRange],
@@ -101,7 +107,7 @@ private[parquet] class HybridScanFileByteSource(
       HostMemoryBuffer.allocate(layout.totalSize)
     }
     closeOnExcept(buffer) { _ =>
-      fillRanges(fileIO.newInputFile(filePath), buffer, ranges, layout)
+      fillRanges(GpuParquetScan.openInputFile(fileIO, filePath, fileSize), buffer, ranges, layout)
     }
     buffer
   }
@@ -111,38 +117,27 @@ private[parquet] class HybridScanFileByteSource(
       buffer: HostMemoryBuffer,
       ranges: Array[ByteRange],
       layout: HostBufferLayout): Unit = {
-    val remoteRanges = new ArrayBuffer[CopyRange](ranges.length)
-    withResource(new ArrayBuffer[LocalCopy](ranges.length)) { cachedRanges =>
-      layout.fileOrder.foreach { i =>
-        val offset = ranges(i).offset()
-        val size = ranges(i).size()
-        // An empty range has nothing to read but still owns a slot in the result, so that the
-        // caller can keep passing the buffers to the reader in the order it asked for them.
-        if (size > 0) {
-          FileCache.get.getDataRangeChannel(inputFile, offset, size) match {
-            case Some(channel) => cachedRanges += LocalCopy(channel, size, layout.offsets(i))
-            case None => remoteRanges += new CopyRange(offset, size, layout.offsets(i))
-          }
-        }
-      }
-      val out = new HostMemoryOutputStream(buffer)
-      cachedRanges.foreach { cached =>
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_HITS, NoopMetric) += 1
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_HITS_SIZE, NoopMetric) += cached.length
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_READ_TIME, NoopMetric).ns {
-          out.seek(cached.outputOffset)
-          out.copyFromChannel(cached.channel, cached.length)
-        }
+    val copyRanges = new ArrayBuffer[CopyRange](ranges.length)
+    layout.fileOrder.foreach { i =>
+      val size = ranges(i).size()
+      // An empty range has nothing to read but still owns a slot in the result, so that the
+      // caller can keep passing the buffers to the reader in the order it asked for them.
+      if (size > 0) {
+        copyRanges += new CopyRange(ranges(i).offset(), size, layout.offsets(i))
       }
     }
-    if (remoteRanges.nonEmpty) {
-      rangeReader.readToHost(inputFile, buffer, GpuParquetScan.coalesceReads(remoteRanges.toSeq))
-      remoteRanges.foreach { range =>
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_MISSES, NoopMetric) += 1
-        execMetrics.getOrElse(FILECACHE_DATA_RANGE_MISSES_SIZE, NoopMetric) += range.getLength
-        FileCache.get.startDataRangeCache(inputFile, range.getInputOffset, range.getLength)
-            .foreach(_.complete(buffer.slice(range.getOutputOffset, range.getLength)))
+    if (copyRanges.nonEmpty) {
+      // Delegate coalesced remote reads to rangeReader (RapidsFileIO, KvikIO, or test wrappers)
+      // while keeping FileCache hits/misses in CachedColumnarInputFile. Exclude READ_FS_TIME on
+      // BaseColumnarInputFile because every HybridScanRangeReader.readToHost times its own read.
+      val uncached = new ParquetColumnarInputFile(inputFile, filePath, execMetrics - READ_FS_TIME) {
+        override protected def readCoalescedChunks(
+            output: HostMemoryBuffer,
+            coalescedRanges: JList[CopyRange]): Unit = {
+          rangeReader.readToHost(rawInputFile(), output, coalescedRanges.asScala.toSeq)
+        }
       }
+      CachedColumnarInputFile.wrap(uncached, execMetrics).readChunks(buffer, copyRanges.asJava)
     }
   }
 
@@ -179,26 +174,41 @@ private[parquet] class HybridScanFileByteSource(
   override def close(): Unit = rangeReader.close()
 }
 
-/** How a [[HybridScanFileByteSource]] reads the ranges of its file that it does not have. */
-private[parquet] trait HybridScanRangeReader extends AutoCloseable {
-  /** Read `ranges` of `inputFile` into `buffer` at their output offsets. */
-  def readToHost(
-      inputFile: RapidsInputFile,
-      buffer: HostMemoryBuffer,
-      ranges: Seq[CopyRange]): Unit
+private[parquet] object HybridScanFileByteSource extends Logging {
+  private def usesHadoopFileIO(fileIO: RapidsFileIO, filePath: Path): Boolean = fileIO match {
+    case _ if fileIO.getClass == classOf[HadoopFileIO] => true
+    case resolver: ResolvingRapidsFileIO => resolver.usesHadoop(filePath)
+    case _ => false
+  }
 
-  /** See [[HybridScanByteSource.isDeviceReadDirect]]. */
-  def isDeviceReadDirect(ranges: Array[ByteRange]): Boolean = false
+  /** The range reader for `filePath`: native if it is a local file, Hadoop if not. */
+  def createRangeReader(
+      filePath: Path,
+      execMetrics: Map[String, GpuMetric]): HybridScanRangeReader = {
+    if (NativeFileRangeReader.canRead(filePath)) {
+      logDebug(s"Hybrid scan reads $filePath with KvikIO")
+      new NativeFileRangeReader(filePath, execMetrics)
+    } else {
+      logDebug(s"Hybrid scan reads $filePath through Hadoop")
+      new RapidsFileIORangeReader(execMetrics)
+    }
+  }
 
-  /** Read `ranges` of the file into `buffer` at their output offsets. */
-  def readToDevice(buffer: DeviceMemoryBuffer, ranges: Seq[CopyRange]): Unit =
-    throw new UnsupportedOperationException("this reader cannot read to the device")
-
-  /** The size of the file, which a device read's aligned blocks must not run past. */
-  def fileSize: Long =
-    throw new UnsupportedOperationException("this reader cannot read to the device")
-
-  override def close(): Unit = { /* Nothing to close by default */ }
+  /**
+   * The range reader for `filePath` under `fileIO`: native KvikIO only when `fileIO` serves
+   * `filePath` through HadoopFileIO; custom FileIO implementations keep reads on `fileIO`.
+   */
+  def createRangeReader(
+      fileIO: RapidsFileIO,
+      filePath: Path,
+      execMetrics: Map[String, GpuMetric]): HybridScanRangeReader = {
+    if (usesHadoopFileIO(fileIO, filePath)) {
+      createRangeReader(filePath, execMetrics)
+    } else {
+      logDebug(s"Hybrid scan reads $filePath through custom RapidsFileIO")
+      new RapidsFileIORangeReader(execMetrics)
+    }
+  }
 }
 
 /** Reads through [[RapidsFileIO]], so from any filesystem or object store it supports. */
@@ -209,6 +219,103 @@ private[parquet] class RapidsFileIORangeReader(execMetrics: Map[String, GpuMetri
       inputFile: RapidsInputFile,
       buffer: HostMemoryBuffer,
       ranges: Seq[CopyRange]): Unit = {
-    GpuParquetScan.readRangesToHostMemory(inputFile, buffer, ranges, execMetrics)
+    if (ranges.nonEmpty) {
+      execMetrics.getOrElse(READ_FS_TIME, NoopMetric).ns {
+        inputFile.readVectored(buffer, ranges.asJava)
+      }
+    }
+  }
+}
+
+/**
+ * A local file read through libcudf's datasource, which reads it with KvikIO. Reads go straight
+ * into the host buffer, split across KvikIO's thread pool, rather than through a Java copy
+ * buffer.
+ *
+ * The file is opened through libcudf the first time a read asks.
+ */
+private[parquet] class NativeFileRangeReader(
+    filePath: Path,
+    execMetrics: Map[String, GpuMetric]) extends HybridScanRangeReader {
+
+  private var nativeFile: NativeFileSource = _
+
+  private def file: NativeFileSource = {
+    if (nativeFile == null) {
+      nativeFile = NativeFileRangeReader.open(filePath)
+    }
+    nativeFile
+  }
+
+  override def readToHost(
+      inputFile: RapidsInputFile,
+      buffer: HostMemoryBuffer,
+      ranges: Seq[CopyRange]): Unit = {
+    execMetrics.getOrElse(READ_FS_TIME, NoopMetric).ns {
+      file.readToHost(ranges.map(_.getInputOffset).toArray, ranges.map(_.getLength).toArray,
+        buffer, ranges.map(_.getOutputOffset).toArray)
+    }
+    val bytesRead = ranges.map(_.getLength).sum
+    execMetrics.getOrElse(HYBRID_SCAN_NATIVE_HOST_BYTES_READ, NoopMetric) += bytesRead
+    NativeFileRangeReader.countFileSystemBytesRead(bytesRead)
+  }
+
+  override def close(): Unit = {
+    if (nativeFile != null) {
+      nativeFile.close()
+      nativeFile = null
+    }
+  }
+}
+
+private[parquet] object NativeFileRangeReader {
+  // Spark takes a task's input bytes from Hadoop's per-thread filesystem statistics, which reads
+  // outside Hadoop do not update, so count them there as Hadoop's local filesystem would.
+  @scala.annotation.nowarn("msg=method getStatistics in class FileSystem is deprecated")
+  private lazy val localFileSystemStatistics =
+    FileSystem.getStatistics("file", classOf[RawLocalFileSystem])
+
+  def countFileSystemBytesRead(bytesRead: Long): Unit =
+    localFileSystemStatistics.incrementBytesRead(bytesRead)
+
+  /**
+   * Open `filePath` through libcudf. A missing file fails as FileNotFoundException, as it does
+   * through Hadoop, so ignoreMissingFiles can skip it; libcudf gives it no type of its own.
+   */
+  def open(filePath: Path): NativeFileSource = {
+    // Startup skips the setup if a session enables hybrid scan later, so do it at the first open.
+    if (!GpuDeviceManager.isKvikioInitialized) {
+      GpuDeviceManager.initializeKvikio(
+        new RapidsConf(Option(SparkEnv.get).map(_.conf).getOrElse(new SparkConf())))
+    }
+    val localPath = filePath.toUri.getPath
+    try {
+      NativeFileSource.open(localPath)
+    } catch {
+      case e: RuntimeException if !new File(localPath).exists() =>
+        val missing = new FileNotFoundException(s"File $filePath does not exist")
+        missing.initCause(e)
+        throw missing
+    }
+  }
+
+  /**
+   * Whether `filePath` names a local file with no Hadoop checksum file. libcudf opens the file by
+   * path outside Hadoop, so any other scheme, or a file: path with a host, would open the wrong
+   * file. A path with no scheme is not known to be local: Hadoop resolves it against
+   * fs.defaultFS. A file Hadoop's LocalFileSystem wrote has a `.crc` sidecar, which Hadoop
+   * verifies on read and libcudf does not, so it is left to Hadoop.
+   */
+  def canRead(filePath: Path): Boolean = {
+    val uri = filePath.toUri
+    "file".equalsIgnoreCase(uri.getScheme) &&
+      (uri.getAuthority == null || uri.getAuthority.isEmpty) &&
+      !checksumFile(uri.getPath).exists()
+  }
+
+  /** The sidecar where Hadoop's ChecksumFileSystem keeps `localPath`'s checksums. */
+  def checksumFile(localPath: String): File = {
+    val file = new File(localPath)
+    new File(file.getParentFile, s".${file.getName}.crc")
   }
 }

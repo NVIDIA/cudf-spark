@@ -18,13 +18,14 @@ package com.nvidia.spark.rapids
 
 import com.nvidia.spark.rapids.parquet.GpuParquetScan
 
-import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 
 trait GpuBatchScanExecMetrics extends GpuExec {
   import GpuMetric._
 
-  def scan: Scan
+  def scan: GpuScan
+
+  override def coalesceAfter: Boolean = scan.coalesceAfter
 
   override def supportsColumnar = true
 
@@ -45,8 +46,14 @@ trait GpuBatchScanExecMetrics extends GpuExec {
       createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_ICEBERG_BUILD_ACTION_TIME),
     ICEBERG_POST_PROCESS_TIME ->
       createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_ICEBERG_POST_PROCESS_TIME),
+    ICEBERG_DICT_LOAD_TIME ->
+      createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_ICEBERG_DICT_LOAD_TIME),
     ICEBERG_DICT_FILTER_TIME ->
       createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_ICEBERG_DICT_FILTER_TIME),
+    ICEBERG_BLOOM_LOAD_TIME ->
+      createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_ICEBERG_BLOOM_LOAD_TIME),
+    ICEBERG_BLOOM_FILTER_TIME ->
+      createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_ICEBERG_BLOOM_FILTER_TIME),
     ICEBERG_DV_BYTES ->
       createSizeMetric(MODERATE_LEVEL, DESCRIPTION_ICEBERG_DV_BYTES),
     ICEBERG_DV_POSITIONS ->
@@ -59,7 +66,7 @@ trait GpuBatchScanExecMetrics extends GpuExec {
 
   // Delta V2 and Iceberg scans don't register these yet, so their row group counts are dropped.
   private lazy val parquetRowGroupMetrics: Map[String, GpuMetric] = scan match {
-    case _: GpuParquetScan => createParquetRowGroupMetrics()
+    case _: GpuParquetScan => createParquetRowGroupMetrics() ++ createHybridScanGdsMetrics()
     case _ => Map.empty
   }
 

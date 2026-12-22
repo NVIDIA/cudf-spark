@@ -21,7 +21,7 @@ spark-rapids-shim-json-lines ***/
 package org.apache.iceberg.aws.s3
 
 import java.io.IOException
-import java.util.Collections
+import java.util.{Collections, OptionalLong}
 
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.IcebergS3RangeCopier
@@ -31,29 +31,36 @@ import org.apache.iceberg.hadoop.HadoopMetricsContext
 import org.apache.iceberg.io.{FileIOMetricsContext, InputFile}
 import org.apache.iceberg.metrics.{Counter, DefaultMetricsContext}
 import org.apache.iceberg.metrics.MetricsContext.Unit
-import org.mockito.Mockito.{mock, mockStatic, when}
+import org.mockito.Mockito.{mock, mockStatic, never, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
+import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 class IcebergS3InputFileSuite extends AnyFunSuite with Matchers {
 
-  private def newInputFile(readBytes: Counter): IcebergS3InputFile = {
+  private def newInputFile(
+      readBytes: Counter,
+      taskMetrics: GpuTaskMetrics): IcebergS3InputFile = {
     val constructor = classOf[IcebergS3InputFile].getDeclaredConstructor(
       classOf[InputFile],
+      classOf[OptionalLong],
       classOf[String],
       classOf[String],
       classOf[IcebergS3Client],
-      classOf[Counter])
+      classOf[Counter],
+      classOf[GpuTaskMetrics])
     constructor.setAccessible(true)
     constructor.newInstance(
       mock(classOf[InputFile]),
+      OptionalLong.empty(),
       "bucket",
       "key",
       mock(classOf[IcebergS3Client]),
-      readBytes)
+      readBytes,
+      taskMetrics)
   }
 
   test("read bytes counter updates Hadoop statistics used by Spark") {
@@ -75,7 +82,8 @@ class IcebergS3InputFileSuite extends AnyFunSuite with Matchers {
   test("successful PerfIO reads count the bytes delivered by the copier") {
     val metrics = new DefaultMetricsContext
     val readBytes = metrics.counter(FileIOMetricsContext.READ_BYTES, Unit.BYTES)
-    val inputFile = newInputFile(readBytes)
+    val taskMetrics = mock(classOf[GpuTaskMetrics])
+    val inputFile = newInputFile(readBytes, taskMetrics)
     val output = mock(classOf[HostMemoryBuffer])
     val ranges = Collections.singletonList(new CopyRange(0L, 100L, 0L))
     val copier = mockStatic(classOf[IcebergS3RangeCopier], (invocation: InvocationOnMock) => {
@@ -94,6 +102,7 @@ class IcebergS3InputFileSuite extends AnyFunSuite with Matchers {
 
       inputFile.readTail(0L, output)
       readBytes.value() shouldBe 34L
+      verify(taskMetrics, times(2)).recordPerfioS3BackendOnce()
     } finally {
       copier.close()
     }
@@ -102,7 +111,8 @@ class IcebergS3InputFileSuite extends AnyFunSuite with Matchers {
   test("failed PerfIO reads do not update read bytes") {
     val metrics = new DefaultMetricsContext
     val readBytes = metrics.counter(FileIOMetricsContext.READ_BYTES, Unit.BYTES)
-    val inputFile = newInputFile(readBytes)
+    val taskMetrics = mock(classOf[GpuTaskMetrics])
+    val inputFile = newInputFile(readBytes, taskMetrics)
     val output = mock(classOf[HostMemoryBuffer])
     val ranges = Collections.singletonList(new CopyRange(0L, 100L, 0L))
     val copier = mockStatic(classOf[IcebergS3RangeCopier], (invocation: InvocationOnMock) => {
@@ -115,6 +125,7 @@ class IcebergS3InputFileSuite extends AnyFunSuite with Matchers {
       intercept[IOException](inputFile.readVectored(output, ranges))
       intercept[IOException](inputFile.readTail(100L, output))
       readBytes.value() shouldBe 0L
+      verify(taskMetrics, never()).recordPerfioS3BackendOnce()
     } finally {
       copier.close()
     }

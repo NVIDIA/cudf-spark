@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,10 @@
 
 package org.apache.spark.sql.rapids.execution
 
+import scala.collection.mutable.ArrayBuffer
+
+import org.apache.spark.sql.internal.SQLConf
+
 object UnshimmedTrampolineUtil {
   def sparkClassLoader: ClassLoader = {
     org.apache.spark.util.Utils.getContextOrSparkClassLoader
@@ -23,4 +27,20 @@ object UnshimmedTrampolineUtil {
 
   def classIsLoadable(className: String): Boolean =
     org.apache.spark.util.Utils.classIsLoadable(className)
+
+  def getPrefixedSqlConfs(conf: SQLConf, prefixes: String*): Seq[(String, String)] = {
+    val settings = conf.settings
+    settings.synchronized {
+      val matched = ArrayBuffer.empty[(String, String)]
+      val iter = settings.entrySet().iterator()
+      while (iter.hasNext) {
+        val entry = iter.next()
+        val key = entry.getKey
+        if (prefixes.exists(key.startsWith)) {
+          matched += ((key, entry.getValue))
+        }
+      }
+      matched.toSeq
+    }
+  }
 }

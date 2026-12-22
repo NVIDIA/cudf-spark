@@ -25,7 +25,6 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rapids.LocationPreservingMapPartitionsRDD
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, ExprId}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
@@ -96,6 +95,20 @@ class GpuOpTimeTrackingRDD[T: scala.reflect.ClassTag](
     firstParent[T].preferredLocations(split)
 }
 
+private[rapids] class GpuTaskMetricsRegistrationRDD(
+    prev: RDD[ColumnarBatch],
+    gpuMetrics: GpuTaskMetrics) extends RDD[ColumnarBatch](prev) {
+  override def compute(split: Partition, context: TaskContext): Iterator[ColumnarBatch] = {
+    gpuMetrics.makeSureRegistered()
+    firstParent[ColumnarBatch].iterator(split, context)
+  }
+
+  override def getPartitions: Array[Partition] = firstParent[ColumnarBatch].partitions
+
+  override def getPreferredLocations(split: Partition): Seq[String] =
+    firstParent[ColumnarBatch].preferredLocations(split)
+}
+
 object GpuExec {
   def outputBatching(sp: SparkPlan): CoalesceGoal = sp match {
     case gpu: GpuExec => gpu.outputBatching
@@ -149,6 +162,9 @@ trait GpuExec extends SparkPlan with Logging {
 
   def createMetric(level: MetricsLevel, name: String): GpuMetric =
     metricFactory.create(level, name)
+
+  def createMetric(level: MetricsLevel, metric: => SQLMetric): GpuMetric =
+    metricFactory.create(level, metric)
 
   def createNanoTimingMetric(level: MetricsLevel, name: String): GpuMetric =
     metricFactory.createNanoTiming(level, name)
@@ -208,10 +224,24 @@ trait GpuExec extends SparkPlan with Logging {
           DESCRIPTION_HYBRID_SCAN_OUTPUT_FILTER_TIME),
         HYBRID_SCAN_BYTES_REQUESTED -> createSizeMetric(MODERATE_LEVEL,
           DESCRIPTION_HYBRID_SCAN_BYTES_REQUESTED),
-        HYBRID_SCAN_DEVICE_BYTES_READ -> createSizeMetric(MODERATE_LEVEL,
-          DESCRIPTION_HYBRID_SCAN_DEVICE_BYTES_READ))
+        HYBRID_SCAN_NATIVE_HOST_BYTES_READ -> createSizeMetric(MODERATE_LEVEL,
+          DESCRIPTION_HYBRID_SCAN_NATIVE_HOST_BYTES_READ))
     } else {
       rowGroupsFetched
+    }
+  }
+
+  protected def createHybridScanGdsMetrics(): Map[String, GpuMetric] = {
+    if (RapidsConf.PARQUET_HYBRID_SCAN_ENABLED.get(conf) &&
+        RapidsConf.READER_GPU_DIRECT_STORAGE_MODE.get(conf) !=
+          RapidsConf.GpuDirectStorageMode.OFF.toString) {
+      Map(
+        HYBRID_SCAN_DEVICE_BYTES_READ -> createSizeMetric(MODERATE_LEVEL,
+          DESCRIPTION_HYBRID_SCAN_DEVICE_BYTES_READ),
+        HYBRID_SCAN_GPU_BUSY_HOST_BYTES_READ -> createSizeMetric(MODERATE_LEVEL,
+          DESCRIPTION_HYBRID_SCAN_GPU_BUSY_HOST_BYTES_READ))
+    } else {
+      Map.empty
     }
   }
 
@@ -392,13 +422,11 @@ trait GpuExec extends SparkPlan with Logging {
     val wrappedForLORE = this.dumpLoreRDD(origin)
 
     val metrics = getTaskMetrics
-    metrics.map { gpuMetrics =>
-      // This is ugly, but it reduces the need to change all exec nodes, so we are doing it here
-      LocationPreservingMapPartitionsRDD(wrappedForLORE) { iter =>
-        gpuMetrics.makeSureRegistered()
-        iter
-      }
-    }.getOrElse(wrappedForLORE)
+    if (metrics.isDefined) {
+      new GpuTaskMetricsRegistrationRDD(wrappedForLORE, metrics.get)
+    } else {
+      wrappedForLORE
+    }
   }
 
   override def stringArgs: Iterator[Any] = super.stringArgs ++ loreArgs

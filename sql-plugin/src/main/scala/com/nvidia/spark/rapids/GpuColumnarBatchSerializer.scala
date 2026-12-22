@@ -171,13 +171,17 @@ class GpuColumnarBatchSerializer(metrics: Map[String, GpuMetric], dataTypes: Arr
                                  kudoMeasureBufferCopy: Boolean)
   extends Serializer with Serializable {
 
+  /**
+   * Whether this serializer writes with `KudoGpuSerializerInstance`, which needs each batch
+   * with columns sliced and serialized on the GPU by the partitioner.
+   */
+  def needsKudoGPUSlicing: Boolean = useKudo && kudoMode == ShuffleKudoMode.GPU
+
   override def newInstance(): SerializerInstance = {
-    if (useKudo) {
-      if (kudoMode == ShuffleKudoMode.GPU) {
-        new KudoGpuSerializerInstance(metrics, dataTypes)
-      } else {
-        new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
-      }
+    if (needsKudoGPUSlicing) {
+      new KudoGpuSerializerInstance(metrics, dataTypes)
+    } else if (useKudo) {
+      new KudoSerializerInstance(metrics, dataTypes, kudoMeasureBufferCopy)
     } else {
       new GpuColumnarBatchSerializerInstance(metrics)
     }
@@ -331,9 +335,11 @@ class SerializedTableColumn(
     }
   }
 
-  override def hasNull: Boolean = throw new IllegalStateException("should not be called")
+  override def hasNull: Boolean =
+    throw new IllegalStateException(SerializedTableColumn.SHOULD_NOT_BE_CALLED_MSG)
 
-  override def numNulls(): Int = throw new IllegalStateException("should not be called")
+  override def numNulls(): Int =
+    throw new IllegalStateException(SerializedTableColumn.SHOULD_NOT_BE_CALLED_MSG)
 
   override def sizeInBytes: Long = if (hostBuffer == null) {
     0L
@@ -343,6 +349,8 @@ class SerializedTableColumn(
 }
 
 object SerializedTableColumn {
+  private[rapids] final val SHOULD_NOT_BE_CALLED_MSG = "should not be called"
+
   /**
    * Build a `ColumnarBatch` consisting of a single [[SerializedTableColumn]] describing
    * the specified serialized table.
@@ -576,7 +584,11 @@ private class KudoGpuSerializerInstance(
                 remaining = remaining - read
               }
               flush()
-            case _ =>
+            case other =>
+              // Writing nothing would lose the batch's rows. A reader would find no block, or a
+              // block with no batch, which only the RAPIDS threaded reader rejects.
+              throw new IllegalStateException("The GPU kudo serializer writes only batches " +
+                s"serialized on the GPU, but got a column of ${other.getClass.getName}")
           }
         } else {
           dataSize += KudoSerializer.writeRowCountToStream(out, batch.numRows())
@@ -673,9 +685,11 @@ case class KudoSerializedTableColumn(spillableKudoTable: SpillableKudoTable)
     }
   }
 
-  override def hasNull: Boolean = throw new IllegalStateException("should not be called")
+  override def hasNull: Boolean =
+    throw new IllegalStateException(SerializedTableColumn.SHOULD_NOT_BE_CALLED_MSG)
 
-  override def numNulls(): Int = throw new IllegalStateException("should not be called")
+  override def numNulls(): Int =
+    throw new IllegalStateException(SerializedTableColumn.SHOULD_NOT_BE_CALLED_MSG)
 
   override def sizeInBytes: Long = if (spillableKudoTable == null) {
     0L

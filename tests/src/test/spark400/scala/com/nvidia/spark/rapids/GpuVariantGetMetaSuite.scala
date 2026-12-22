@@ -28,16 +28,15 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, Literal}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DecimalType, DoubleType,
-  FloatType, IntegerType, LongType, ShortType, StringType, TimestampNTZType, TimestampType,
-  VariantType}
+import org.apache.spark.sql.types.{DataType, DecimalType, IntegerType, TimestampNTZType,
+  TimestampType, VariantType}
 
 class GpuVariantGetMetaSuite extends AnyFunSuite {
   private def loadClass(name: String): Class[_] = Class.forName(name, false,
     Thread.currentThread().getContextClassLoader)
 
-  test("cached decimal status capability uses the provider loader rather than the context loader") {
-    val moduleName = "com.nvidia.spark.rapids.GpuVariantExtraction$"
+  test("cached status capability uses the expression loader rather than the context loader") {
+    val moduleName = "com.nvidia.spark.rapids.GpuVariantGet$"
     val parent = classOf[GpuVariantGet].getClassLoader
     val resource = parent.getResourceAsStream(moduleName.replace('.', '/') + ".class")
     assert(resource != null)
@@ -52,8 +51,12 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     try {
       thread.setContextClassLoader(new ClassLoader(null) {})
       val module = moduleClass.getField("MODULE$").get(null)
-      val available = moduleClass.getMethod("isAvailable").invoke(module)
-      assert(available == java.lang.Boolean.TRUE)
+      Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
+          "isVariantTimestampCudfAvailable").foreach { probe =>
+        withClue(probe) {
+          assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
+        }
+      }
     } finally {
       thread.setContextClassLoader(original)
     }
@@ -62,8 +65,9 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
   private def fixtureApis(
       utils: Class[_] = classOf[Utils],
       result: Class[_] = classOf[Result],
-      status: Class[_] = classOf[Status]): Boolean = {
-    GpuVariantExtraction.hasRequiredApis {
+      status: Class[_] = classOf[Status],
+      check: (String => Class[_]) => Boolean = GpuVariantExtraction.hasDecimalApis): Boolean = {
+    check {
       case "ai.rapids.cudf.VariantUtils" => utils
       case "ai.rapids.cudf.VariantOperationResult" => result
       case "ai.rapids.cudf.VariantOperationStatus" => status
@@ -73,108 +77,86 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
 
   test("coordinated reflection fixtures satisfy every required API") {
     assert(fixtureApis())
+    assert(fixtureApis(check = GpuVariantExtraction.hasRequiredApis))
   }
 
-  test("legacy scalar capability does not probe decimal status availability") {
-    Seq(BooleanType, ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType,
-      StringType).foreach { target =>
-      var calls = 0
-      assert(GpuVariantGet.isVariantCudfAvailable(target, () => {
-        calls += 1
-        true
-      }, () => fail("legacy target must not probe decimal APIs")), target.toString)
-      assert(calls == 1)
-      assert(!GpuVariantGet.isVariantCudfAvailable(target, () => false,
-        () => fail("legacy target must not probe decimal APIs")), target.toString)
+  // Each rejected fixture differs from the accepted one in one member. Checking the accepted
+  // fixtures in the same call shows that the rejection is not a failure to load the fixtures.
+  private def assertFixtureRejected(
+      utils: Class[_] = classOf[Utils],
+      result: Class[_] = classOf[Result],
+      status: Class[_] = classOf[Status]): Unit = {
+    assert(fixtureApis())
+    assert(!fixtureApis(utils, result, status))
+    assert(!fixtureApis(utils, result, status, GpuVariantExtraction.hasRequiredApis))
+  }
+
+  test("plain cast must be static, accept a value and type, and return ColumnVector") {
+    Seq(classOf[StatusCastOnlyUtils], classOf[WrongCastParametersUtils],
+      classOf[WrongCastReturnUtils], classOf[NonStaticCastUtils]).foreach { utils =>
+      withClue(utils.getSimpleName) { assertFixtureRejected(utils = utils) }
     }
   }
 
-  test("decimal status capability does not probe legacy value-only availability") {
-    Seq(DecimalType(10, 2), DecimalType(38, 38)).foreach { target =>
-      var calls = 0
-      assert(GpuVariantGet.isVariantCudfAvailable(target,
-        () => fail("decimal target must not probe legacy APIs"), () => {
-          calls += 1
-          true
-        }))
-      assert(calls == 1)
-      assert(!GpuVariantGet.isVariantCudfAvailable(target,
-        () => fail("decimal target must not probe legacy APIs"), () => false))
-    }
-  }
-
-  test("unavailable decimal APIs reject decimal planning without disabling legacy targets") {
-    Seq(DecimalType(10, 2), IntegerType).foreach { target =>
-      val expression = VariantGet(BoundReference(0, VariantType, nullable = true),
-        Literal("$.id"), target, failOnError = false, timeZoneId = Some("UTC"))
-      val conf = new RapidsConf(Map(
-        RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
-        RapidsConf.INCOMPATIBLE_OPS.key -> "true"))
-      val rule = GpuOverrides.expressions(classOf[VariantGet])
-      val meta = new GpuVariantGetMeta(expression, conf, None, rule) {
-        override protected def isCudfAvailable: Boolean =
-          GpuVariantGet.isVariantCudfAvailable(target, () => true, () => false)
+  test("only decimal needs a static status cast that takes the prior status") {
+    // A cuDF without a usable status cast keeps every other target on the GPU.
+    Seq(classOf[PlainCastUtils], classOf[WrongStatusCastParametersUtils],
+      classOf[WrongStatusCastReturnUtils], classOf[NonStaticStatusCastUtils]).foreach { utils =>
+      withClue(utils.getSimpleName) {
+        assert(fixtureApis())
+        assert(!fixtureApis(utils = utils))
+        assert(fixtureApis(utils = utils, check = GpuVariantExtraction.hasRequiredApis))
       }
-      meta.tagForGpu()
-      assert(meta.canThisBeReplaced == (target == IntegerType), target.toString)
     }
   }
 
-  test("production decimal capability routing is independent of the context loader") {
-    val thread = Thread.currentThread()
-    val original = thread.getContextClassLoader
-    try {
-      thread.setContextClassLoader(new ClassLoader(null) {})
-      // This exercises the public wrapper's real supplier wiring, not only its injected router.
-      // Decimal availability must not depend on this unrelated context loader.
-      assert(GpuVariantGet.isVariantCudfAvailable(DecimalType(10, 2)))
-    } finally {
-      thread.setContextClassLoader(original)
-    }
-  }
-
-  test("decimal extraction and cast APIs must be static and return the expected result owner") {
-    Seq(classOf[WrongExtractionReturnUtils], classOf[NonStaticExtractionUtils],
-      classOf[NonStaticCastUtils]).foreach { utils =>
-      withClue(utils.getSimpleName) { assert(!fixtureApis(utils = utils)) }
-    }
-  }
-
-  test("status cast must accept the prior status and return the expected result owner") {
-    Seq(classOf[ExtractionOnlyUtils], classOf[WrongCastParametersUtils],
-      classOf[WrongCastReturnUtils]).foreach { utils =>
-      withClue(utils.getSimpleName) { assert(!fixtureApis(utils = utils)) }
+  test("extraction must be static and return the result owner") {
+    Seq(classOf[WrongExtractionReturnUtils], classOf[NonStaticExtractionUtils]).foreach { utils =>
+      withClue(utils.getSimpleName) { assertFixtureRejected(utils = utils) }
     }
   }
 
   test("result must implement AutoCloseable even if it declares close") {
-    assert(!fixtureApis(utils = classOf[NonOwningUtils], result = classOf[NonOwningResult]))
+    assertFixtureRejected(utils = classOf[NonOwningUtils], result = classOf[NonOwningResult])
+    // An AutoCloseable already inherits close():void, so a missing/wrong close return cannot
+    // be isolated with a legal Java fixture after the assignability check succeeds.
   }
 
   test("result value getter must exist and return ColumnVector") {
     Seq((classOf[MissingValueUtils], classOf[MissingValueResult]),
       (classOf[WrongValueUtils], classOf[WrongValueResult])).foreach { case (utils, result) =>
-      withClue(result.getSimpleName) { assert(!fixtureApis(utils = utils, result = result)) }
+      withClue(result.getSimpleName) { assertFixtureRejected(utils = utils, result = result) }
     }
   }
 
   test("result status getter must exist and return ColumnVector") {
     Seq((classOf[MissingStatusUtils], classOf[MissingStatusResult]),
       (classOf[WrongStatusUtils], classOf[WrongStatusResult])).foreach { case (utils, result) =>
-      withClue(result.getSimpleName) { assert(!fixtureApis(utils = utils, result = result)) }
+      withClue(result.getSimpleName) { assertFixtureRejected(utils = utils, result = result) }
     }
   }
 
   test("status native ID must exist and return primitive int") {
     Seq(classOf[MissingNativeIdStatus], classOf[WrongNativeIdStatus]).foreach { status =>
-      withClue(status.getSimpleName) { assert(!fixtureApis(status = status)) }
+      withClue(status.getSimpleName) { assertFixtureRejected(status = status) }
     }
   }
 
   test("each required status field must exist and have the status type") {
-    Seq(classOf[MissingSuccessStatus], classOf[WrongSuccessStatus],
-      classOf[MissingRowNullStatus], classOf[WrongRowNullStatus]).foreach { status =>
-      withClue(status.getSimpleName) { assert(!fixtureApis(status = status)) }
+    Seq(classOf[MissingVariantNullStatus], classOf[WrongVariantNullStatus],
+      classOf[MissingMalformedStatus], classOf[WrongMalformedStatus]).foreach { status =>
+      withClue(status.getSimpleName) { assertFixtureRejected(status = status) }
+    }
+  }
+
+  test("only decimal needs a ROW_NULL status field of the status type") {
+    // The decimal decoder reads ROW_NULL; no other target does.
+    Seq(classOf[MissingRowNullStatus], classOf[WrongRowNullStatus]).foreach { status =>
+      withClue(status.getSimpleName) {
+        assert(fixtureApis())
+        assert(!fixtureApis(status = status))
+        assert(fixtureApis(status = status, check = GpuVariantExtraction.hasRequiredApis))
+      }
     }
   }
 
@@ -200,6 +182,31 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!GpuVariantExtraction.hasRequiredApis(_ => throw new NoClassDefFoundError))
   }
 
+  test("timestamp targets also need the Variant logical type APIs") {
+    assert(GpuVariantExtraction.hasTimestampApis(loadClass))
+    def withFixtures(utils: Class[_])(name: String): Class[_] = name match {
+      case "ai.rapids.cudf.VariantUtils" => utils
+      case "ai.rapids.cudf.VariantOperationResult" => classOf[Result]
+      case "ai.rapids.cudf.VariantOperationStatus" => classOf[Status]
+      case other => loadClass(other)
+    }
+    // Without the decimal APIs, which stand for timestamp decoding: here ROW_NULL is missing,
+    // and the real VariantUtils has getVariantTypeId.
+    def withStatus(status: Class[_])(name: String): Class[_] =
+      if (name == "ai.rapids.cudf.VariantOperationStatus") status else loadClass(name)
+    assert(GpuVariantExtraction.hasTimestampApis(withStatus(classOf[Status])))
+    assert(!GpuVariantExtraction.hasTimestampApis(withStatus(classOf[MissingRowNullStatus])))
+    // With a VariantUtils that has the decimal APIs but lacks getVariantTypeId.
+    assert(fixtureApis())
+    assert(!GpuVariantExtraction.hasTimestampApis(withFixtures(classOf[Utils])))
+    // Without VariantLogicalType.
+    assert(!GpuVariantExtraction.hasTimestampApis { name =>
+      if (name == "ai.rapids.cudf.VariantLogicalType") throw new ClassNotFoundException(name)
+      else loadClass(name)
+    })
+    assert(!GpuVariantExtraction.hasTimestampApis(_ => throw new NoClassDefFoundError))
+  }
+
   private def assertRejected(
       targetType: DataType,
       strict: Boolean = false,
@@ -215,11 +222,9 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!meta.canThisBeReplaced)
   }
 
-  test("decimal support does not enable timestamps, strict mode, or bypass existing gates") {
-    Seq(TimestampType, TimestampNTZType).foreach { target =>
-      assertRejected(targetType = target)
-    }
-    Seq(IntegerType, DecimalType(10, 2), DecimalType(38, 38)).foreach { target =>
+  test("TIMESTAMP_NTZ targets, strict mode, and disabled gates stay on the CPU") {
+    assertRejected(targetType = TimestampNTZType)
+    Seq(IntegerType, TimestampType, DecimalType(10, 2), DecimalType(38, 38)).foreach { target =>
       assertRejected(targetType = target, strict = true)
       assertRejected(targetType = target, bridge = false)
       assertRejected(targetType = target, incompatible = false)
@@ -262,6 +267,31 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     SQLConf.withExistingConf(sqlConf) {
       assertRejected(targetType = DecimalType(10, -2))
     }
+  }
+
+  test("try_variant_get to TIMESTAMP runs on the GPU in the session time zone") {
+    def plan(zone: String, settings: (String, String)*): GpuVariantGet = {
+      val conf = new RapidsConf(Map(
+        RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
+        RapidsConf.INCOMPATIBLE_OPS.key -> "true") ++ settings)
+      val meta = GpuOverrides.wrapExpr(VariantGet(
+        BoundReference(0, VariantType, nullable = true), Literal("$.a"), TimestampType,
+        failOnError = false, timeZoneId = Some(zone)), conf, None)
+      meta.tagForGpu()
+      assert(meta.canThisBeReplaced)
+      meta.convertToGpu().asInstanceOf[GpuVariantGet]
+    }
+    Seq("UTC", "America/Los_Angeles", "+05:30").foreach { zone =>
+      withClue(zone) {
+        val gpu = plan(zone)
+        assert(gpu.dataType == TimestampType && gpu.castStringToTimestamp)
+        assert(gpu.cpuFallback.timeZoneId.contains(zone))
+      }
+    }
+    // With the plugin's string to timestamp cast disabled, strings are converted on the CPU, but
+    // the expression stays on the GPU for values stored as timestamps.
+    assert(!plan("UTC", RapidsConf.ENABLE_CAST_STRING_TO_TIMESTAMP.key -> "false")
+      .castStringToTimestamp)
   }
 
   test("Variant extraction is supported outside UTC") {

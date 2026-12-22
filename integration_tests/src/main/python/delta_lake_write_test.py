@@ -14,6 +14,7 @@
 
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime as _datetime  # data_gen star-import rebinds datetime
 import pytz
 import pyspark.sql.functions as f
@@ -34,6 +35,44 @@ from spark_session import *
 delta_write_gens = [x for sublist in parquet_write_gens_list for x in sublist]
 
 
+@delta_lake
+@allow_non_gpu(*delta_meta_allow)
+@pytest.mark.parametrize('float_type', ['FLOAT', 'DOUBLE'])
+@pytest.mark.parametrize('max_writers', [0, 8])
+def test_delta_partition_write_signed_zero(spark_tmp_path, float_type, max_writers):
+    path = spark_tmp_path + '/delta-signed-zero'
+    schema = StructType([StructField('id', LongType()),
+                         StructField('f', FloatType() if float_type == 'FLOAT' else DoubleType())])
+
+    def write(spark, output_path):
+        (spark.createDataFrame([(i, 0.0 if i % 2 == 0 else -0.0) for i in range(400)], schema)
+         .coalesce(1).write.format('delta').mode('overwrite').partitionBy('f').save(output_path))
+
+    try:
+        assert_gpu_and_cpu_writes_are_equal_collect(
+            write,
+            lambda spark, output_path: spark.read.format('delta').load(output_path)
+                .selectExpr('id', 'CAST(f AS STRING) AS partition_value').orderBy('id'),
+            path,
+            conf=copy_and_update(_delta_confs, {
+                'spark.sql.maxConcurrentOutputFileWriters': max_writers,
+                'spark.rapids.sql.batchSizeBytes': 1024}))
+    finally:
+        reset_spark_session_conf()
+
+    def check(spark):
+        files = spark.sparkContext.wholeTextFiles(path + '/GPU/_delta_log/*.json').collect()
+        actions = [json.loads(line) for _, content in files for line in content.splitlines()]
+        adds = [a['add'] for a in actions if 'add' in a]
+        counts = {}
+        for add in adds:
+            value = add['partitionValues']['f']
+            counts[value] = counts.get(value, 0) + json.loads(add['stats'])['numRecords']
+        assert counts == {'0.0': 200, '-0.0': 200}
+
+    with_cpu_session(check)
+
+
 delta_part_write_gens = [
     byte_gen,
     short_gen,
@@ -47,8 +86,7 @@ delta_part_write_gens = [
 ]
 
 _delta_confs = copy_and_update(writer_confs, delta_writes_enabled_conf,
-                               {"spark.rapids.sql.hasExtendedYearValues": "false",
-                                "spark.sql.legacy.parquet.datetimeRebaseModeInRead": "CORRECTED",
+                               {"spark.sql.legacy.parquet.datetimeRebaseModeInRead": "CORRECTED",
                                 "spark.sql.legacy.parquet.int96RebaseModeInRead": "CORRECTED"})
 
 
@@ -90,6 +128,179 @@ def test_delta_write_statistics_quoted_column_names(spark_tmp_path):
     assert_gpu_and_cpu_writes_are_equal_collect(write, read_delta_path, data_path,
                                                conf=_delta_confs)
     with_cpu_session(lambda spark: assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path))
+
+
+@allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not is_oss_delta_lake_33_to_43(),
+    reason="Explicit statistics columns require OSS Delta 3.3+")
+@pytest.mark.parametrize("column_mapping", [None, "name"], ids=["no_mapping", "name_mapping"])
+@pytest.mark.parametrize("stats_columns,whole_struct", [
+    pytest.param("NeStEd.HiGh,SeLeCtEd,nEsTeD.LoW", False, id="nested_paths"),
+    pytest.param("NeStEd,SeLeCtEd", True, id="whole_struct"),
+])
+def test_delta_write_explicit_stats_columns(
+        spark_tmp_path, column_mapping, stats_columns, whole_struct):
+    data_path = spark_tmp_path + "/EXPLICIT_COLUMN_STATISTICS"
+    properties = [
+        f"'delta.dataSkippingStatsColumns' = '{stats_columns}'",
+        "'delta.dataSkippingNumIndexedCols' = '1'",
+    ]
+    if column_mapping is not None:
+        properties.append(f"'delta.columnMapping.mode' = '{column_mapping}'")
+    property_sql = ", ".join(properties)
+
+    def write(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` ("
+            "first BIGINT, selected BIGINT, "
+            "nested STRUCT<low: BIGINT, high: BIGINT, ignored: BIGINT, flag: BOOLEAN>) "
+            f"USING DELTA TBLPROPERTIES ({property_sql})").collect()
+        spark.sql(
+            f"INSERT INTO delta.`{path}` "
+            "SELECT /*+ COALESCE(1) */ id AS first, id + 1000L AS selected, "
+            "named_struct("
+            "'low', IF(id = 0, CAST(NULL AS BIGINT), id + 2000L), "
+            "'high', id + 3000L, 'ignored', id + 4000L, 'flag', id % 2 = 0) AS nested "
+            "FROM range(60)").collect()
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write, read_delta_path, data_path, conf=_delta_confs)
+
+    def check(spark):
+        def normalize_values(values, schema):
+            fields_by_physical_name = {
+                field.metadata.get("delta.columnMapping.physicalName", field.name): field
+                for field in schema.fields
+            }
+            normalized = {}
+            for physical_name, value in values.items():
+                field = fields_by_physical_name.get(physical_name)
+                if field is None:
+                    normalized[physical_name] = value
+                else:
+                    if isinstance(value, dict) and isinstance(field.dataType, StructType):
+                        value = normalize_values(value, field.dataType)
+                    normalized[field.name] = value
+            return normalized
+
+        def read_stats(path):
+            logs = read_delta_logs(spark, path + "/_delta_log/*.json")
+            metadata_actions = [
+                action["metaData"]
+                for _, actions in sorted(logs.items())
+                for action in actions
+                if "metaData" in action
+            ]
+            assert metadata_actions
+            schema = StructType.fromJson(json.loads(metadata_actions[-1]["schemaString"]))
+            stats = []
+            for actions in logs.values():
+                for action in actions:
+                    if "add" not in action:
+                        continue
+                    file_stats = json.loads(action["add"]["stats"])
+                    for key in ("minValues", "maxValues", "nullCount"):
+                        file_stats[key] = normalize_values(file_stats[key], schema)
+                    stats.append(file_stats)
+            return sorted(stats, key=lambda value: json.dumps(value, sort_keys=True))
+
+        cpu_stats = read_stats(data_path + "/CPU")
+        gpu_stats = read_stats(data_path + "/GPU")
+        assert cpu_stats == gpu_stats
+        assert len(gpu_stats) == 1
+        file_stats = gpu_stats[0]
+        expected_min_values = {
+            "selected": 1000,
+            "nested": {"low": 2001, "high": 3000},
+        }
+        expected_max_values = {
+            "selected": 1059,
+            "nested": {"low": 2059, "high": 3059},
+        }
+        expected_null_count = {
+            "selected": 0,
+            "nested": {"low": 1, "high": 0},
+        }
+        if whole_struct:
+            expected_min_values["nested"]["ignored"] = 4000
+            expected_max_values["nested"]["ignored"] = 4059
+            expected_null_count["nested"].update({"ignored": 0, "flag": 0})
+        assert file_stats["minValues"] == expected_min_values
+        assert file_stats["maxValues"] == expected_max_values
+        assert file_stats["nullCount"] == expected_null_count
+
+    with_cpu_session(check, conf=_delta_confs)
+
+
+@allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not (is_oss_delta_lake_33_to_43() or is_databricks173_or_later()),
+    reason="Missing struct statistics coverage requires OSS Delta 3.3+ or DBR 17.3+")
+@pytest.mark.parametrize("stats_property,include_first", [
+    pytest.param(
+        "'delta.dataSkippingNumIndexedCols' = '4'",
+        True,
+        id="indexed_columns"),
+    pytest.param(
+        "'delta.dataSkippingStatsColumns' = 'a,nested', "
+        "'delta.dataSkippingNumIndexedCols' = '1'",
+        False,
+        id="explicit_columns",
+        marks=pytest.mark.skipif(
+            not is_oss_delta_lake_33_to_43(),
+            reason="Explicit statistics columns on path writes are not yet supported on DBR "
+                   "(https://github.com/NVIDIA/cudf-spark/issues/17651)")),
+])
+def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property, include_first):
+    data_path = spark_tmp_path + "/MISSING_STRUCT_COLUMN_STATISTICS"
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.stats.collect.using.tableSchema": "true",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+    })
+
+    def write(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` ("
+            "first BIGINT, a BIGINT, nested STRUCT<low: BIGINT, high: BIGINT>) "
+            f"USING DELTA TBLPROPERTIES ({stats_property})").collect()
+        (spark.range(5).selectExpr("id + 100L AS first", "id AS a").coalesce(1)
+         .write.format("delta").mode("append").save(path))
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write, read_delta_path, data_path, conf=conf)
+
+    def check(spark):
+        assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path)
+        logs = read_delta_logs(spark, data_path + "/GPU/_delta_log/*.json")
+        stats = [
+            json.loads(action["add"]["stats"])
+            for actions in logs.values()
+            for action in actions
+            if "add" in action
+        ]
+        assert len(stats) == 1
+        assert stats[0]["numRecords"] == 5
+        expected_min_values = {"a": 0}
+        expected_max_values = {"a": 4}
+        expected_null_count = {
+            "a": 0,
+            "nested": {"low": 5, "high": 5},
+        }
+        if include_first:
+            expected_min_values["first"] = 100
+            expected_max_values["first"] = 104
+            expected_null_count["first"] = 0
+        assert stats[0]["minValues"] == expected_min_values
+        assert stats[0]["maxValues"] == expected_max_values
+        assert stats[0]["nullCount"] == expected_null_count
+
+    with_cpu_session(check, conf=conf)
 
 
 def _create_table(spark, path, schema, partitioned_by=None, enable_deletion_vectors=False):
@@ -340,13 +551,21 @@ def test_delta_write_disabled_fallback(spark_tmp_path, disable_conf, enable_dele
                "AtomicReplaceTableAsSelectExec", "OverwriteByExpressionExecV1", *delta_meta_allow)
 @delta_lake
 @ignore_order(local=True)
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Materialized partition columns were added in OSS Delta 4.3")
-@pytest.mark.parametrize("write_mode", ["append", "ctas", "rtas"])
+@pytest.mark.parametrize("write_mode,source", [
+    ("append", "properties"), ("ctas", "properties"), ("rtas", "properties"),
+    ("ctas", "options"), ("rtas", "options"),
+    ("ctas", "mixed_case_options"), ("rtas", "mixed_case_options")])
 def test_delta_43_materialized_partition_columns_fallback(
-        spark_tmp_table_factory, write_mode):
+        spark_tmp_table_factory, write_mode, source):
+    """The feature is requested through TBLPROPERTIES, or through a `delta.*` write option, which
+    Delta persists as a table property when the write creates the table."""
     base_table = spark_tmp_table_factory.get()
     property_sql = "'delta.enableMaterializePartitionColumnsFeature' = 'true'"
+    # Delta accepts `delta.*` option keys in any case.
+    option_key = "DELTA.ENABLEMATERIALIZEPARTITIONCOLUMNSFEATURE" \
+        if source == "mixed_case_options" else "delta.enableMaterializePartitionColumnsFeature"
     conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
     if write_mode == "append":
         def create_tables(spark):
@@ -360,6 +579,11 @@ def test_delta_43_materialized_partition_columns_fallback(
         if write_mode == "append":
             spark.sql(
                 f"INSERT INTO {table} SELECT id, CAST(id % 2 AS INT) FROM range(4)")
+        elif source.endswith("options"):
+            writer = spark.sql("SELECT id, CAST(id % 2 AS INT) AS part FROM range(4)") \
+                .writeTo(table).using("delta").partitionedBy(f.col("part")) \
+                .option(option_key, "true")
+            writer.create() if write_mode == "ctas" else writer.createOrReplace()
         else:
             command = "CREATE TABLE" if write_mode == "ctas" else "CREATE OR REPLACE TABLE"
             spark.sql(
@@ -383,7 +607,7 @@ def test_delta_43_materialized_partition_columns_fallback(
                *delta_meta_allow)
 @delta_lake
 @ignore_order(local=True)
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="Materialized partition columns were added in OSS Delta 4.3")
 def test_delta_43_rtas_retains_materialized_partition_columns_fallback(
         spark_tmp_table_factory):
@@ -416,12 +640,20 @@ def test_delta_43_rtas_retains_materialized_partition_columns_fallback(
                "AtomicReplaceTableAsSelectExec", "OverwriteByExpressionExecV1", *delta_meta_allow)
 @delta_lake
 @ignore_order(local=True)
-@pytest.mark.skipif(not is_oss_delta_lake_43() or not is_spark_41x(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43() or not is_spark_41x(),
                     reason="Variant shredding requires OSS Delta 4.3 with Spark 4.1")
-@pytest.mark.parametrize("write_mode", ["append", "ctas", "rtas"])
-def test_delta_43_variant_shredding_fallback(spark_tmp_table_factory, write_mode):
+@pytest.mark.parametrize("write_mode,source", [
+    ("append", "properties"), ("ctas", "properties"), ("rtas", "properties"),
+    ("ctas", "options"), ("rtas", "options"),
+    ("ctas", "mixed_case_options"), ("rtas", "mixed_case_options")])
+def test_delta_43_variant_shredding_fallback(spark_tmp_table_factory, write_mode, source):
+    """Variant shredding is requested through TBLPROPERTIES, or through a `delta.*` write option,
+    which Delta persists as a table property when the write creates the table."""
     base_table = spark_tmp_table_factory.get()
     property_sql = "'delta.enableVariantShredding' = 'true'"
+    # Delta accepts `delta.*` option keys in any case.
+    option_key = "DELTA.ENABLEVARIANTSHREDDING" if source == "mixed_case_options" \
+        else "delta.enableVariantShredding"
     query = "SELECT id, parse_json('{\"a\": 1}') AS v FROM range(4)"
     conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
     if write_mode == "append":
@@ -435,6 +667,10 @@ def test_delta_43_variant_shredding_fallback(spark_tmp_table_factory, write_mode
     def write_table(spark, table):
         if write_mode == "append":
             spark.sql(f"INSERT INTO {table} {query}")
+        elif source.endswith("options"):
+            writer = spark.sql(query).writeTo(table).using("delta") \
+                .option(option_key, "true")
+            writer.create() if write_mode == "ctas" else writer.createOrReplace()
         else:
             command = "CREATE TABLE" if write_mode == "ctas" else "CREATE OR REPLACE TABLE"
             spark.sql(
@@ -477,115 +713,6 @@ def test_delta_write_round_trip_managed(spark_tmp_table_factory, enable_deletion
             if native_staged_write else None)
     )
     assert_delta_history_equal(conf, cpu_table, gpu_table)
-
-
-@allow_non_gpu(*delta_meta_allow)
-@delta_lake
-@ignore_order(local=True)
-@pytest.mark.skipif(not is_databricks143(), reason="DBR 14.3 Delta create-table path")
-@pytest.mark.parametrize("write_api", ["sql_rtas", "save_as_table_overwrite"])
-@pytest.mark.parametrize("txn_idempotency", [False, True])
-@pytest.mark.parametrize("enable_deletion_vectors", [None, False, True])
-def test_delta_db143_managed_replace(
-        spark_tmp_table_factory, write_api, txn_idempotency, enable_deletion_vectors):
-    conf = copy_and_update(writer_confs, delta_writes_enabled_conf, {
-        "spark.sql.sources.partitionOverwriteMode": "dynamic"
-    })
-    cpu_table = spark_tmp_table_factory.get() + '_cpu'
-    gpu_table = spark_tmp_table_factory.get() + '_gpu'
-    properties = ("" if enable_deletion_vectors is None else
-                  f" TBLPROPERTIES ('delta.enableDeletionVectors' = "
-                  f"'{str(enable_deletion_vectors).lower()}')")
-
-    def create_initial_tables(spark):
-        for table in [cpu_table, gpu_table]:
-            spark.sql(
-                f"CREATE TABLE {table} USING DELTA PARTITIONED BY (part){properties} AS "
-                "SELECT id, CAST(id % 2 AS INT) AS part, 'initial' AS value FROM range(4)")
-
-    def replace(spark, table, value="replaced"):
-        query = (
-            f"SELECT id, CAST(id % 2 AS INT) AS part, '{value}' AS value "
-            "FROM range(2, 6) WHERE id % 2 = 0")
-        if write_api == "save_as_table_overwrite":
-            writer = spark.sql(query).write.format("delta").mode("overwrite")
-            if enable_deletion_vectors is not None:
-                writer = get_writer_with_deletion_vector_property_set(
-                    writer, enable_deletion_vectors)
-            writer.partitionBy("part").saveAsTable(table)
-        else:
-            spark.sql(
-                f"CREATE OR REPLACE TABLE {table} USING DELTA PARTITIONED BY (part)"
-                f"{properties} AS {query}").collect()
-
-    def write_conf(version):
-        if not txn_idempotency:
-            return conf
-        return copy_and_update(conf, {
-            "spark.databricks.delta.write.txnAppId": cpu_table,
-            "spark.databricks.delta.write.txnVersion": str(version)
-        })
-
-    def write_tables(value, version):
-        current_conf = write_conf(version)
-        with_cpu_session(lambda spark: replace(spark, cpu_table, value), conf=current_conf)
-        assert_rapids_delta_write(
-            lambda spark: replace(spark, gpu_table, value), conf=current_conf,
-            expected_command="GpuAtomicReplaceTableAsSelectExec", require_non_empty=True)
-
-    with_cpu_session(create_initial_tables, conf=conf)
-    write_tables("replaced", 0)
-
-    def table_state(spark, table):
-        rows = spark.table(table).orderBy("id").collect()
-        detail = spark.sql(f"DESCRIBE DETAIL {table}").select(
-            "format", "partitionColumns", "properties").first()
-        return rows, (detail.format, detail.partitionColumns, sorted(detail.properties.items()))
-
-    def history_state(spark, table):
-        history = spark.sql(f"DESCRIBE HISTORY {table}").select(
-            "version", "operation", "operationParameters").orderBy("version").collect()
-        # Compare map contents explicitly, including properties, without dictionary assertions.
-        return [(row.version, row.operation, sorted(
-            (key, json.dumps(json.loads(value), sort_keys=True) if key == "properties" else value)
-            for key, value in row.operationParameters.items())) for row in history]
-
-    cpu_state = with_cpu_session(lambda spark: table_state(spark, cpu_table), conf=conf)
-    gpu_state = with_cpu_session(lambda spark: table_state(spark, gpu_table), conf=conf)
-    if write_api == "save_as_table_overwrite":
-        assert [row.id for row in cpu_state[0] if row.part == 1] == [1, 3]
-    assert_equal(cpu_state, gpu_state)
-    assert_delta_history_equal(conf, cpu_table, gpu_table)
-
-    cpu_history = with_cpu_session(lambda spark: history_state(spark, cpu_table), conf=conf)
-    gpu_history = with_cpu_session(lambda spark: history_state(spark, gpu_table), conf=conf)
-    assert_equal(cpu_history, gpu_history)
-
-    if txn_idempotency:
-        def replay_state(spark, table):
-            return table_state(spark, table), history_state(spark, table)
-
-        before = {
-            table: with_cpu_session(lambda spark: replay_state(spark, table), conf=conf)
-            for table in (cpu_table, gpu_table)
-        }
-        # Different data at the same application/version must not change rows or history.
-        with_cpu_session(lambda spark: replace(spark, cpu_table, "retry"), conf=write_conf(0))
-        with_gpu_session(lambda spark: replace(spark, gpu_table, "retry"), conf=write_conf(0))
-        for table in (cpu_table, gpu_table):
-            after = with_cpu_session(lambda spark: replay_state(spark, table), conf=conf)
-            assert_equal(before[table], after)
-
-        # A higher version must perform a real write and add exactly one commit.
-        write_tables("next", 1)
-        after_states = []
-        for table in (cpu_table, gpu_table):
-            after = with_cpu_session(lambda spark: replay_state(spark, table), conf=conf)
-            assert after[0][0] != before[table][0][0]
-            assert after[1][-1][0] == before[table][1][-1][0] + 1
-            after_states.append(after)
-        assert_equal(after_states[0], after_states[1])
-        assert_delta_history_equal(conf, cpu_table, gpu_table)
 
 
 @allow_non_gpu('AppendDataExecV1', 'AtomicCreateTableAsSelectExec',
@@ -687,6 +814,15 @@ def test_delta_db173_native_managed_ctas_rtas(
         }
         location = spark.sql(f"DESCRIBE DETAIL {table}").select("location").first()[0]
         logs = read_delta_logs(spark, location + "/_delta_log/*.json")
+        # An overwriteSchema commit assigns new physical column names, so the final schema does
+        # not map the names used by earlier versions. Extend the mapping from each commit's own
+        # metaData, which also covers versions written before the schema changed.
+        for _, actions in sorted(logs.items()):
+            for action in actions:
+                if "metaData" in action:
+                    for field in json.loads(action["metaData"]["schemaString"])["fields"]:
+                        physical_to_logical[field.get("metadata", {}).get(
+                            "delta.columnMapping.physicalName", field["name"])] = field["name"]
         ignored_tags = {
             "INSERTION_TIME", "MAX_INSERTION_TIME", "MIN_INSERTION_TIME", "ZCUBE_ID",
             "compactedInto", "optimizeCommandId"
@@ -847,6 +983,231 @@ def test_delta_db173_native_sql_ctas_rtas_empty_input(
         spark_tmp_table_factory):
     _run_delta_db173_native_sql_ctas_rtas(
         spark_tmp_table_factory, False, True, False, empty_input=True)
+
+
+@allow_non_gpu('AppendDataExecV1', 'AtomicCreateTableAsSelectExec',
+               'AtomicReplaceTableAsSelectExec', 'ExecutedCommandExec', 'HashAggregateExec',
+               *delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(
+    not is_databricks173_or_later(),
+    reason="Explicit statistics-column layouts require DBR 17.3 or later")
+@pytest.mark.parametrize("stats_case,indexed_cols", [
+    pytest.param("flat", None, id="flat-default-indexed"),
+    pytest.param("flat", 1, id="flat-equal-width-indexed"),
+    pytest.param("flat", 0, id="flat-zero-indexed"),
+    pytest.param("nested", None, id="nested-default-indexed"),
+    pytest.param("nested", 3, id="nested-equal-width-indexed"),
+    pytest.param("mixed", None, id="nested-mixed-types"),
+    pytest.param("none", 0, id="no-indexed-columns"),
+])
+@pytest.mark.parametrize("operation", ["ctas", "rtas", "optimize"])
+def test_delta_db_native_write_explicit_stats_columns(
+        spark_tmp_table_factory, operation, stats_case, indexed_cols):
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf, {
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.rapids.sql.command.OptimizeTableCommand": "false",
+        "spark.rapids.sql.command.OptimizeTableCommandEdge": "false",
+        "spark.sql.adaptive.enabled": "false",
+    })
+    table = spark_tmp_table_factory.get()
+    stats_columns = {
+        "flat": "selected",
+        "nested": "nested.high,selected,nested.low",
+        "mixed": "nested,selected",
+        "none": None,
+    }[stats_case]
+    properties = [
+        "'delta.enableDeletionVectors' = 'false'",
+    ]
+    if stats_columns is not None:
+        properties.append(f"'delta.dataSkippingStatsColumns' = '{stats_columns}'")
+    column_mapping = stats_case in ("nested", "mixed")
+    if column_mapping:
+        properties.append("'delta.columnMapping.mode' = 'name'")
+    if indexed_cols is not None:
+        properties.append(f"'delta.dataSkippingNumIndexedCols' = '{indexed_cols}'")
+    property_sql = ", ".join(properties)
+    table_schema = (
+        "first BIGINT, selected BIGINT, "
+        "nested STRUCT<low: BIGINT, high: BIGINT, flag: BOOLEAN>")
+    nested_value = (
+        "named_struct("
+        "'low', IF(id % 4 = 0, CAST(NULL AS BIGINT), id + 2000L), "
+        "'high', id + 3000L, "
+        "'flag', IF(id % 5 = 0, CAST(NULL AS BOOLEAN), id % 2 = 0))")
+
+    def setup(spark):
+        if operation == "rtas":
+            mapping_sql = (
+                " TBLPROPERTIES ('delta.columnMapping.mode' = 'name')"
+                if column_mapping else "")
+            spark.sql(f"CREATE TABLE {table} ({table_schema}) USING DELTA{mapping_sql}").collect()
+        elif operation == "optimize":
+            spark.sql(
+                f"CREATE TABLE {table} ({table_schema}) USING DELTA "
+                f"TBLPROPERTIES ({property_sql})").collect()
+            for start in range(0, 60, 10):
+                spark.sql(
+                    f"INSERT INTO {table} "
+                    "SELECT id AS first, id + 1000L AS selected, "
+                    f"{nested_value} AS nested "
+                    f"FROM range({start}, {start + 10})").collect()
+
+    if operation != "ctas":
+        with_cpu_session(setup, conf=conf)
+
+    def write(spark):
+        if operation == "optimize":
+            return spark.sql(f"OPTIMIZE {table}").collect()
+        command = "CREATE TABLE" if operation == "ctas" else "REPLACE TABLE"
+        return spark.sql(
+            f"{command} {table} USING DELTA TBLPROPERTIES ({property_sql}) AS "
+            "SELECT /*+ COALESCE(1) */ id AS first, id + 1000L AS selected, "
+            f"{nested_value} AS nested "
+            "FROM range(60)").collect()
+
+    if operation == "optimize":
+        assert_rapids_delta_write(
+            write, conf=conf,
+            required_gpu_classes=["GpuDataWritingCommandExec", "GpuWriteFilesExec"],
+            require_same_plan=True,
+            forbidden_cpu_fallback_classes=["DataWritingCommandExec", "WriteFilesExec"])
+    else:
+        assert_db173_gpu_data_writing_command(
+            write, conf=conf, optimized_write=False,
+            expected_atomic_gpu_class=(
+                "GpuAtomicCreateTableAsSelectExec"
+                if operation == "ctas" else "GpuAtomicReplaceTableAsSelectExec"),
+            aqe_enabled=False)
+
+    def check(spark):
+        expected_stats = {}
+        if stats_case != "none":
+            expected_stats[("selected",)] = {
+                "bounds": (1000, 1059),
+                "null_count": 0,
+                "predicate": "selected >= 1000",
+                "count": 60,
+            }
+        if stats_case in ("nested", "mixed"):
+            expected_stats.update({
+                ("nested", "low"): {
+                    "bounds": (2001, 2059),
+                    "null_count": 15,
+                    "predicate": "nested.low >= 2001",
+                    "count": 45,
+                },
+                ("nested", "high"): {
+                    "bounds": (3000, 3059),
+                    "null_count": 0,
+                    "predicate": "nested.high >= 3000",
+                    "count": 60,
+                },
+            })
+        if stats_case == "mixed":
+            expected_stats[("nested", "flag")] = {
+                "bounds": None,
+                "null_count": 12,
+                "predicate": "nested.flag IS NULL",
+                "count": 12,
+            }
+        for expected in expected_stats.values():
+            assert spark.table(table).where(expected["predicate"]).count() == expected["count"]
+
+        commit = spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()
+        if operation == "optimize":
+            assert commit.operation == "OPTIMIZE"
+            assert int(commit.operationMetrics["numRemovedFiles"]) > 0
+        location = spark.sql(f"DESCRIBE DETAIL {table}").select("location").first()[0]
+        stats_rows = spark.read.json(
+            f"{location}/_delta_log/{commit.version:020d}.json") \
+            .where("add IS NOT NULL").select("add.stats").collect()
+        assert stats_rows, f"{operation} did not commit AddFile statistics"
+        stats = [json.loads(row.stats) for row in stats_rows]
+
+        metadata_rows = spark.read.json(f"{location}/_delta_log/*.json") \
+            .withColumn("log_file", f.input_file_name()) \
+            .where("metaData IS NOT NULL") \
+            .select("log_file", "metaData.schemaString").collect()
+        assert metadata_rows, f"{operation} did not commit Delta metadata"
+        metadata_schema = json.loads(max(metadata_rows, key=lambda row: row.log_file).schemaString)
+
+        def physical_path(logical_path):
+            fields = metadata_schema["fields"]
+            result = []
+            for name in logical_path:
+                field = next(field for field in fields if field["name"] == name)
+                result.append(
+                    field.get("metadata", {}).get("delta.columnMapping.physicalName", name))
+                field_type = field["type"]
+                fields = field_type["fields"] if isinstance(field_type, dict) else []
+            return tuple(result)
+
+        stats_paths = {
+            logical_path: physical_path(logical_path)
+            for logical_path in expected_stats
+        }
+        selected_name = physical_path(("selected",))[0]
+        nested_names = {
+            name: physical_path(("nested", name))[1]
+            for name in ("low", "high", "flag")
+        }
+        nested_name = physical_path(("nested",))[0]
+        expected_min_max_layout = {}
+        expected_null_count_layout = {}
+        if stats_case != "none":
+            expected_min_max_layout[selected_name] = None
+            expected_null_count_layout[selected_name] = None
+        if stats_case in ("nested", "mixed"):
+            expected_min_max_layout[nested_name] = {
+                nested_names["low"]: None,
+                nested_names["high"]: None,
+            }
+            expected_null_count_layout[nested_name] = dict(
+                expected_min_max_layout[nested_name])
+        if stats_case == "mixed":
+            expected_null_count_layout[nested_name][nested_names["flag"]] = None
+
+        def assert_layout(actual, expected):
+            assert list(actual) == list(expected), (
+                f"{operation} wrote an unexpected statistics layout: {actual}")
+            for name, children in expected.items():
+                if children is not None:
+                    assert_layout(actual[name], children)
+
+        def stat_value(file_stats, field, column_path):
+            value = file_stats[field]
+            for name in column_path:
+                value = value[name]
+            return value
+
+        for file_stats in stats:
+            assert file_stats["numRecords"] > 0
+            if stats_case == "none":
+                for field in ("minValues", "maxValues", "nullCount"):
+                    assert file_stats.get(field) is None
+            else:
+                assert_layout(file_stats["minValues"], expected_min_max_layout)
+                assert_layout(file_stats["maxValues"], expected_min_max_layout)
+                assert_layout(file_stats["nullCount"], expected_null_count_layout)
+        assert sum(file_stats["numRecords"] for file_stats in stats) == 60
+        for logical_path, expected in expected_stats.items():
+            stats_path = stats_paths[logical_path]
+            assert sum(
+                stat_value(file_stats, "nullCount", stats_path)
+                for file_stats in stats) == expected["null_count"]
+            if expected["bounds"] is not None:
+                expected_min, expected_max = expected["bounds"]
+                assert min(
+                    stat_value(file_stats, "minValues", stats_path)
+                    for file_stats in stats) == expected_min
+                assert max(
+                    stat_value(file_stats, "maxValues", stats_path)
+                    for file_stats in stats) == expected_max
+
+    with_cpu_session(check, conf=conf)
 
 
 def _assert_db173_gpu_atomic_control_command(
@@ -1035,7 +1396,10 @@ def _run_delta_db173_native_sql_ctas_rtas(
         if empty_input:
             assert_equal(cpu_state[0], [])
             assert_equal(cpu_state[2], [])
-        assert_delta_history_equal(conf, cpu_table, gpu_table)
+        # An empty GPU write may emit a valid zero-row Parquet file while DBR's CPU writer emits
+        # no data file, so the file count is only comparable when the input contains rows.
+        assert_delta_history_equal(conf, cpu_table, gpu_table,
+                                   ignore_metrics=("numFiles",) if empty_input else ())
 
     def check_delta_logs(spark):
         def location(table):
@@ -1410,11 +1774,56 @@ def test_delta_sql_insert_v1_write(spark_tmp_table_factory, spark_tmp_path, over
     assert [tuple(row) for row in gpu_rows] == sorted(expected)
 
 
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="DBR 17.3+ V1 fallback writes return INSERT row counts")
+@pytest.mark.parametrize("overwrite", [False, True], ids=["insert_into", "insert_overwrite"])
+@pytest.mark.parametrize("use_path", [False, True], ids=["catalog", "path"])
+@pytest.mark.parametrize("num_rows", [0, 3], ids=["empty", "three_rows"])
+def test_delta_db_sql_insert_result_row(spark_tmp_table_factory, spark_tmp_path, overwrite,
+                                        use_path, num_rows):
+    def target(suffix):
+        return f"delta.`{spark_tmp_path}/{suffix}`" if use_path else spark_tmp_table_factory.get()
+
+    cpu_table = target("CPU")
+    gpu_table = target("GPU")
+
+    def create_tables(spark):
+        for table in [cpu_table, gpu_table]:
+            spark.sql(f"CREATE TABLE {table} (id BIGINT, data STRING) USING DELTA")
+            spark.sql(f"INSERT INTO {table} VALUES (-1L, 'initial')")
+
+    def insert_rows(spark, table):
+        mode = "OVERWRITE" if overwrite else "INTO"
+        values = "VALUES (1L, 'a'), (2L, 'b'), (3L, 'c')"
+        if num_rows == 0:
+            values = f"SELECT * FROM {values} AS v(id, data) WHERE id < 0"
+        return spark.sql(f"INSERT {mode} {table} {values}").collect()
+
+    with_cpu_session(create_tables, conf=_delta_confs)
+    cpu_result = with_cpu_session(lambda spark: insert_rows(spark, cpu_table), conf=_delta_confs)
+    gpu_result = assert_rapids_delta_write(
+        lambda spark: insert_rows(spark, gpu_table), conf=_delta_confs, require_non_empty=True,
+        expected_command="GpuOverwriteByExpressionExecV1" if overwrite else "GpuAppendDataExecV1")
+    # DBR returns (num_affected_rows, num_inserted_rows) for V1 fallback Delta inserts.
+    if num_rows > 0:
+        assert [tuple(row) for row in cpu_result] == [(num_rows, num_rows)]
+    assert_equal(cpu_result, gpu_result)
+
+    def read_rows(spark, table):
+        return spark.sql(f"SELECT * FROM {table} ORDER BY id").collect()
+
+    cpu_rows = with_cpu_session(lambda spark: read_rows(spark, cpu_table), conf=_delta_confs)
+    gpu_rows = with_cpu_session(lambda spark: read_rows(spark, gpu_table), conf=_delta_confs)
+    assert_equal(cpu_rows, gpu_rows)
+
+
 @allow_non_gpu("OverwriteByExpressionExecV1", "DataWritingCommandExec", "WriteFilesExec",
                *delta_meta_allow, delta_write_fallback_allow)
 @delta_lake
 @ignore_order(local=True)
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 V2 writer option validation")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 V2 writer option validation")
 @pytest.mark.parametrize("option_name, error", [
     ("replaceUsing", "replaceUsing requires targetAlias"),
     ("replaceOn", "Expected a Project node"),
@@ -1822,7 +2231,8 @@ def test_delta_insert_by_name_schema_evolution_disabled(spark_tmp_path):
 @ignore_order(local=True)
 @pytest.mark.skipif(is_before_spark_340() and not is_databricks_runtime(), reason="Schema evolution fixed in later releases")
 @pytest.mark.parametrize("enable_deletion_vectors", deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+                            enabled_xfail_reason=None if is_databricks173_or_later() else
+                            'https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
 def test_delta_overwrite_schema_evolution_arrays(spark_tmp_path, enable_deletion_vectors):
     data_path = spark_tmp_path + "/DELTA_DATA"
     src_path = data_path + "/SRC"
@@ -1879,10 +2289,7 @@ def test_delta_overwrite_dynamic_missing_clauses(spark_tmp_table_factory, spark_
 # tracked by issue #11169. Older shims resolve the same SQL through V2
 # OverwriteByExpressionExecV1 and can be intercepted by GpuOverwriteByExpressionExecV1.
 @pytest.mark.xfail(is_databricks173_or_later(), reason="https://github.com/NVIDIA/spark-rapids/issues/11169")
-@pytest.mark.parametrize("mode", [
-    "STATIC",
-    pytest.param("DYNAMIC", marks=pytest.mark.xfail(condition=is_databricks_runtime(), reason="https://github.com/NVIDIA/spark-rapids/issues/9543"))
-], ids=idfn)
+@pytest.mark.parametrize("mode", ["STATIC", "DYNAMIC"], ids=idfn)
 @pytest.mark.parametrize("clause", ["PARTITION (id, p = 2)", "PARTITION (p = 2, id)", "PARTITION (p = 2)"])
 def test_delta_overwrite_mixed_clause(spark_tmp_table_factory, spark_tmp_path, mode, clause):
     data_path = spark_tmp_path + "/DELTA_DATA"
@@ -2347,6 +2754,34 @@ def test_delta_write_identity_columns_sql(spark_tmp_path):
 @allow_non_gpu("CreateTableExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
+@pytest.mark.skipif(not is_databricks_runtime(),
+                    reason="Delta Lake identity columns for SQL are currently only supported on Databricks")
+def test_delta_write_identity_columns_column_mapping_sql(spark_tmp_path):
+    """
+    With column mapping the high water mark of an identity column is tracked by physical column
+    name; the second append starts from the high water mark of the first.
+    """
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    def create_data(spark, path):
+        spark.sql("CREATE TABLE delta.`{}` (x BIGINT, id BIGINT GENERATED ALWAYS AS IDENTITY "
+                  "(START WITH 10 INCREMENT BY 3)) USING DELTA "
+                  "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')".format(path))
+        spark.range(2048).selectExpr("id * id AS x").write.format("delta").mode("append").save(path)
+    # Column mapping assigns random physical names, so the Delta logs differ between runs by
+    # design; compare only the table contents, including the second append.
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        create_data, lambda spark, path: spark.read.format("delta").load(path), data_path,
+        conf=delta_writes_enabled_conf)
+    def append_data(spark, path):
+        spark.range(2048).selectExpr("id + 10 as x").write.format("delta").mode("append").save(path)
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        append_data, lambda spark, path: spark.read.format("delta").load(path), data_path,
+        conf=delta_writes_enabled_conf)
+
+
+@allow_non_gpu("CreateTableExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
 @pytest.mark.skipif(is_databricks_runtime(), reason="IdentityGenerator is missing in Databricks python API")
 @pytest.mark.skipif(not is_databricks_runtime() and is_before_spark_350(),
                     reason="Delta Lake identity columns for Dataframe are currently only supported on Apache Spark 3.5+")
@@ -2694,6 +3129,45 @@ def test_delta_write_partial_overwrite_replace_where(spark_tmp_path):
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
+def test_delta_replace_where_rejects_out_of_partition_rows(spark_tmp_path):
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.replaceWhere.dataColumns.enabled": "false"})
+
+    def create_tables(spark):
+        for suffix in ["CPU", "GPU"]:
+            (spark.range(2).selectExpr("id", "id % 2 AS p").write.format("delta")
+             .partitionBy("p").save(f"{spark_tmp_path}/{suffix}"))
+
+    with_cpu_session(create_tables, conf=conf)
+
+    def overwrite(spark, path):
+        with pytest.raises(AnalysisException, match="p=1") as error:
+            (spark.range(2, 4).selectExpr("id", "id % 2 AS p").write.format("delta")
+             .mode("overwrite").option("replaceWhere", "p = 0").save(path))
+        assert "p = 0" in str(error.value)
+        # Older PySpark versions expose the Delta error through the message only.
+        get_condition = (getattr(error.value, "getCondition", None) or
+                         getattr(error.value, "getErrorClass", None))
+        if get_condition:
+            assert get_condition() == "DELTA_REPLACE_WHERE_MISMATCH"
+
+    with_cpu_session(lambda spark: overwrite(spark, f"{spark_tmp_path}/CPU"), conf=conf)
+    assert_rapids_delta_write(lambda spark: overwrite(spark, f"{spark_tmp_path}/GPU"),
+                              conf=conf, required_gpu_classes=["GpuRapidsDeltaWriteExec"],
+                              require_non_empty=True)
+
+    def check_snapshots(spark):
+        for suffix in ["CPU", "GPU"]:
+            path = f"{spark_tmp_path}/{suffix}"
+            assert read_delta_path(spark, path).orderBy("id").collect() == [(0, 0), (1, 1)]
+            history = spark.sql(f"DESCRIBE HISTORY delta.`{path}`").select("version").collect()
+            assert history == [(0,)]
+
+    with_cpu_session(check_snapshots, conf=conf)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
 @ignore_order
 @pytest.mark.skipif(not is_oss_delta_lake_42_or_43(), reason="Requires Delta 4.2+ CDF writes")
 @pytest.mark.parametrize("operation", ["add_only", "remove_only"])
@@ -2785,6 +3259,125 @@ def test_delta_target_alias_fallback(spark_tmp_path):
     with_cpu_session(setup_tables, conf=_delta_confs)
     assert_gpu_fallback_write(
         overwrite, read_delta_path, data_path, delta_write_fallback_check, conf=_delta_confs)
+
+
+@allow_non_gpu(*delta_meta_allow)
+# Databricks keeps the partitioned data write on the CPU. As in
+# test_delta_replace_where_save_as_table_preserves_unmatched_rows, only the GPU atomic replace is
+# required there.
+@allow_non_gpu_conditional(is_databricks_runtime(), 'DataWritingCommandExec', 'WriteFilesExec')
+@delta_lake
+@ignore_order
+@delta_rtas_truncate_skip
+@pytest.mark.parametrize("mode", ["dynamic", "static"])
+@pytest.mark.parametrize("by_path", [True, False], ids=["path", "table_name"])
+@pytest.mark.parametrize("create_with_sql", [True, False], ids=["sql_create", "df_create"])
+def test_delta_save_as_table_partition_overwrite_mode_option(
+        spark_tmp_path, spark_tmp_table_factory, by_path, create_with_sql, mode):
+    # The writer option decides what a V1 saveAsTable overwrite replaces: only the partitions in the
+    # new data ("dynamic") or the whole table ("static"). The session conf is set to the opposite
+    # value, so ignoring the option in either mode changes the result.
+    # Without the #16647 override (#16868) the GPU replaces the whole table in dynamic mode, so the
+    # CPU/GPU comparison fails first. The row-set assertion catches a different case: CPU and GPU
+    # both wrong in the same way. The command is GpuAtomicReplaceTableAsSelectExec with or without
+    # the override, so that check only confirms the GPU route.
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    table_names = {"CPU": spark_tmp_table_factory.get(), "GPU": spark_tmp_table_factory.get()}
+
+    def setup_tables(spark):
+        source = spark.createDataFrame([(1, 1), (2, 2), (3, 3), (4, None)], "id LONG, p INT")
+        for name, table in table_names.items():
+            ident = "delta.`{}/{}`".format(data_path, name) if by_path else table
+            if create_with_sql:
+                spark.sql("CREATE TABLE {} (id LONG, p INT) USING delta PARTITIONED BY (p)"
+                          .format(ident))
+                source.write.format("delta").mode("append").saveAsTable(ident)
+            else:
+                source.write.format("delta").partitionBy("p").saveAsTable(ident)
+
+    def table_ident(path):
+        return "delta.`{}`".format(path) if by_path else table_names[path.rsplit("/", 1)[1]]
+
+    def overwrite(spark, path):
+        replacement = spark.createDataFrame([(10, 1), (11, 4), (12, None)], "id LONG, p INT")
+        (replacement.write.format("delta").mode("overwrite").partitionBy("p")
+         .option("partitionOverwriteMode", mode).saveAsTable(table_ident(path)))
+
+    def read_table(spark, path):
+        return spark.read.table(table_ident(path))
+
+    write_confs = copy_and_update(
+        _delta_confs,
+        {"spark.sql.sources.partitionOverwriteMode": "static" if mode == "dynamic" else "dynamic"})
+    with_cpu_session(setup_tables, conf=_delta_confs)
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        overwrite, read_table, data_path, conf=write_confs,
+        expected_command="GpuAtomicReplaceTableAsSelectExec",
+        required_gpu_classes=[] if is_databricks_runtime() else None)
+    # CPU/GPU parity is asserted above; also pin the rows. Dynamic keeps the untouched partitions
+    # 2 and 3, static replaces the whole table.
+    replaced = {(10, 1), (11, 4), (12, None)}
+    expected = replaced | {(2, 2), (3, 3)} if mode == "dynamic" else replaced
+    rows = with_cpu_session(
+        lambda spark: {tuple(r) for r in read_table(spark, data_path + "/GPU").collect()},
+        conf=_delta_confs)
+    assert rows == expected
+
+
+@allow_non_gpu(*delta_meta_allow)
+# Databricks keeps the partitioned data write on the CPU. As in
+# test_delta_replace_where_save_as_table_preserves_unmatched_rows, only the GPU atomic replace is
+# required there.
+@allow_non_gpu_conditional(is_databricks_runtime(), 'DataWritingCommandExec', 'WriteFilesExec')
+@delta_lake
+@ignore_order
+@delta_rtas_truncate_skip
+@pytest.mark.parametrize("replace_kind", [
+    "write_to_create_or_replace", "write_to_replace", "replace_table_as_select",
+    "create_or_replace_table_as_select"])
+def test_delta_table_replace_ignores_dynamic_partition_overwrite(
+        spark_tmp_path, spark_tmp_table_factory, replace_kind):
+    # On Delta 4.3 a table replace must replace the whole table even when the session conf is
+    # DYNAMIC; only an overwrite of the data may be dynamic (#16868).
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    table_names = {"CPU": spark_tmp_table_factory.get(), "GPU": spark_tmp_table_factory.get()}
+    confs = copy_and_update(_delta_confs, {"spark.sql.sources.partitionOverwriteMode": "DYNAMIC"})
+
+    def setup_tables(spark):
+        source = spark.createDataFrame([(1, 1), (2, 2), (3, 3), (4, None)], "id LONG, p INT")
+        for table in table_names.values():
+            spark.sql("CREATE TABLE {} (id LONG, p INT) USING delta PARTITIONED BY (p)".format(table))
+            source.write.format("delta").mode("append").saveAsTable(table)
+
+    def replace(spark, path):
+        table = table_names[path.rsplit("/", 1)[1]]
+        replacement = spark.createDataFrame([(10, 1), (11, 4), (12, None)], "id LONG, p INT")
+        if replace_kind.startswith("write_to"):
+            writer = replacement.writeTo(table).using("delta").partitionedBy("p")
+            writer.createOrReplace() if replace_kind == "write_to_create_or_replace" \
+                else writer.replace()
+        else:
+            view = spark_tmp_table_factory.get()
+            replacement.createOrReplaceTempView(view)
+            statement = "CREATE OR REPLACE" if replace_kind.startswith("create") else "REPLACE"
+            spark.sql("{} TABLE {} USING delta PARTITIONED BY (p) AS SELECT * FROM {}"
+                      .format(statement, table, view))
+
+    def read_table(spark, path):
+        return spark.read.table(table_names[path.rsplit("/", 1)[1]])
+
+    with_cpu_session(setup_tables, conf=_delta_confs)
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        replace, read_table, data_path, conf=confs,
+        expected_command="GpuAtomicReplaceTableAsSelectExec",
+        required_gpu_classes=[] if is_databricks_runtime() else None)
+    rows = with_cpu_session(
+        lambda spark: {tuple(r) for r in read_table(spark, data_path + "/GPU").collect()},
+        conf=_delta_confs)
+    if is_supported_oss_delta_lake_43():
+        # Older Delta (seen on 2.3.0) also lets the session conf make a replace dynamic on the CPU,
+        # so only CPU/GPU parity above is asserted there.
+        assert rows == {(10, 1), (11, 4), (12, None)}
 
 
 @allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow)
@@ -3131,7 +3724,7 @@ def _dpo_normalization_test(spark_tmp_path, case_name, spellings, confs, expecte
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DPO partition value normalization is available in Delta 4.3")
 @pytest.mark.parametrize("case_name, spelling, tz", _dpo_normalization_params())
 def test_delta_dpo_partition_value_normalization(spark_tmp_path, case_name, spelling, tz):
@@ -3144,7 +3737,7 @@ def test_delta_dpo_partition_value_normalization(spark_tmp_path, case_name, spel
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DPO partition value normalization is available in Delta 4.3")
 @pytest.mark.parametrize("entry_point", ["session_conf", "insert_into", "save_as_table"])
 def test_delta_dpo_partition_value_normalization_entry_points(spark_tmp_path, entry_point):
@@ -3158,7 +3751,7 @@ def test_delta_dpo_partition_value_normalization_entry_points(spark_tmp_path, en
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DPO partition value normalization is available in Delta 4.3")
 def test_delta_dpo_partition_value_normalization_renamed_column(spark_tmp_path):
     confs = copy_and_update(_delta_confs, {"spark.sql.session.timeZone": "America/Los_Angeles"})
@@ -3169,7 +3762,7 @@ def test_delta_dpo_partition_value_normalization_renamed_column(spark_tmp_path):
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DPO partition value normalization is available in Delta 4.3")
 def test_delta_dpo_partition_value_normalization_disabled(spark_tmp_path):
     # With parsing disabled Delta compares raw strings. Every stored non-null string is respelled,
@@ -3184,7 +3777,7 @@ def test_delta_dpo_partition_value_normalization_disabled(spark_tmp_path):
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DPO partition value normalization is available in Delta 4.3")
 def test_delta_dpo_empty_replacement(spark_tmp_path):
     confs = copy_and_update(_delta_confs, {"spark.sql.session.timeZone": "UTC"})
@@ -3235,7 +3828,7 @@ def _unparseable_overwrite(spark, path, replacement):
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DPO partition value normalization is available in Delta 4.3")
 def test_delta_dpo_unparseable_partition_value_falls_back_to_strings(spark_tmp_path):
     confs = copy_and_update(_delta_confs, {
@@ -3265,7 +3858,7 @@ def test_delta_dpo_unparseable_partition_value_falls_back_to_strings(spark_tmp_p
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DPO partition value normalization is available in Delta 4.3")
 def test_delta_dpo_unparseable_partition_value_fails_when_configured(spark_tmp_path):
     confs = copy_and_update(_delta_confs, {
@@ -3302,7 +3895,7 @@ def test_delta_dpo_unparseable_partition_value_fails_when_configured(spark_tmp_p
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order(local=True)
-@pytest.mark.skipif(not is_oss_delta_lake_43(),
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
                     reason="DPO partition value normalization is available in Delta 4.3")
 @pytest.mark.parametrize("timestamp_spelling", ["session_local", "utc_trimmed"])
 def test_delta_dpo_sql_insert_overwrite_multiple_partition_columns(spark_tmp_path,
@@ -3344,6 +3937,28 @@ column_mappings = ["name"]
 if is_spark_340_or_later() or is_databricks_runtime():
     column_mappings.append("id")
 
+
+@delta_lake
+def test_delta_optimized_write_partition_key_case_insensitive():
+    def assert_partitioning(spark):
+        jvm = spark.sparkContext._jvm
+        output = spark.range(1).selectExpr("id AS lower_partition_key") \
+            ._jdf.queryExecution().executedPlan().output()
+        requested = jvm.org.apache.spark.api.python.PythonUtils \
+            .toSeq(["LOWER_PARTITION_KEY"])
+        partitioning = jvm.org.apache.spark.sql.rapids.delta.DeltaShufflePartitionsUtil \
+            .partitioningForRebalance(output, requested, 4)
+
+        assert partitioning.getClass().getSimpleName() == "HashPartitioning"
+        assert partitioning.numPartitions() == 4
+        keys = partitioning.expressions()
+        assert keys.size() == 1
+        assert keys.apply(0).exprId() == output.apply(0).exprId(), \
+            "Case-insensitive lookup did not select the output partition attribute"
+
+    with_gpu_session(assert_partitioning)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
@@ -3383,13 +3998,14 @@ def test_delta_write_column_name_mapping(spark_tmp_path, mapping, optimized_writ
 # Hash aggregate can be used in a metadata query for compaction which completely falls back
 compaction_allow = "HashAggregateExec"
 if is_databricks_runtime():
-    # The native OPTIMIZE command stays on CPU while its nested write runs on GPU.
+    # Native OPTIMIZE stays on CPU; capture also includes the preceding append.
     compaction_allow += ",ExecutedCommandExec"
 @allow_non_gpu(compaction_allow, *delta_meta_allow)
 @delta_lake
 @ignore_order
 @pytest.mark.parametrize("enable_deletion_vectors", deletion_vector_values_with_xfail_reasons(
-                            enabled_xfail_reason='https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
+                            enabled_xfail_reason=None if is_databricks173_or_later() else
+                            'https://github.com/NVIDIA/spark-rapids/issues/12042'), ids=idfn)
 def test_delta_compaction(spark_tmp_path, enable_deletion_vectors):
     from delta.tables import DeltaTable
     def do_write(spark,  path):
@@ -3397,7 +4013,9 @@ def test_delta_compaction(spark_tmp_path, enable_deletion_vectors):
         DeltaTable.forPath(spark, path).optimize().executeCompaction()
     data_path = spark_tmp_path + "/DELTA_DATA"
     with_cpu_session(
-        lambda spark: _create_cpu_gpu_tables(spark, data_path, "id bigint"), conf=_delta_confs)
+        lambda spark: _create_cpu_gpu_tables(
+            spark, data_path, "id bigint", enable_deletion_vectors=enable_deletion_vectors),
+        conf=_delta_confs)
     assert_gpu_and_cpu_writes_are_equal_collect(
         do_write,
         lambda spark, path: spark.read.format("delta").load(path),
@@ -3409,7 +4027,7 @@ def test_delta_compaction(spark_tmp_path, enable_deletion_vectors):
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec", "EmptyRelationExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
 @pytest.mark.parametrize("option_name,matching_condition", [
     ("replaceOn", "target.id = source.id"),
     ("replaceOn", "target.id <=> source.id"),
@@ -3469,7 +4087,7 @@ def test_delta_selective_replace_save(spark_tmp_path, option_name, matching_cond
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 atomic replacement classification")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 atomic replacement classification")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 def test_delta_selective_replace_overrides_session_dynamic_overwrite(spark_tmp_path, option_name):
     data_path = spark_tmp_path + "/SELECTIVE_REPLACE_SESSION_DPO"
@@ -3509,7 +4127,7 @@ def test_delta_selective_replace_overrides_session_dynamic_overwrite(spark_tmp_p
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec", "BroadcastHashJoinExec", "BroadcastExchangeExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 selective replacement DVs")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 selective replacement DVs")
 @pytest.mark.parametrize("option_name,matching_condition", [
     ("replaceOn", "target.id = source.id"),
     ("replaceOn", "target.id <=> source.id"),
@@ -3592,7 +4210,7 @@ def test_delta_selective_replace_existing_dvs(spark_tmp_path, option_name, match
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec", "BroadcastHashJoinExec", "BroadcastExchangeExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 @pytest.mark.parametrize("source_format", ["delta", "parquet"])
 @pytest.mark.parametrize("materialize", ["auto", "all"])
@@ -3664,7 +4282,7 @@ def test_delta_selective_replace_file_source_composite_keys(
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 scoped DELETE validation")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 scoped DELETE validation")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 def test_delta_selective_replace_preserves_subquery_validation(spark_tmp_path, option_name):
     data_path = spark_tmp_path + "/SELECTIVE_REPLACE_SUBQUERY_SCOPE"
@@ -3714,7 +4332,7 @@ def test_delta_selective_replace_preserves_subquery_validation(spark_tmp_path, o
 
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec")
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 materialized replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 materialized replacement")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 @pytest.mark.parametrize("aqe_enabled", [False, True])
 def test_delta_selective_replace_materialized_shuffle_error_is_atomic(
@@ -3771,7 +4389,7 @@ def test_delta_selective_replace_materialized_shuffle_error_is_atomic(
                "BroadcastHashJoinExec", "BroadcastExchangeExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 command fallback")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 command fallback")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 def test_delta_selective_replace_command_fallback(spark_tmp_path, spark_tmp_table_factory, option_name):
     data_path = spark_tmp_path + "/SELECTIVE_REPLACE_COMMAND_FALLBACK"
@@ -3811,7 +4429,7 @@ def test_delta_selective_replace_command_fallback(spark_tmp_path, spark_tmp_tabl
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec", "BroadcastHashJoinExec", "BroadcastExchangeExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 internal DELETE fallback")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 internal DELETE fallback")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 @pytest.mark.parametrize("enable_deletion_vectors", [False, True])
 def test_delta_selective_replace_matching_fallback(spark_tmp_path, spark_tmp_table_factory,
@@ -3888,7 +4506,7 @@ def _selective_replace_matching_classes(option_name, condition, empty_source=Fal
                "BroadcastHashJoinExec", "BroadcastExchangeExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
 @pytest.mark.parametrize("option_name,matching_condition", [
     ("replaceOn", "target.id = source.id"), ("replaceOn", "target.id = 1"),
     ("replaceOn", "true"), ("replaceOn", "target.id IN (SELECT 1)"),
@@ -3944,7 +4562,7 @@ def test_delta_selective_replace_table_apis(spark_tmp_path, spark_tmp_table_fact
 
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec")
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
 @pytest.mark.parametrize("options,error", [
     ({"replaceUsing": ""}, "must not contain empty column names"),
     ({"replaceUsing": "id,"}, "must not contain empty column names"),
@@ -3978,7 +4596,7 @@ def test_delta_selective_replace_errors(spark_tmp_path, options, error):
 
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec")
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 def test_delta_selective_replace_constraint_violation(spark_tmp_path, option_name):
     data_path = spark_tmp_path + "/SELECTIVE_REPLACE_CONSTRAINT"
@@ -4006,7 +4624,7 @@ def test_delta_selective_replace_constraint_violation(spark_tmp_path, option_nam
 
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec")
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
 def test_delta_selective_replace_using_misaligned_insert(spark_tmp_path, spark_tmp_table_factory):
     table = spark_tmp_table_factory.get()
     data_path = spark_tmp_path + "/SELECTIVE_REPLACE_MISALIGNED"
@@ -4029,7 +4647,7 @@ def test_delta_selective_replace_using_misaligned_insert(spark_tmp_path, spark_t
 @allow_non_gpu(*delta_meta_allow, "RDDScanExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 selective replacement")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 def test_delta_selective_replace_preserves_clustering(spark_tmp_path, option_name):
     data_path = spark_tmp_path + "/SELECTIVE_REPLACE_CLUSTERING"
@@ -4070,7 +4688,7 @@ def test_delta_selective_replace_preserves_clustering(spark_tmp_path, option_nam
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 target alias resolution")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 target alias resolution")
 @pytest.mark.parametrize("data_columns_enabled", [False, True])
 def test_delta_selective_replace_where_alias(spark_tmp_path, data_columns_enabled):
     data_path = spark_tmp_path + "/REPLACE_WHERE_ALIAS"
@@ -4094,7 +4712,7 @@ def test_delta_selective_replace_where_alias(spark_tmp_path, data_columns_enable
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 writer feature gates")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 writer feature gates")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 @pytest.mark.parametrize("api", ["save", "v2_overwrite", "v2_append", "v2_dpo"])
 def test_delta_selective_replace_disabled_option(spark_tmp_path, option_name, api):
@@ -4130,7 +4748,7 @@ def test_delta_selective_replace_disabled_option(spark_tmp_path, option_name, ap
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 write origin parity")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 write origin parity")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 @pytest.mark.parametrize("api", ["v2_overwrite", "sql_overwrite"])
 def test_delta_selective_replace_plain_writer_rejected(
@@ -4164,7 +4782,7 @@ def test_delta_selective_replace_plain_writer_rejected(
 @allow_non_gpu(*delta_meta_allow, "CollectLimitExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 V2 replaceOn parity")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 V2 replaceOn parity")
 def test_delta_selective_replace_v2_constant_on(spark_tmp_path):
     data_path = spark_tmp_path + "/V2_CONSTANT_ON"
     def setup_tables(spark):
@@ -4181,7 +4799,7 @@ def test_delta_selective_replace_v2_constant_on(spark_tmp_path):
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 append ignores replacement")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 append ignores replacement")
 @pytest.mark.parametrize("api", ["v2_append", "insert_into"])
 def test_delta_selective_replace_plain_append(spark_tmp_path, api):
     data_path = spark_tmp_path + "/PLAIN_APPEND"
@@ -4201,7 +4819,7 @@ def test_delta_selective_replace_plain_append(spark_tmp_path, api):
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 validation order")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 validation order")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 def test_delta_selective_replace_ignore_invalid_options(spark_tmp_path, option_name):
     path = spark_tmp_path + "/IGNORE_REPLACEMENT"
@@ -4219,7 +4837,7 @@ def test_delta_selective_replace_ignore_invalid_options(spark_tmp_path, option_n
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 validation precedence")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 validation precedence")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 @pytest.mark.parametrize("mode,error", [("errorifexists", "DELTA_PATH_EXISTS"),
                                        ("overwrite", "schema mismatch")])
@@ -4237,7 +4855,7 @@ def test_delta_selective_replace_validation_precedence(spark_tmp_path, option_na
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 V2 option validation")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 V2 option validation")
 @pytest.mark.parametrize("option_name", ["replaceOn", "replaceUsing"])
 def test_delta_selective_replace_v2_rejected(spark_tmp_path, spark_tmp_table_factory, option_name):
     table = spark_tmp_table_factory.get()
@@ -4260,7 +4878,7 @@ def test_delta_selective_replace_v2_rejected(spark_tmp_path, spark_tmp_table_fac
                "BroadcastExchangeExec", "BroadcastHashJoinExec")
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_oss_delta_lake_43(), reason="Delta 4.3 replaceOn expression resolution")
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(), reason="Delta 4.3 replaceOn expression resolution")
 @pytest.mark.parametrize("condition", [
     "target.id IN (SELECT 1)", "target.id = 1", "true", "false",
     "CAST(NULL AS BOOLEAN)", "source.id = 3",
@@ -4424,3 +5042,987 @@ def test_delta_db173_dml_aqe_gpu_stub(
     metric = "numTargetRowsUpdated" if operation == "merge" else "numUpdatedRows"
     for path in (cpu_path, gpu_path):
         assert int(get_last_operation_metrics(path)[metric]) == changed_rows
+
+
+def _data_page_types(spark, table):
+    """Names of the Parquet data page classes (DataPageV1/DataPageV2) read from the page headers
+    of every data file in the table."""
+    jvm = spark.sparkContext._jvm
+    conf = spark.sparkContext._jsc.hadoopConfiguration()
+    files = spark.table(table).inputFiles()
+    assert files
+    page_types = set()
+    for file in files:
+        reader = jvm.org.apache.parquet.hadoop.ParquetFileReader.open(
+            conf, jvm.org.apache.hadoop.fs.Path(jvm.java.net.URI(file)))
+        try:
+            columns = reader.getFooter().getFileMetaData().getSchema().getColumns()
+            row_group = reader.readNextRowGroup()
+            while row_group is not None:
+                for column in columns:
+                    page_reader = row_group.getPageReader(column)
+                    page = page_reader.readPage()
+                    while page is not None:
+                        page_types.add(page.getClass().getSimpleName())
+                        page = page_reader.readPage()
+                row_group = reader.readNextRowGroup()
+        finally:
+            reader.close()
+    return page_types
+
+
+@contextmanager
+def _hadoop_writer_version(spark, enabled):
+    """Requests Parquet v2 through the live Hadoop configuration while `enabled`. Spark before 4.2
+    drops Delta's own write option, so this is what makes a CPU write really produce DataPageV2
+    there, whichever of the Delta settings asked for it."""
+    hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
+    previous = hadoop_conf.get("parquet.writer.version")
+    if enabled:
+        hadoop_conf.set("parquet.writer.version", "v2")
+    try:
+        yield
+    finally:
+        if previous is None:
+            hadoop_conf.unset("parquet.writer.version")
+        else:
+            hadoop_conf.set("parquet.writer.version", previous)
+
+
+def _wrote_on_gpu(func, conf):
+    """Runs `func` in a GPU session and returns whether a GPU Delta write was executed."""
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCapture()
+    try:
+        with_gpu_session(func, conf=conf)
+        plans = callback.getResultsWithTimeout(10000)
+        # The CPU RapidsDeltaWriteExec matches a looser name, so a fallback would look like a
+        # GPU write.
+        return any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans)
+    finally:
+        callback.endCapture()
+
+
+_parquet_format_version_fallback = {
+    "append": "AppendDataExecV1",
+    "ctas": "AtomicCreateTableAsSelectExec",
+    "rtas": "AtomicReplaceTableAsSelectExec"
+}
+
+# CREATE OR REPLACE TABLE ... AS SELECT on an existing table also stages an overwrite.
+_parquet_format_version_allow = ["AppendDataExecV1", "AtomicCreateTableAsSelectExec",
+                                 "AtomicReplaceTableAsSelectExec", "OverwriteByExpressionExecV1",
+                                 "ExecutedCommandExec", *delta_meta_allow]
+
+_parquet_format_version_query = "SELECT id, CAST(id AS STRING) AS s FROM range(64)"
+
+
+def _parquet_format_version_writer(base_table, write_mode, version, v2_pages=False):
+    """Returns a function writing the test data into a table. `version` is the value of
+    delta.parquet.format.version, or None to leave the property unset. With `v2_pages` the CPU
+    is also asked for DataPageV2 through the Hadoop configuration."""
+    property_sql = (f"TBLPROPERTIES ('delta.parquet.format.version' = '{version}')"
+                    if version is not None else "")
+    if write_mode == "append":
+        def create_tables(spark):
+            for suffix in ("cpu", "gpu"):
+                spark.sql(f"CREATE TABLE {base_table}_{suffix} (id BIGINT, s STRING) "
+                          f"USING DELTA {property_sql}")
+        with_cpu_session(create_tables, conf=delta_writes_enabled_conf)
+
+    def write_table(spark, table):
+        with _hadoop_writer_version(spark, v2_pages):
+            if write_mode == "append":
+                spark.sql(f"INSERT INTO {table} {_parquet_format_version_query}")
+            else:
+                command = "CREATE TABLE" if write_mode == "ctas" else "CREATE OR REPLACE TABLE"
+                spark.sql(f"{command} {table} USING DELTA {property_sql} "
+                          f"AS {_parquet_format_version_query}")
+    return write_table
+
+
+def _page_types_and_rows(base_table, conf):
+    """Page types of the CPU and GPU written tables, after checking they hold the same rows."""
+    def read(spark, table):
+        return spark.table(table).orderBy("id").collect()
+    assert_equal(
+        with_cpu_session(lambda spark: read(spark, f"{base_table}_cpu"), conf=conf),
+        with_cpu_session(lambda spark: read(spark, f"{base_table}_gpu"), conf=conf))
+    return tuple(
+        with_cpu_session(lambda spark: _data_page_types(spark, f"{base_table}_{suffix}"),
+                         conf=conf) for suffix in ("cpu", "gpu"))
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("write_mode", ["append", "ctas", "rtas"])
+@pytest.mark.parametrize("version", ["2.12.0", "2.99.1"])
+def test_delta_43_parquet_format_version_v2_fallback(spark_tmp_table_factory, write_mode, version):
+    """The GPU writer only emits DataPageV1, so a DataPageV2 request must run on the CPU and
+    produce DataPageV2 pages."""
+    base_table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    assert_gpu_fallback_write_sql(
+        _parquet_format_version_writer(base_table, write_mode, version, v2_pages=True),
+        lambda spark, table: spark.table(table).orderBy("id"), base_table,
+        [_parquet_format_version_fallback[write_mode]], conf=conf)
+    cpu_pages, gpu_pages = _page_types_and_rows(base_table, conf)
+    assert cpu_pages == gpu_pages == {"DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("write_mode", ["append", "ctas", "rtas"])
+@pytest.mark.parametrize("version", ["1.0.0", None, "2.5.0"], ids=["v1", "absent", "resolves_to_v1"])
+def test_delta_43_parquet_format_version_v1_on_gpu(spark_tmp_table_factory, write_mode, version):
+    """Default and explicit v1 tables, and versions Delta 4.3 resolves down to v1, are still
+    written by the GPU, as DataPageV1."""
+    base_table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    write_table = _parquet_format_version_writer(base_table, write_mode, version)
+    assert_rapids_delta_write(
+        lambda spark: write_table(spark, f"{base_table}_gpu"), conf,
+        require_non_empty=True, forbidden_cpu_fallback_classes=[
+            _parquet_format_version_fallback[write_mode]])
+    with_cpu_session(lambda spark: write_table(spark, f"{base_table}_cpu"), conf=conf)
+    cpu_pages, gpu_pages = _page_types_and_rows(base_table, conf)
+    assert gpu_pages == {"DataPageV1"}
+    assert cpu_pages == {"DataPageV1"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+def test_delta_43_parquet_writer_version_conf_fallback(spark_tmp_table_factory):
+    """Without a table property Delta falls back to the parquet.writer.version session conf."""
+    base_table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf,
+                           {"parquet.writer.version": "v2"})
+    write_table = _parquet_format_version_writer(base_table, "append", None, v2_pages=True)
+    assert_gpu_fallback_write_sql(
+        write_table, lambda spark, table: spark.table(table).orderBy("id"), base_table,
+        ["AppendDataExecV1"], conf=conf)
+    cpu_pages, gpu_pages = _page_types_and_rows(base_table, conf)
+    assert cpu_pages == gpu_pages == {"DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("spelling", [
+    ("TBLPROPERTIES ('delta.parquet.format.version' = '{v}')", {}),
+    ("TBLPROPERTIES ('Delta.Parquet.Format.Version' = '{v}')", {}),
+    ("", {"spark.databricks.delta.properties.defaults.parquet.format.version": "{v}"}),
+], ids=["canonical_key", "mixed_case_key", "session_default"])
+@pytest.mark.parametrize("write_mode", ["ctas", "rtas"])
+@pytest.mark.parametrize("version", ["1.0.0", "2.12.0"], ids=["v1_gpu", "v2_cpu"])
+def test_delta_43_parquet_format_version_new_table_spellings(
+        spark_tmp_table_factory, spelling, write_mode, version):
+    """A version set with a differently cased key, or only through Delta's table property
+    default, still applies to the table a CTAS or RTAS creates."""
+    properties, extra_conf = spelling
+    table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf,
+                           {k: v.format(v=version) for k, v in extra_conf.items()})
+    command = "CREATE TABLE" if write_mode == "ctas" else "CREATE OR REPLACE TABLE"
+
+    def write(spark):
+        with _hadoop_writer_version(spark, version == "2.12.0"):
+            spark.sql(f"{command} {table} USING DELTA {properties.format(v=version)} "
+                      f"AS {_parquet_format_version_query}").collect()
+    assert _wrote_on_gpu(write, conf) == (version == "1.0.0")
+    assert with_cpu_session(lambda spark: _data_page_types(spark, table), conf=conf) == \
+        {"DataPageV1" if version == "1.0.0" else "DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+@pytest.mark.parametrize("version", ["1.0.0", "2.12.0"], ids=["v1_gpu", "v2_cpu"])
+def test_delta_43_parquet_format_version_new_path_default(spark_tmp_path, mode, version):
+    """Saving to a path with no table creates it with Delta's table property defaults, which may
+    be the only place the version is requested."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf,
+                           {"spark.databricks.delta.properties.defaults.parquet.format.version":
+                            version})
+    # Delta caches the log of a path with no table, and its empty snapshot keeps the defaults
+    # of the session that first looked, which here had none.
+    with_cpu_session(lambda spark: spark._jvm.org.apache.spark.sql.delta.DeltaLog.forTable(
+        spark._jsparkSession, path) and None, conf=delta_writes_enabled_conf)
+
+    def write(spark):
+        with _hadoop_writer_version(spark, version == "2.12.0"):
+            spark.sql(_parquet_format_version_query).write.format("delta").mode(mode).save(path)
+    assert _wrote_on_gpu(write, conf) == (version == "1.0.0")
+    assert with_cpu_session(lambda spark: _data_page_types(spark, f"delta.`{path}`"), conf=conf) \
+        == {"DataPageV1" if version == "1.0.0" else "DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+@pytest.mark.parametrize("case", [
+    # (option key, option value, session default, expected to write on the GPU)
+    ("delta.parquet.format.version", "2.12.0", None, False),
+    ("DELTA.PARQUET.FORMAT.VERSION", "2.12.0", "1.0.0", False),
+    ("delta.parquet.format.version", "1.0.0", "2.12.0", True),
+    ("DELTA.PARQUET.FORMAT.VERSION", "1.0.0", None, True),
+], ids=["v2_option", "v2_upper_key_over_v1_default", "v1_option_over_v2_default",
+        "v1_upper_key"])
+def test_delta_43_parquet_format_version_new_path_option(spark_tmp_path, mode, case):
+    """A save to a new path persists its `delta.*` write options as table properties, so a
+    version requested that way applies even though the path has no snapshot to read it from."""
+    key, version, default, expect_gpu = case
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf,
+                           {"spark.databricks.delta.properties.defaults.parquet.format.version":
+                            default} if default else {})
+
+    def write(spark):
+        with _hadoop_writer_version(spark, version == "2.12.0"):
+            spark.sql(_parquet_format_version_query).write.format("delta").mode(mode) \
+                .option(key, version).save(path)
+    assert _wrote_on_gpu(write, conf) == expect_gpu
+    assert with_cpu_session(lambda spark: _data_page_types(spark, f"delta.`{path}`"), conf=conf) \
+        == {"DataPageV1" if expect_gpu else "DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("write_mode", ["ctas", "rtas"])
+@pytest.mark.parametrize("case", [
+    # (explicit property key, explicit value, session default, expected to write on the GPU)
+    ("DELTA.PARQUET.FORMAT.VERSION", "2.12.0", "1.0.0", False),
+    ("Delta.Parquet.Format.Version", "1.0.0", "2.12.0", True),
+], ids=["v2_explicit_over_v1_default", "v1_explicit_over_v2_default"])
+def test_delta_43_parquet_format_version_explicit_property_beats_default(
+        spark_tmp_table_factory, write_mode, case):
+    """An explicit property replaces the session default whatever the case of its key."""
+    key, version, default, expect_gpu = case
+    table = spark_tmp_table_factory.get()
+    conf = copy_and_update(
+        writer_confs, delta_writes_enabled_conf,
+        {"spark.databricks.delta.properties.defaults.parquet.format.version": default})
+    command = "CREATE TABLE" if write_mode == "ctas" else "CREATE OR REPLACE TABLE"
+
+    def write(spark):
+        with _hadoop_writer_version(spark, version == "2.12.0"):
+            spark.sql(f"{command} {table} USING DELTA TBLPROPERTIES ('{key}' = '{version}') "
+                      f"AS {_parquet_format_version_query}").collect()
+    assert _wrote_on_gpu(write, conf) == expect_gpu
+    assert with_cpu_session(lambda spark: _data_page_types(spark, table), conf=conf) == \
+        {"DataPageV1" if expect_gpu else "DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("write_mode", ["ctas", "rtas"])
+@pytest.mark.parametrize("api", ["sql_options", "dataframe_writer_v2"])
+@pytest.mark.parametrize("version", ["v1", "v2"], ids=["v1_gpu", "v2_cpu"])
+@pytest.mark.parametrize("option_key", ["parquet.writer.version", "PARQUET.WRITER.VERSION"])
+def test_delta_43_parquet_writer_version_option_ctas_rtas(
+        spark_tmp_table_factory, write_mode, api, version, option_key):
+    """A `parquet.writer.version` write option given to a CTAS or RTAS is part of the plan's
+    write options, and decides whether the write runs on the GPU. Delta matches the option
+    whatever its case, so a v2 option in any case must not be planned on the GPU, which would
+    fail at write time."""
+    table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    if write_mode == "rtas":
+        with_cpu_session(lambda spark: spark.sql(
+            f"CREATE TABLE {table} (id BIGINT, s STRING) USING DELTA").collect(), conf=conf)
+
+    def write(spark):
+        with _hadoop_writer_version(spark, version == "v2"):
+            if api == "sql_options":
+                command = "CREATE TABLE" if write_mode == "ctas" else "CREATE OR REPLACE TABLE"
+                spark.sql(f"{command} {table} USING DELTA "
+                          f"OPTIONS ('{option_key}' = '{version}') "
+                          f"AS {_parquet_format_version_query}").collect()
+            else:
+                writer = spark.sql(_parquet_format_version_query).writeTo(table) \
+                    .using("delta").option(option_key, version)
+                writer.create() if write_mode == "ctas" else writer.createOrReplace()
+    assert _wrote_on_gpu(write, conf) == (version == "v1")
+    assert with_cpu_session(lambda spark: _data_page_types(spark, table), conf=conf) == \
+        {"DataPageV1" if version == "v1" else "DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("write_mode", ["ctas", "rtas"])
+@pytest.mark.parametrize("version", ["v1", "v2"], ids=["v1", "v2"])
+@pytest.mark.parametrize("key", ["parquet.writer.version", "PARQUET.WRITER.VERSION"],
+                         ids=["exact_key", "mixed_case_key"])
+def test_delta_43_parquet_writer_version_property(
+        spark_tmp_table_factory, write_mode, version, key):
+    """Delta reads `parquet.writer.version` from the table properties by its exact key, and
+    ignores any other spelling, so the CPU writes DataPageV1 for it. The GPU must fall back for
+    a v2 value Delta honors and may write the rest, with exactly the pages the CPU writes."""
+    base_table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    command = "CREATE TABLE" if write_mode == "ctas" else "CREATE OR REPLACE TABLE"
+    if write_mode == "rtas":
+        def create_tables(spark):
+            for suffix in ("cpu", "gpu"):
+                spark.sql(f"CREATE TABLE {base_table}_{suffix} (id BIGINT, s STRING) "
+                          "USING DELTA")
+        with_cpu_session(create_tables, conf=conf)
+
+    def write(spark, table):
+        spark.sql(f"{command} {table} USING DELTA TBLPROPERTIES ('{key}' = '{version}') "
+                  f"AS {_parquet_format_version_query}").collect()
+    cpu_table, gpu_table = f"{base_table}_cpu", f"{base_table}_gpu"
+    with_cpu_session(lambda spark: write(spark, cpu_table), conf=conf)
+    honored = key == "parquet.writer.version" and version == "v2"
+    assert _wrote_on_gpu(lambda spark: write(spark, gpu_table), conf) == (not honored)
+    cpu_pages, gpu_pages = _page_types_and_rows(base_table, conf)
+    assert cpu_pages == gpu_pages == {"DataPageV2" if honored else "DataPageV1"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+def test_delta_43_parquet_format_version_stored_writer_version_property_beats_format_version(
+        spark_tmp_table_factory):
+    """A `parquet.writer.version=v1` table property takes precedence over
+    `delta.parquet.format.version=2.12.0` on an existing table. Both the planner and the write
+    must resolve v1, so the append stays on the GPU, succeeds and writes DataPageV1, like the CPU."""
+    base_table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+
+    def create_tables(spark):
+        for suffix in ("cpu", "gpu"):
+            spark.sql(f"CREATE TABLE {base_table}_{suffix} (id BIGINT, s STRING) USING DELTA "
+                      "TBLPROPERTIES ('parquet.writer.version' = 'v1', "
+                      "'delta.parquet.format.version' = '2.12.0')")
+    with_cpu_session(create_tables, conf=conf)
+
+    def append(spark, table):
+        spark.sql(_parquet_format_version_query).write.format("delta").mode("append") \
+            .saveAsTable(table)
+    cpu_table, gpu_table = f"{base_table}_cpu", f"{base_table}_gpu"
+    with_cpu_session(lambda spark: append(spark, cpu_table), conf=conf)
+    assert _wrote_on_gpu(lambda spark: append(spark, gpu_table), conf)
+    cpu_pages, gpu_pages = _page_types_and_rows(base_table, conf)
+    assert cpu_pages == gpu_pages == {"DataPageV1"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("write_mode", ["ctas", "rtas"])
+@pytest.mark.parametrize("version", ["1.0.0", "2.12.0"], ids=["v1_gpu", "v2_cpu"])
+def test_delta_43_parquet_format_version_property_option_dataframe_writer_v2(
+        spark_tmp_table_factory, write_mode, version):
+    """DataFrameWriterV2 keeps `delta.parquet.format.version` in the write options, and Delta
+    persists it as a table property when the write creates the table."""
+    table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    if write_mode == "rtas":
+        with_cpu_session(lambda spark: spark.sql(
+            f"CREATE TABLE {table} (id BIGINT, s STRING) USING DELTA").collect(), conf=conf)
+
+    def write(spark):
+        with _hadoop_writer_version(spark, version == "2.12.0"):
+            writer = spark.sql(_parquet_format_version_query).writeTo(table) \
+                .using("delta").option("delta.parquet.format.version", version)
+            writer.create() if write_mode == "ctas" else writer.createOrReplace()
+    assert _wrote_on_gpu(write, conf) == (version == "1.0.0")
+    assert with_cpu_session(lambda spark: _data_page_types(spark, table), conf=conf) == \
+        {"DataPageV1" if version == "1.0.0" else "DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("api", ["sql_insert", "dataframe_append"])
+def test_delta_43_parquet_format_version_existing_table_ignores_creation_default(
+        spark_tmp_path, api):
+    """Table property defaults apply when a table is created, not to a table that exists. A
+    propertyless table at version 0 is written on the GPU with DataPageV1 under a v2 default."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    with_cpu_session(lambda spark: spark.sql(
+        f"CREATE TABLE delta.`{path}` (id BIGINT, s STRING) USING DELTA").collect(), conf=conf)
+    v2_default_conf = copy_and_update(
+        conf, {"spark.databricks.delta.properties.defaults.parquet.format.version": "2.12.0"})
+
+    def write(spark):
+        if api == "sql_insert":
+            spark.sql(f"INSERT INTO delta.`{path}` {_parquet_format_version_query}").collect()
+        else:
+            spark.sql(_parquet_format_version_query).write.format("delta").mode("append") \
+                .save(path)
+    assert _wrote_on_gpu(write, v2_default_conf)
+    assert with_cpu_session(lambda spark: _data_page_types(spark, f"delta.`{path}`"),
+                            conf=conf) == {"DataPageV1"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+@pytest.mark.parametrize("primed_default,default", [("1.0.0", "2.12.0"), ("2.12.0", "1.0.0")],
+                         ids=["v1_cached_v2_session", "v2_cached_v1_session"])
+def test_delta_43_parquet_format_version_new_path_default_cached_by_other_session(
+        spark_tmp_path, mode, primed_default, default):
+    """Delta caches the empty snapshot of a path with the defaults of the session that first
+    looked at it. A save creates the table with its own session's defaults, which are the ones
+    that decide, so a v1 cache must not hide a v2 default and a v2 cache must not force a
+    fallback."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    key = "spark.databricks.delta.properties.defaults.parquet.format.version"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf, {key: default})
+    with_cpu_session(lambda spark: spark._jvm.org.apache.spark.sql.delta.DeltaLog.forTable(
+        spark._jsparkSession, path) and None,
+        conf=copy_and_update(delta_writes_enabled_conf, {key: primed_default}))
+    expect_gpu = default == "1.0.0"
+
+    def write(spark):
+        with _hadoop_writer_version(spark, not expect_gpu):
+            spark.sql(_parquet_format_version_query).write.format("delta").mode(mode).save(path)
+    assert _wrote_on_gpu(write, conf) == expect_gpu
+    assert with_cpu_session(lambda spark: _data_page_types(spark, f"delta.`{path}`"), conf=conf) \
+        == {"DataPageV1" if expect_gpu else "DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("write_mode", ["ctas", "rtas"])
+@pytest.mark.parametrize("table_property,option", [("1.0.0", "2.12.0"), ("2.12.0", "1.0.0")],
+                         ids=["option_v2_over_property_v1", "option_v1_over_property_v2"])
+def test_delta_43_parquet_format_version_dataframe_writer_v2_option_beats_property(
+        spark_tmp_table_factory, write_mode, table_property, option):
+    """DataFrameWriterV2 given the version as both a table property and a write option creates
+    the table with the write option's value, and that is the value that decides where it runs."""
+    table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    if write_mode == "rtas":
+        with_cpu_session(lambda spark: spark.sql(
+            f"CREATE TABLE {table} (id BIGINT, s STRING) USING DELTA").collect(), conf=conf)
+
+    def write(spark):
+        with _hadoop_writer_version(spark, option == "2.12.0"):
+            writer = spark.sql(_parquet_format_version_query).writeTo(table).using("delta") \
+                .tableProperty("delta.parquet.format.version", table_property) \
+                .option("delta.parquet.format.version", option)
+            writer.create() if write_mode == "ctas" else writer.createOrReplace()
+    assert _wrote_on_gpu(write, conf) == (option == "1.0.0")
+    # The persisted property shows which of the two Delta kept, whatever Spark version runs.
+    persisted = with_cpu_session(lambda spark: spark.sql(
+        f"SHOW TBLPROPERTIES {table} ('delta.parquet.format.version')").collect()[0][-1],
+        conf=conf)
+    assert persisted == option
+    assert with_cpu_session(lambda spark: _data_page_types(spark, table), conf=conf) == \
+        {"DataPageV1" if option == "1.0.0" else "DataPageV2"}
+
+
+_parquet_format_version_options = [
+    # (table property, write option, session conf, expected to write on the GPU)
+    ("1.0.0", None, "v2", True),    # the table property beats the session conf
+    ("1.0.0", "v2", None, False),   # a write option beats the table property
+    ("2.12.0", "v1", None, True),
+    ("2.12.0", None, None, False),
+    (None, "v2", None, False),
+]
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("case", _parquet_format_version_options, ids=[
+    "property_beats_conf", "option_beats_property", "option_v1_beats_property_v2",
+    "property_v2", "option_only"])
+@pytest.mark.parametrize("option_key", ["parquet.writer.version", "PARQUET.WRITER.VERSION"])
+def test_delta_43_parquet_format_version_precedence(spark_tmp_path, case, option_key):
+    """A write option beats the table property, which beats the session conf."""
+    version, option, session_conf, expect_gpu = case
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf,
+                           {"parquet.writer.version": session_conf} if session_conf else {})
+    property_sql = (f"TBLPROPERTIES ('delta.parquet.format.version' = '{version}')"
+                    if version else "")
+    with_cpu_session(lambda spark: spark.sql(
+        f"CREATE TABLE delta.`{path}` (id BIGINT, s STRING) USING DELTA {property_sql}"
+    ).collect(), conf=conf)
+
+    def write(spark):
+        writer = spark.sql(_parquet_format_version_query).write.format("delta").mode("append")
+        if option:
+            writer = writer.option(option_key, option)
+        writer.save(path)
+    assert _wrote_on_gpu(write, conf) == expect_gpu
+
+
+def _gpu_plans(func, conf, fails):
+    """Runs `func` in a GPU session, which must fail when `fails`. Returns the error text, or None
+    if it succeeded, and the captured plans."""
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCapture()
+    try:
+        if fails:
+            with pytest.raises(Exception) as error:
+                with_gpu_session(func, conf=conf)
+            error_text = str(error.value)
+        else:
+            with_gpu_session(func, conf=conf)
+            error_text = None
+        return error_text, callback.getResultsWithTimeout(10000)
+    finally:
+        callback.endCapture()
+
+
+def _assert_cpu_write_plan(plans, cpu_exec):
+    """The captured plans hold the CPU write `cpu_exec` and no GPU Delta write."""
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    assert plans, "no plan was captured"
+    assert any(callback.contains(plan, cpu_exec) for plan in plans), \
+        f"the write did not fall back to {cpu_exec}: {[p.treeString() for p in plans]}"
+    assert not any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans)
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("source", ["property", "option"])
+@pytest.mark.parametrize("version", ["invalid", "v3", "0.9.0"])
+def test_delta_43_parquet_format_version_invalid(spark_tmp_path, source, version):
+    """An invalid version is never written by the GPU: it falls back to the CPU write, which
+    decides. Where the CPU rejects the value the GPU run fails with the CPU's own error."""
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    path = spark_tmp_path + "/DELTA_DATA"
+    if source == "property":
+        cpu_exec = "AtomicCreateTableAsSelectExec"
+
+        def write(spark):
+            spark.sql(f"CREATE TABLE delta.`{path}` USING DELTA "
+                      f"TBLPROPERTIES ('delta.parquet.format.version' = '{version}') "
+                      f"AS {_parquet_format_version_query}").collect()
+    else:
+        # A DataFrameWriter save to a path runs as a SaveIntoDataSourceCommand.
+        cpu_exec = "ExecutedCommandExec"
+        with_cpu_session(lambda spark: spark.sql(
+            f"CREATE TABLE delta.`{path}` (id BIGINT, s STRING) USING DELTA").collect(),
+            conf=conf)
+
+        def write(spark):
+            spark.sql(_parquet_format_version_query).write.format("delta").mode("append") \
+                .option("parquet.writer.version", version).save(path)
+    try:
+        with_cpu_session(write, conf=conf)
+        cpu_error = None
+    except Exception as e:
+        cpu_error = str(e)
+    if source == "property":
+        assert cpu_error is not None, "Delta must reject an invalid table property"
+    # Spark before 4.2 drops the Delta write option, so there the CPU accepts the value.
+    gpu_error, plans = _gpu_plans(write, conf, fails=cpu_error is not None)
+    _assert_cpu_write_plan(plans, cpu_exec)
+    if cpu_error is not None:
+        assert version in gpu_error and version in cpu_error
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+def test_delta_43_parquet_format_version_mixed_table_and_checkpoint(spark_tmp_path):
+    """A table may mix page versions. The GPU reads both, and checkpoints written by Delta."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    insert = f"INSERT INTO delta.`{path}` {_parquet_format_version_query}"
+
+    def create_and_insert_v2(spark):
+        with _hadoop_writer_version(spark, True):
+            spark.sql(f"CREATE TABLE delta.`{path}` (id BIGINT, s STRING) USING DELTA "
+                      "TBLPROPERTIES ('delta.parquet.format.version' = '2.12.0', "
+                      "'delta.checkpointInterval' = '2')")
+            spark.sql(insert)
+            spark.sql(insert)
+
+    def switch_to_v1_and_insert(spark):
+        spark.sql(f"ALTER TABLE delta.`{path}` "
+                  "SET TBLPROPERTIES ('delta.parquet.format.version' = '1.0.0')")
+        spark.sql(insert)
+
+    with_cpu_session(create_and_insert_v2, conf=conf)
+    with_cpu_session(switch_to_v1_and_insert, conf=conf)
+
+    def list_log(spark):
+        # The test path may be on a Hadoop filesystem rather than the driver's local disk.
+        log = spark._jvm.org.apache.hadoop.fs.Path(path + "/_delta_log")
+        fs = log.getFileSystem(spark.sparkContext._jsc.hadoopConfiguration())
+        return [status.getPath().getName() for status in fs.listStatus(log)]
+    log_files = with_cpu_session(list_log, conf=conf)
+    assert any(name.endswith(".checkpoint.parquet") for name in log_files), log_files
+    assert with_cpu_session(
+        lambda spark: _data_page_types(spark, f"delta.`{path}`"),
+        conf=conf) == {"DataPageV1", "DataPageV2"}
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.format("delta").load(path).orderBy("id", "s"), conf=conf)
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+def test_delta_43_parquet_format_version_metadata_changed_after_planning(spark_tmp_path):
+    """A write planned on the GPU from a v1 snapshot fails, instead of committing DataPageV1 files
+    to the table, when its transaction refreshes to metadata that asks for DataPageV2."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    # A long staleness limit keeps the cached snapshot used for planning, however the table
+    # changes underneath it.
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf,
+                           {"spark.databricks.delta.stalenessLimit": "1h"})
+
+    def create(spark):
+        spark.sql(f"CREATE TABLE delta.`{path}` (id BIGINT, s STRING) USING DELTA").collect()
+        spark.sql(f"INSERT INTO delta.`{path}` {_parquet_format_version_query}").collect()
+    with_cpu_session(create, conf=conf)
+
+    def commit_v2_metadata(spark):
+        # A commit by another writer, which this JVM's cached DeltaLog does not know about.
+        hadoop_path = spark._jvm.org.apache.hadoop.fs.Path
+        log = hadoop_path(path + "/_delta_log")
+        fs = log.getFileSystem(spark.sparkContext._jsc.hadoopConfiguration())
+        first = spark.read.text(path + "/_delta_log/00000000000000000000.json").collect()
+        metadata = next(json.loads(row.value) for row in first if '"metaData"' in row.value)
+        metadata["metaData"].setdefault("configuration", {})[
+            "delta.parquet.format.version"] = "2.12.0"
+        versions = [int(status.getPath().getName()[:20]) for status in fs.listStatus(log)
+                    if status.getPath().getName().endswith(".json")]
+        out = fs.create(hadoop_path(f"{path}/_delta_log/{max(versions) + 1:020d}.json"))
+        try:
+            out.write(bytearray(json.dumps(metadata).encode("utf-8") + b"\n"))
+        finally:
+            out.close()
+    with_cpu_session(commit_v2_metadata, conf=conf)
+
+    def append(spark):
+        spark.sql(_parquet_format_version_query).write.format("delta").mode("append").save(path)
+    error, _ = _gpu_plans(append, conf, fails=True)
+    assert "DataPageV2" in error and "Retry the write" in error, error
+    assert with_cpu_session(lambda spark: _data_page_types(spark, f"delta.`{path}`"),
+                            conf=conf) == {"DataPageV1"}
+
+
+# Operations on an existing table partitioned by `p`. Each one is (statement, expect_gpu_for_v1,
+# prepare): a v1 table must run it on the GPU, except where the operation has no GPU write to begin
+# with, and `prepare` statements run first on the table so that the operation has files to rewrite.
+_parquet_format_version_dml = {
+    "update": ("UPDATE {table} SET s = 'u' WHERE id % 2 = 0", True, []),
+    "delete": ("DELETE FROM {table} WHERE id % 2 = 0", True, []),
+    "merge": ("MERGE INTO {table} t USING (SELECT id, 'm' AS s, CAST(id % 4 AS INT) AS p "
+              "FROM range(0, 64, 2)) src ON t.id = src.id "
+              "WHEN MATCHED THEN UPDATE SET s = src.s", True, []),
+    "optimize": ("OPTIMIZE {table}", True, []),
+    "optimize_zorder": ("OPTIMIZE {table} ZORDER BY (id)", None, []),
+    # Soft-deleted rows leave deletion vectors, which is what a purge rewrites the files for.
+    "reorg_purge": ("REORG TABLE {table} APPLY (PURGE)", None, [
+        "ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')",
+        "DELETE FROM {table} WHERE id % 8 = 0"]),
+    "insert_overwrite": ("INSERT OVERWRITE TABLE {table} "
+                         "SELECT id, 'o' AS s, CAST(id % 4 AS INT) AS p FROM range(64)", True, []),
+    "insert_replace_where": ("INSERT INTO {table} REPLACE WHERE p = 0 "
+                             "SELECT id, 'r' AS s, 0 AS p FROM range(0, 64, 4)", True, []),
+}
+
+# DataFrameWriter variants, applied to the table at `path` (or `table` by name).
+_parquet_format_version_writers = {
+    "save_append": lambda df, path, table: df.write.format("delta").mode("append").save(path),
+    "save_partitioned_append": lambda df, path, table: df.write.format("delta").mode("append")
+        .partitionBy("p").save(path),
+    "save_replace_where": lambda df, path, table: df.filter("p = 0").write.format("delta")
+        .mode("overwrite").option("replaceWhere", "p = 0").save(path),
+    "save_dynamic_partition_overwrite": lambda df, path, table: df.filter("p IN (0, 1)")
+        .write.format("delta").mode("overwrite").option("partitionOverwriteMode", "dynamic")
+        .partitionBy("p").save(path),
+    "save_as_table_append": lambda df, path, table: df.write.format("delta").mode("append")
+        .saveAsTable(table),
+}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="Materialized partition columns were added in OSS Delta 4.3")
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+def test_delta_43_new_path_materialized_partition_option_fallback(spark_tmp_path, mode):
+    """A save to a path with no table persists its `delta.*` options, so a materialized partition
+    column request there must fall back even though no table has the property yet."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+
+    def write(spark):
+        spark.sql("SELECT id, CAST(id % 2 AS INT) AS part FROM range(8)").write \
+            .format("delta").mode(mode).partitionBy("part") \
+            .option("delta.enableMaterializePartitionColumnsFeature", "true").save(path)
+    assert not _wrote_on_gpu(write, conf)
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43() or not is_spark_41x(),
+                    reason="Variant shredding requires OSS Delta 4.3 with Spark 4.1")
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+def test_delta_43_new_path_variant_shredding_option_fallback(spark_tmp_path, mode):
+    """A save to a path with no table persists its `delta.*` options, so a variant shredding
+    request there must fall back even though no table has the property yet."""
+    path = spark_tmp_path + "/DELTA_DATA"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+
+    def write(spark):
+        spark.sql("SELECT id, parse_json('{\"a\": 1}') AS v FROM range(4)").write \
+            .format("delta").mode(mode) \
+            .option("delta.enableVariantShredding", "true").save(path)
+    assert not _wrote_on_gpu(write, conf)
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+def test_delta_43_parquet_format_version_save_as_table_overwrite_keeps_properties(
+        spark_tmp_table_factory):
+    """DataFrameWriter V1 saveAsTable in overwrite mode keeps the existing table's metadata, so a
+    table asking for DataPageV2 must not be rewritten on the GPU, which cannot write it and
+    would fail at write time on every retry."""
+    table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    with_cpu_session(lambda spark: spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, s STRING) USING DELTA "
+        "TBLPROPERTIES ('delta.parquet.format.version' = '2.12.0')").collect(), conf=conf)
+
+    def write(spark):
+        with _hadoop_writer_version(spark, True):
+            spark.sql(_parquet_format_version_query).write.format("delta").mode("overwrite") \
+                .saveAsTable(table)
+    assert not _wrote_on_gpu(write, conf)
+    assert with_cpu_session(lambda spark: _data_page_types(spark, table), conf=conf) == \
+        {"DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+def test_delta_43_parquet_format_version_save_as_table_overwrite_ignores_explicit_version(
+        spark_tmp_table_factory):
+    """DataFrameWriter V1 saveAsTable in overwrite mode keeps the existing table's metadata and
+    ignores a `delta.parquet.format.version` given with the write, so an explicit 1.0.0 must not
+    let a DataPageV2 table be planned on the GPU, which would then fail at write time."""
+    table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    with_cpu_session(lambda spark: spark.sql(
+        f"CREATE TABLE {table} (id BIGINT, s STRING) USING DELTA "
+        "TBLPROPERTIES ('delta.parquet.format.version' = '2.12.0')").collect(), conf=conf)
+
+    def write(spark):
+        with _hadoop_writer_version(spark, True):
+            spark.sql(_parquet_format_version_query).write.format("delta").mode("overwrite") \
+                .option("delta.parquet.format.version", "1.0.0").saveAsTable(table)
+    assert not _wrote_on_gpu(write, conf)
+    assert with_cpu_session(lambda spark: _data_page_types(spark, table), conf=conf) == \
+        {"DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+def test_delta_43_parquet_format_version_invalid_creation_default_stale_snapshot(spark_tmp_path):
+    """Delta can hold a snapshot saying a table does not exist after the table was created
+    elsewhere. Planning then builds the creation properties from the session's defaults, which
+    may be invalid. Planning must not fail on that: the write falls back to the CPU write, which
+    decides the outcome, so the GPU does exactly what the CPU does."""
+    source = spark_tmp_path + "/SOURCE"
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    with_cpu_session(lambda spark: spark.sql(_parquet_format_version_query).write
+                     .format("delta").save(source), conf=conf)
+
+    def stale_table(suffix):
+        """A table at a new path whose cached log still holds the empty snapshot."""
+        path = f"{spark_tmp_path}/DELTA_DATA_{suffix}"
+
+        def setup(spark):
+            jvm = spark._jvm
+            jvm.org.apache.spark.sql.delta.DeltaLog.forTable(spark._jsparkSession, path)
+            hadoop_conf = spark.sparkContext._jsc.hadoopConfiguration()
+            source_path = jvm.org.apache.hadoop.fs.Path(source)
+            fs = source_path.getFileSystem(hadoop_conf)
+            # Caching the log already created the target directory, so copy the contents.
+            for child in fs.listStatus(source_path):
+                assert jvm.org.apache.hadoop.fs.FileUtil.copy(
+                    fs, child.getPath(), fs, jvm.org.apache.hadoop.fs.Path(path), False,
+                    hadoop_conf)
+        with_cpu_session(setup, conf=conf)
+        return path
+
+    invalid_default = copy_and_update(
+        conf, {"spark.databricks.delta.properties.defaults.parquet.format.version": "invalid"})
+
+    def appender(path):
+        return lambda spark: spark.sql(_parquet_format_version_query).write.format("delta") \
+            .mode("append").save(path)
+    try:
+        with_cpu_session(appender(stale_table("cpu")), conf=invalid_default)
+        cpu_error = None
+    except Exception as e:
+        cpu_error = str(e)
+    gpu_error, plans = _gpu_plans(appender(stale_table("gpu")), invalid_default,
+                                  fails=cpu_error is not None)
+    _assert_cpu_write_plan(plans, "ExecutedCommandExec")
+    if cpu_error is not None:
+        assert "invalid" in gpu_error and "invalid" in cpu_error
+
+
+def _parquet_format_version_dml_tables(base_table, path_prefix, suffix, targets):
+    """The tables of the `suffix` side that a case uses: by `name`, by `path`, or both."""
+    return [table for kind, table in (("name", f"{base_table}_{suffix}"),
+                                      ("path", f"delta.`{path_prefix}_{suffix}`"))
+            if kind in targets]
+
+
+def _create_parquet_format_version_dml_tables(spark, base_table, path_prefix, version, v2_pages,
+                                              targets):
+    """Creates identical partitioned CPU and GPU tables, with several small files in each, only
+    in the forms (`name`, `path`) the case operates on."""
+    with _hadoop_writer_version(spark, v2_pages):
+        for suffix in ("cpu", "gpu"):
+            for table in _parquet_format_version_dml_tables(
+                    base_table, path_prefix, suffix, targets):
+                spark.sql(f"CREATE TABLE {table} (id BIGINT, s STRING, p INT) USING DELTA "
+                          f"PARTITIONED BY (p) "
+                          f"TBLPROPERTIES ('delta.parquet.format.version' = '{version}')")
+                for start in range(0, 64, 16):
+                    # One task per insert keeps several rows in each file, so a DELETE of some
+                    # rows leaves deletion vectors instead of dropping whole files.
+                    spark.sql(f"INSERT INTO {table} SELECT id, CAST(id AS STRING), "
+                              f"CAST(id % 4 AS INT) FROM range({start}, {start + 16}, 1, 1)")
+
+
+def _check_parquet_format_version_dml(base_table, path_prefix, version, conf, operation,
+                                      expect_gpu_for_v1, prepare=(), targets=("path",)):
+    """Runs `operation(spark, suffix)` on the CPU and GPU tables. A v1 table writes on the GPU,
+    a v2 table on the CPU, and both tables end with the same rows and page versions. The
+    operation must have written files to the table, or the checks above would say nothing."""
+    v2_pages = version != "1.0.0"
+    def create_and_prepare(spark):
+        _create_parquet_format_version_dml_tables(
+            spark, base_table, path_prefix, version, v2_pages, targets)
+        for suffix in ("cpu", "gpu"):
+            for statement in prepare:
+                spark.sql(statement.format(table=f"delta.`{path_prefix}_{suffix}`")).collect()
+    with_cpu_session(create_and_prepare, conf=copy_and_update(
+        conf, {"spark.databricks.delta.delete.deletionVectors.persistent": "true"}
+        if prepare else {}))
+
+    def data_files(suffix):
+        return with_cpu_session(lambda spark: frozenset(
+            file for table in _parquet_format_version_dml_tables(
+                base_table, path_prefix, suffix, targets)
+            for file in spark.table(table).inputFiles()), conf=conf)
+    files_before = {suffix: data_files(suffix) for suffix in ("cpu", "gpu")}
+
+    def run(suffix):
+        def func(spark):
+            with _hadoop_writer_version(spark, v2_pages):
+                operation(spark, suffix)
+        return func
+    with_cpu_session(run("cpu"), conf=conf)
+    wrote_on_gpu = _wrote_on_gpu(run("gpu"), conf)
+    if v2_pages:
+        assert not wrote_on_gpu, "a DataPageV2 table must not be written by the GPU"
+    elif expect_gpu_for_v1:
+        assert wrote_on_gpu, "a DataPageV1 table is expected to be written by the GPU"
+    for suffix in ("cpu", "gpu"):
+        assert data_files(suffix) != files_before[suffix], \
+            f"the operation wrote no data files to the {suffix} table"
+
+    def snapshot(spark, table):
+        return spark.table(table).orderBy("id", "s").collect()
+    for table_of in [lambda suffix, kind=kind: _parquet_format_version_dml_tables(
+            base_table, path_prefix, suffix, (kind,))[0] for kind in targets]:
+        assert_equal(
+            with_cpu_session(lambda spark: snapshot(spark, table_of("cpu")), conf=conf),
+            with_cpu_session(lambda spark: snapshot(spark, table_of("gpu")), conf=conf))
+        pages = [with_cpu_session(lambda spark: _data_page_types(spark, table_of(suffix)),
+                                  conf=conf) for suffix in ("cpu", "gpu")]
+        assert pages[0] == pages[1] == {"DataPageV1" if version == "1.0.0" else "DataPageV2"}
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("name", [
+    pytest.param(name, marks=delta_reorg_xfail) if name == "reorg_purge" else name
+    for name in _parquet_format_version_dml])
+@pytest.mark.parametrize("version", ["1.0.0", "2.12.0"], ids=["v1_gpu", "v2_cpu"])
+def test_delta_43_parquet_format_version_dml(
+        spark_tmp_table_factory, spark_tmp_path, name, version):
+    """UPDATE, DELETE, MERGE, OPTIMIZE, REORG and overwrites write files too: they run on the GPU
+    for a v1 table and on the CPU for a table asking for DataPageV2."""
+    statement, expect_gpu_for_v1, prepare = _parquet_format_version_dml[name]
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf, {
+        "spark.rapids.sql.command.OptimizeTableCommand": "true",
+        "spark.databricks.delta.autoCompact.enabled": "false"})
+
+    def operation(spark, suffix):
+        table = f"delta.`{spark_tmp_path}/DELTA_{suffix}`"
+        spark.sql(statement.format(table=table)).collect()
+    _check_parquet_format_version_dml(
+        spark_tmp_table_factory.get(), spark_tmp_path + "/DELTA", version, conf, operation,
+        expect_gpu_for_v1, prepare)
+
+
+@allow_non_gpu(*_parquet_format_version_allow)
+@delta_lake
+@pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
+                    reason="delta.parquet.format.version is supported by OSS Delta 4.3")
+@pytest.mark.parametrize("name", list(_parquet_format_version_writers))
+@pytest.mark.parametrize("version", ["1.0.0", "2.12.0"], ids=["v1_gpu", "v2_cpu"])
+def test_delta_43_parquet_format_version_dataframe_writer(
+        spark_tmp_table_factory, spark_tmp_path, name, version):
+    """DataFrameWriter saves, partitioned writes, replaceWhere, dynamic partition overwrite and
+    saveAsTable follow the table's page version too."""
+    base_table = spark_tmp_table_factory.get()
+    conf = copy_and_update(writer_confs, delta_writes_enabled_conf)
+    write = _parquet_format_version_writers[name]
+
+    def operation(spark, suffix):
+        df = spark.range(64).selectExpr("id", "CAST(id AS STRING) AS s", "CAST(id % 4 AS INT) AS p")
+        write(df, f"{spark_tmp_path}/DELTA_{suffix}", f"{base_table}_{suffix}")
+    _check_parquet_format_version_dml(
+        base_table, spark_tmp_path + "/DELTA", version, conf, operation, True,
+        targets=("name",) if name == "save_as_table_append" else ("path",))

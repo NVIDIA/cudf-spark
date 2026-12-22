@@ -29,7 +29,6 @@ class RapidsTestSettings extends BackendTestSettings {
 
   enableSuite[RapidsXPathFunctionsSuite]
   enableSuite[RapidsApproximatePercentileQuerySuite]
-    .exclude("percentile_approx(col, ...), input rows contains null, with group by", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14634"))
     .exclude("SPARK-32908: maximum target error in percentile_approx", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14635"))
   enableSuite[RapidsDataFrameReaderWriterSuite]
   enableSuite[RapidsInsertSuite]
@@ -71,7 +70,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsV1WriteFallbackSuite]
   enableSuite[RapidsGlobalTempViewSuite]
   enableSuite[RapidsDataFrameJoinSuite]
-    .exclude("SPARK-24690 enables star schema detection even if CBO disabled", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14653"))
   enableSuite[RapidsBroadcastJoinSuite]
     .exclude("unsafe broadcast hash join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
     .exclude("unsafe broadcast hash outer join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
@@ -117,7 +115,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsBitwiseExpressionsSuite]
   enableSuite[RapidsBloomFilterAggregateQuerySuite]
   enableSuite[RapidsComplexTypeSuite]
-  enableSuite[RapidsConditionalExpressionSuite]
   enableSuite[RapidsCountMinSketchAggQuerySuite]
   enableSuite[RapidsHashExpressionsSuite]
   enableSuite[RapidsIntervalExpressionsSuite]
@@ -135,9 +132,6 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("cast string to timestamp", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/blob/main/docs/compatibility.md#string-to-timestamp"))
     .exclude("cast string to date", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/10771"))
   enableSuite[RapidsUnwrapCastInComparisonEndToEndSuite]
-  enableSuite[RapidsCollectionExpressionsSuite]
-    .exclude("Array Intersect", ADJUST_UT("Replaced by testRapids version that doesn't check the order of the elements in the result array. See https://github.com/NVIDIA/spark-rapids/issues/13696 for more details."))
-    .exclude("Shuffle", ADJUST_UT("Replaced by testRapids version that adjusts the expected results to match the running by --master local[2]."))
   enableSuite[RapidsColumnExpressionSuite]
     .exclude("input_file_name, input_file_block_start, input_file_block_length - HadoopRDD", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14153"))
     .exclude("input_file_name, input_file_block_start, input_file_block_length - NewHadoopRDD", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14153"))
@@ -214,7 +208,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsBasicCharVarcharTestSuite]
   enableSuite[RapidsFileSourceCharVarcharTestSuite]
   enableSuite[RapidsDSV2CharVarcharTestSuite]
-  enableSuite[RapidsDataFrameTungstenSuite]
   enableSuite[RapidsDataFrameImplicitsSuite]
   enableSuite[RapidsDatasetOptimizationSuite]
   enableSuite[RapidsDataFrameWriterV2Suite]
@@ -557,5 +550,37 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsPersistedViewTestSuite]
   enableSuite[RapidsRowDataSourceStrategySuite]
   enableSuite[RapidsConfigBehaviorSuite]
+  enableSuite[RapidsHigherOrderFunctionsSuite]
+  enableSuite[RapidsLiteralExpressionSuite]
+  enableSuite[RapidsNondeterministicSuite]
+  // The timestamp tests use the SPARK-40851 zone list in the shared RAPIDS replacements.
+  enableSuite[RapidsTryCastSuite]
+    .exclude("SPARK-35711: cast timestamp without time zone to timestamp with local time zone", ADJUST_UT("Replaced by testRapids coverage with the SPARK-40851 zone list. See https://github.com/NVIDIA/cudf-spark/issues/16971."))
+    .exclude("SPARK-35719: cast timestamp with local time zone to timestamp without timezone", ADJUST_UT("Replaced by testRapids coverage with the SPARK-40851 zone list. See https://github.com/NVIDIA/cudf-spark/issues/16971."))
+  // P1 recovery: restore each case after its linked issue is fixed and CPU/GPU pass.
+  enableSuite[RapidsAnsiCastSuiteWithAnsiModeOn]
+    .exclude("ANSI mode: Throw exception on casting out-of-range value to int type", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16856"))
+    .exclude("cast from array III", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16857"))
+    .exclude("cast from map III", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16857"))
+    .exclude("cast from struct III", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16857"))
+    .exclude("SPARK-35711: cast timestamp without time zone to timestamp with local time zone", ADJUST_UT("Replaced by testRapids coverage with the SPARK-40851 zone list. See https://github.com/NVIDIA/cudf-spark/issues/16971."))
+    .exclude("SPARK-35719: cast timestamp with local time zone to timestamp without timezone", ADJUST_UT("Replaced by testRapids coverage with the SPARK-40851 zone list. See https://github.com/NVIDIA/cudf-spark/issues/16971."))
+  // The replacements check both CPU and GPU shuffle readers.
+  enableSuite[RapidsCoalesceShufflePartitionsSuite]
+    .exclude("determining the number of reducers: aggregate operator", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16970"))
+    .exclude("determining the number of reducers: join operator", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
+    .exclude("determining the number of reducers: complex query 1", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
+    .exclude("determining the number of reducers: complex query 2", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
+    .exclude("SPARK-24705 adaptive query execution works correctly when exchange reuse enabled", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers and exchange reuse. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
+    .exclude("Union two datasets with different pre-shuffle partition number", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
+    .exclude("SPARK-34790: enable IO encryption in AQE partition coalescing", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers with both IO encryption settings. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
+  enableSuite[RapidsReuseExchangeAndSubquerySuite]
+  // Select RapidsHiveAggregationSuite with -DwildcardSuites to run the Hive suites.
+  enableSuite[RapidsHashAggregationQuerySuite]
+  enableSuite[RapidsApproxCountDistinctForIntervalsQuerySuite]
+    .exclude("SPARK-37138: Support Ansi Interval type in ApproxCountDistinctForIntervals",
+      ADJUST_UT("Replaced by testRapids coverage of both interval types, nonempty buckets, and GPU-to-CPU aggregate fallback. See https://github.com/NVIDIA/cudf-spark/pull/16972#discussion_r4626137888."))
+  enableSuite[RapidsHashUDAQuerySuite]
+
 }
 // scalastyle:on line.size.limit

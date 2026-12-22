@@ -17,22 +17,28 @@ package org.apache.spark.sql.rapids
 
 import java.io.{IOException, OutputStream}
 import java.net.URI
+import java.util.Collections
 import java.util.concurrent.{ExecutorService, TimeUnit}
+
+import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{CudaFatalException, HostMemoryBuffer, Rmm, RmmAllocationMode, Table,
   TableWriter}
-import com.nvidia.spark.rapids.{ColumnarOutputWriter, ColumnarOutputWriterFactory, GpuColumnVector, GpuLiteral, NvtxId, NvtxRegistry, RapidsConf, ScalableTaskCompletion, SpillableColumnarBatch}
+import com.nvidia.spark.rapids.{ColumnarOutputWriter, ColumnarOutputWriterFactory, GpuBoundReference, GpuColumnVector, GpuLiteral, NvtxId, NvtxRegistry, RapidsConf, ScalableTaskCompletion, SpillableColumnarBatch}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
+import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.io.async.{AsyncOutputStream, HostMemoryThrottle, ThrottlingExecutor, TrafficController}
 import com.nvidia.spark.rapids.jni.{CpuRetryOOM, GpuRetryOOM, GpuSplitAndRetryOOM}
+import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.spill.SpillFramework
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path}
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.mapred.TaskAttemptContext
+import org.apache.hadoop.mapreduce.{TaskAttemptContext => MRTaskAttemptContext}
 import org.apache.hadoop.util.Progressable
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.any
@@ -42,15 +48,19 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.SparkConf
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.io.FileCommitProtocol
+import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, ExprId, SortOrder}
 import org.apache.spark.sql.execution.datasources.WriteTaskStats
 import org.apache.spark.sql.rapids.GpuFileFormatWriter.GpuConcurrentOutputWriterSpec
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
-import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.util.SerializableConfiguration
 
 class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
   private var mockJobDescription: GpuWriteJobDescription = _
@@ -78,7 +88,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
           None,
           false,
           false,
-          mockJobDescription.fileIO) {
+          mockJobDescription.newFileIO(context)) {
 
     // this writer (for tests) doesn't do anything and passes through the
     // batch passed to it when asked to transform, which is done to
@@ -149,7 +159,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       false,
       Seq.empty,
       debugPath,
-      rapidsFileIO = mockJobDescription.fileIO) {
+      rapidsFileIO = mockJobDescription.newFileIO(mockTaskAttemptContext)) {
     override val tableWriter: TableWriter = mock[TableWriter]
     override def getOutputStream: OutputStream = nextWriterStream
     override def path(): String = null
@@ -659,6 +669,234 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
           .writeSpillableAndClose(any())
         // three because we wrote 3 files (15 rows, limit was 5 rows per file)
         verify(mockOutputWriter, times(3)).close()
+      }
+    }
+  }
+
+  private case class FloatingWrite(
+      partitionBits: Long, bucket: Option[Int], counter: Int, rows: Seq[Int])
+
+  private def recordFloatingWrites(
+      writer: GpuDynamicPartitionDataSingleWriter,
+      dataType: DataType): ArrayBuffer[FloatingWrite] = {
+    val writes = ArrayBuffer.empty[FloatingWrite]
+    doAnswer { invocation =>
+      val part = invocation.getArgument[Option[InternalRow]](0).get
+      val value = if (dataType == FloatType) part.getFloat(0).toDouble else part.getDouble(0)
+      val bits = java.lang.Double.doubleToRawLongBits(value)
+      val bucket = invocation.getArgument[Option[Int]](1)
+      val counter = invocation.getArgument[Int](2)
+      val output = mock[ColumnarOutputWriter]
+      doAnswer { write =>
+        val input = write.getArgument[SpillableColumnarBatch](0)
+        val rowCount = input.numRows()
+        withResource(input) { _ =>
+          withResource(input.getColumnarBatch()) { cb =>
+            withResource(GpuColumnVector.extractBases(cb).head.copyToHost()) { host =>
+              writes += FloatingWrite(bits, bucket, counter,
+                (0 until cb.numRows()).map(i => host.getInt(i)))
+            }
+          }
+        }
+        Long.box(rowCount)
+      }.when(output).writeSpillableAndClose(any())
+      output
+    }.when(writer).newWriter(any(), any(), any())
+    writes
+  }
+
+  private def floatingBatch(dataType: DataType, values: Seq[Double],
+      rows: Seq[Int], buckets: Option[Seq[Int]] = None): ColumnarBatch = {
+    withResource(ai.rapids.cudf.ColumnVector.fromDoubles(values: _*)) { doubles =>
+      closeOnExcept(GpuColumnVector.from(
+          doubles.castTo(GpuColumnVector.getNonNestedRapidsType(dataType)), dataType)) { parts =>
+        closeOnExcept(GpuColumnVector.from(
+            ai.rapids.cudf.ColumnVector.fromInts(rows: _*), IntegerType)) { data =>
+          val bucketColumns: Seq[ColumnVector] = buckets.toSeq.map { ids =>
+            GpuColumnVector.from(ai.rapids.cudf.ColumnVector.fromInts(ids: _*), IntegerType)
+          }
+          val columns = Array[ColumnVector](parts, data) ++ bucketColumns
+          new ColumnarBatch(columns, rows.size)
+        }
+      }
+    }
+  }
+
+  Seq(FloatType, DoubleType).foreach { dataType =>
+    test(s"dynamic partition data writer retries a $dataType partition split") {
+      resetMocks()
+      val batch = withResource(ai.rapids.cudf.ColumnVector.fromDoubles(
+          -0.0d, -0.0d, 0.0d, 0.0d)) { doubles =>
+        val dtype = GpuColumnVector.getNonNestedRapidsType(dataType)
+        closeOnExcept(GpuColumnVector.from(doubles.castTo(dtype), dataType)) { parts =>
+          val data = GpuColumnVector.from(
+            ai.rapids.cudf.ColumnVector.fromInts(10, 11, 20, 21), IntegerType)
+          new ColumnarBatch(Array[ColumnVector](parts, data), 4)
+        }
+      }
+      withColumnarBatchesVerifyClosed(Seq(batch)) {
+        when(mockJobDescription.customPartitionLocations)
+          .thenReturn(Map.empty[TablePartitionSpec, String])
+        var attempts = 0
+        val writer = spy(new GpuDynamicPartitionDataSingleWriter(
+            mockJobDescription, mockTaskAttemptContext, mockCommitter, None) {
+          override protected def copyToHostAsBatch(
+              input: Table, colTypes: Array[DataType]): ColumnarBatch = {
+            attempts += 1
+            if (attempts == 1) {
+              throw new GpuRetryOOM("retry after floating partition grouping")
+            }
+            super.copyToHostAsBatch(input, colTypes)
+          }
+        })
+        val writes = recordFloatingWrites(writer, dataType)
+        try {
+          writer.writeWithIterator(Iterator(batch))
+          writer.commit()
+          assert(attempts == 2)
+          assert(writes.flatMap(_.rows).sorted == Seq(10, 11, 20, 21))
+          writes.foreach { write =>
+            val expected = if (write.partitionBits == Long.MinValue) Seq(10, 11) else Seq(20, 21)
+            assert(write.partitionBits == Long.MinValue || write.partitionBits == 0L)
+            assert(write.rows.sorted == expected)
+            assert(write.bucket.isEmpty)
+            assert(write.counter == 0)
+          }
+          verify(writer, times(2)).newWriter(any(), any(), any())
+        } finally {
+          writer.releaseResources()
+        }
+      }
+    }
+
+    test(s"concurrent data writer retries a $dataType partition split") {
+      resetMocks()
+      val batch = withResource(ai.rapids.cudf.ColumnVector.fromDoubles(
+          -0.0d, -0.0d, 0.0d, 0.0d)) { doubles =>
+        val dtype = GpuColumnVector.getNonNestedRapidsType(dataType)
+        closeOnExcept(GpuColumnVector.from(doubles.castTo(dtype), dataType)) { parts =>
+          val data = GpuColumnVector.from(
+            ai.rapids.cudf.ColumnVector.fromInts(10, 11, 20, 21), IntegerType)
+          new ColumnarBatch(Array[ColumnVector](parts, data), 4)
+        }
+      }
+      withColumnarBatchesVerifyClosed(Seq(batch)) {
+        when(mockTaskAttemptContext.getConfiguration).thenReturn(new Configuration())
+        when(mockJobDescription.customPartitionLocations)
+          .thenReturn(Map.empty[TablePartitionSpec, String])
+        val sortOrder = partSpec.map(SortOrder(_, Ascending))
+        val concurrentSpec = GpuConcurrentOutputWriterSpec(9, allCols, 1, sortOrder)
+        var attempts = 0
+        val writer = spy(new GpuDynamicPartitionDataConcurrentWriter(
+            mockJobDescription, mockTaskAttemptContext, mockCommitter, concurrentSpec, None) {
+          override protected def copyToHostAsBatch(
+              input: Table, colTypes: Array[DataType]): ColumnarBatch = {
+            attempts += 1
+            // No writer may be created by either attempt before grouping succeeds.
+            verify(mockOutputWriterFactory, never())
+              .newInstance(any(), any(), any(), any(), any(), any())
+            if (attempts == 1) {
+              throw new GpuRetryOOM("retry after concurrent floating partition grouping")
+            }
+            super.copyToHostAsBatch(input, colTypes)
+          }
+        })
+        val writes = recordFloatingWrites(writer, dataType)
+        try {
+          writer.writeWithIterator(Iterator(batch))
+          writer.commit()
+          assert(attempts == 2)
+          assert(writes.flatMap(_.rows).sorted == Seq(10, 11, 20, 21))
+          writes.foreach { write =>
+            val expected = if (write.partitionBits == Long.MinValue) Seq(10, 11) else Seq(20, 21)
+            assert(write.partitionBits == Long.MinValue || write.partitionBits == 0L)
+            assert(write.rows.sorted == expected)
+            assert(write.bucket.isEmpty)
+            assert(write.counter == 0)
+          }
+          verify(writer, times(2)).newWriter(any(), any(), any())
+        } finally {
+          writer.releaseResources()
+        }
+      }
+    }
+
+    Seq(false, true).foreach { bucketed =>
+      test(s"$dataType partition rows and counters survive revisits, bucketed=$bucketed") {
+        resetMocks()
+        val values = Seq(-0.0d, 0.0d, -0.0d, 0.0d)
+        val buckets = if (bucketed) Some(Seq(0, 0, 1, 1)) else None
+        val batches = Seq(
+          floatingBatch(dataType, values, Seq(10, 20, 11, 21), buckets),
+          floatingBatch(dataType, values, Seq(12, 22, 13, 23), buckets))
+        withColumnarBatchesVerifyClosed(batches) {
+          if (bucketed) {
+            when(mockJobDescription.bucketSpec).thenReturn(Some(GpuWriterBucketSpec(
+              GpuBoundReference(2, IntegerType, nullable = false)(
+                allCols(2).exprId, allCols(2).name), _ => "")))
+          }
+          val writer = prepareDynamicPartitionSingleWriter()
+          val writes = recordFloatingWrites(writer, dataType)
+          try {
+            writer.writeWithIterator(batches.iterator)
+            writer.commit()
+            val expected = for {
+              batch <- Seq(0, 1)
+              negative <- Seq(true, false)
+              bucket <- (if (bucketed) Seq(Some(0), Some(1)) else Seq(None))
+            } yield {
+              val start = (if (negative) 10 else 20) + 2 * batch
+              val rows = bucket.map(id => Seq(start + id)).getOrElse(Seq(start, start + 1))
+              FloatingWrite(if (negative) Long.MinValue else 0L, bucket, batch, rows)
+            }
+            assert(writes.toSeq == expected)
+          } finally {
+            writer.releaseResources()
+          }
+        }
+      }
+    }
+
+    test(s"large sorted nonzero $dataType partitions retain their boundary writer") {
+      resetMocks()
+      // More than 2^21 rows exercises cuDF's arbitrary hash-group ordering.
+      val count = (1 << 21) + 16
+      val first = floatingBatch(dataType,
+        Seq(-5.0d, -1.0d, 1.0d, 5.0d).flatMap(v => Seq.fill(count / 4)(v)),
+        0 until count)
+      val second = floatingBatch(dataType, Seq(5.0d, 6.0d), Seq(count, count + 1))
+      val batches = Seq(first, second)
+      withColumnarBatchesVerifyClosed(batches) {
+        val writer = prepareDynamicPartitionSingleWriter()
+        val writes = recordFloatingWrites(writer, dataType)
+        try {
+          writer.writeWithIterator(batches.iterator)
+          writer.commit()
+          assert(writes.map(_.partitionBits).toSeq == Seq(-5.0d, -1.0d, 1.0d, 5.0d, 5.0d, 6.0d)
+            .map(java.lang.Double.doubleToRawLongBits))
+          assert(writes.forall(_.counter == 0))
+          assert(writes.flatMap(_.rows).toSeq == (0 until count + 2))
+          verify(writer, times(5)).newWriter(any(), any(), any())
+        } finally {
+          writer.releaseResources()
+        }
+      }
+    }
+
+    test(s"dynamic partition data writer with an empty $dataType batch") {
+      resetMocks()
+      val schema = StructType(Seq(StructField("part", dataType),
+        StructField("data", IntegerType)))
+      val batches = Seq(GpuColumnVector.emptyBatch(schema))
+      withColumnarBatchesVerifyClosed(batches) {
+        val writer = prepareDynamicPartitionSingleWriter()
+        try {
+          writer.writeWithIterator(batches.iterator)
+          verify(writer, never()).newWriter(any(), any(), any())
+          verify(mockOutputWriter, never()).writeSpillableAndClose(any())
+        } finally {
+          writer.releaseResources()
+        }
       }
     }
   }
@@ -1188,6 +1426,149 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     assert(interrupted)
     assert(delegate.bytesWritten == 0)
     assertClosedOnWriterThread(delegate, pool)
+  }
+
+  test("dynamic partition writer initializes FileIO lazily on write and isolates per attempt") {
+    val sharedConf = new Configuration(false)
+    sharedConf.set("rapids.test.key", "original")
+
+    val config = mock[Broadcast[FileIOConfig]]
+    when(config.value).thenReturn(new FileIOConfig(
+      "HadoopFileIO", Collections.emptyList[(String, String)]().iterator()))
+
+    val writerFileIOs = ArrayBuffer.empty[RapidsFileIO]
+    val factory = mock[ColumnarOutputWriterFactory]
+    when(factory.newInstance(any(), any(), any(), any(), any(), any())).thenAnswer { call =>
+      writerFileIOs += call.getArgument[RapidsFileIO](5)
+      val outWriter = mock[ColumnarOutputWriter]
+      when(outWriter.writeSpillableAndClose(any())).thenAnswer { writeCall =>
+        writeCall.getArgument[SpillableColumnarBatch](0).close()
+        1L
+      }
+      outWriter
+    }
+
+    val partCol = AttributeReference("p", IntegerType, nullable = false)(ExprId(0))
+    val dataCol = AttributeReference("v", StringType, nullable = false)(ExprId(1))
+    val loadedConfs = ArrayBuffer.empty[Configuration]
+    val createdFileIOs = ArrayBuffer.empty[RapidsFileIO]
+    val description = new GpuWriteJobDescription(
+      uuid = "test-job-uuid",
+      serializableHadoopConf = new SerializableConfiguration(sharedConf),
+      broadcastedFileIOConfig = config,
+      outputWriterFactory = factory,
+      allColumns = Seq(partCol, dataCol),
+      dataColumns = Seq(dataCol),
+      partitionColumns = Seq(partCol),
+      bucketSpec = None,
+      path = "/tmp/unused",
+      customPartitionLocations = Map.empty,
+      maxRecordsPerFile = 0L,
+      timeZoneId = "UTC",
+      statsTrackers = Seq.empty,
+      concurrentWriterPartitionFlushSize = 0L) {
+      override def newFileIO(context: MRTaskAttemptContext): RapidsFileIO = {
+        loadedConfs += context.getConfiguration
+        val io = spy(super.newFileIO(context))
+        createdFileIOs += io
+        io
+      }
+    }
+
+    val committer = mock[FileCommitProtocol]
+    when(committer.commitTask(any[MRTaskAttemptContext]())).thenReturn(new TaskCommitMessage(None))
+
+    GpuFileFormatWriter.executeTask(
+      description, "20260101000000", 0, 0, 0, committer, Iterator.empty, None, None, Seq.empty)
+    assert(createdFileIOs.isEmpty)
+    assert(loadedConfs.isEmpty)
+    assert(writerFileIOs.isEmpty)
+
+    for ((stageId, attemptNum) <- Seq((0, 1), (0, 2))) {
+      val batch = buildBatchWithPartitionedCol(1, 2)
+      try {
+        GpuFileFormatWriter.executeTask(
+          description,
+          "20260101000000",
+          stageId,
+          0,
+          attemptNum,
+          committer,
+          Iterator.single(batch),
+          None,
+          None,
+          Seq.empty)
+      } finally {
+        verifyClosed(Seq(batch))
+      }
+    }
+
+    val ctxCaptor = ArgumentCaptor.forClass(classOf[MRTaskAttemptContext])
+    verify(committer, times(3)).setupTask(ctxCaptor.capture())
+    val contexts = ctxCaptor.getAllValues
+
+    assert(createdFileIOs.size == 2)
+    assert(createdFileIOs(0) ne createdFileIOs(1))
+    assert(writerFileIOs.size == 4)
+    assert(writerFileIOs(0) eq createdFileIOs(0))
+    assert(writerFileIOs(1) eq createdFileIOs(0))
+    assert(writerFileIOs(2) eq createdFileIOs(1))
+    assert(writerFileIOs(3) eq createdFileIOs(1))
+
+    assert(loadedConfs.size == 2)
+    assert(loadedConfs(0) ne loadedConfs(1))
+
+    val firstCtx = contexts.get(1)
+    val secondCtx = contexts.get(2)
+    assert(firstCtx.getTaskAttemptID.getTaskID == secondCtx.getTaskAttemptID.getTaskID)
+    assert(firstCtx.getTaskAttemptID != secondCtx.getTaskAttemptID)
+
+    for (((ctx, loadedConf), io) <- Seq(
+        ((firstCtx, loadedConfs(0)), createdFileIOs(0)),
+        ((secondCtx, loadedConfs(1)), createdFileIOs(1)))) {
+      val taskConf = ctx.getConfiguration
+      val attempt = ctx.getTaskAttemptID
+      assert(loadedConf eq taskConf)
+      assert(taskConf ne sharedConf)
+      assert(taskConf.get("rapids.test.key") == "original")
+      assert(taskConf.get("mapreduce.job.id") == attempt.getJobID.toString)
+      assert(taskConf.get("mapreduce.task.id") == attempt.getTaskID.toString)
+      assert(taskConf.get("mapreduce.task.attempt.id") == attempt.toString)
+      verify(io, times(1)).close()
+    }
+
+    assert(sharedConf.get("rapids.test.key") == "original")
+    assert(sharedConf.get("mapreduce.job.id") == null)
+    assert(sharedConf.get("mapreduce.task.id") == null)
+    assert(sharedConf.get("mapreduce.task.attempt.id") == null)
+    assert(sharedConf.get("mapreduce.task.ismap") == null)
+    assert(sharedConf.get("mapreduce.task.partition") == null)
+  }
+
+  test("task completion listener closes FileIO when writer construction fails") {
+    resetMocks()
+    val fileIO = mock[RapidsFileIO]
+    when(mockJobDescription.dataColumns).thenReturn(Seq.empty)
+    when(mockJobDescription.newFileIO(mockTaskAttemptContext)).thenReturn(fileIO)
+    val failure = new RuntimeException("writer construction failed")
+    when(mockOutputWriterFactory.newInstance(any(), any(), any(), any(), any(), any()))
+      .thenThrow(failure)
+
+    val tc = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
+    TrampolineUtil.setTaskContext(tc)
+    try {
+      val thrown = intercept[RuntimeException] {
+        new GpuSingleDirectoryDataWriter(
+          mockJobDescription, mockTaskAttemptContext, mockCommitter, None)
+      }
+      assert(thrown eq failure)
+      verify(mockJobDescription, times(1)).newFileIO(mockTaskAttemptContext)
+      verify(fileIO, never()).close()
+      tc.markTaskComplete()
+      verify(fileIO, times(1)).close()
+    } finally {
+      TrampolineUtil.unsetTaskContext()
+    }
   }
 }
 

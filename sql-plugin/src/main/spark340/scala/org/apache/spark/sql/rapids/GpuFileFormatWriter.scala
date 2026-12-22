@@ -17,7 +17,7 @@
 /*** spark-rapids-shim-json-lines
 {"spark":["340"],"carryForward":"sameMinor"}
 {"spark":["350","400","420"],"carryForward":"all"}
-{"spark":["350db143","400db173"],"carryForward":"none"}
+{"spark":["400db173"],"carryForward":"none"}
 {"spark":["410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 
@@ -130,6 +130,8 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
     val description = new GpuWriteJobDescription(
       uuid = UUID.randomUUID.toString,
       serializableHadoopConf = new SerializableConfiguration(job.getConfiguration),
+      broadcastedFileIOConfig = sparkSession.sparkContext.broadcast(
+        RapidsConf.fileIOConfig(sparkSession.sessionState.conf)),
       outputWriterFactory = outputWriterFactory,
       allColumns = finalOutputSpec.outputColumns,
       dataColumns = dataColumns,
@@ -428,17 +430,8 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
     val taskAttemptId = new TaskAttemptID(taskId, sparkAttemptNumber)
 
     // Set up the attempt context required to use in the output committer.
-    val taskAttemptContext: TaskAttemptContext = {
-      // Set up the configuration object
-      val hadoopConf = description.serializableHadoopConf.value
-      hadoopConf.set("mapreduce.job.id", jobId.toString)
-      hadoopConf.set("mapreduce.task.id", taskAttemptId.getTaskID.toString)
-      hadoopConf.set("mapreduce.task.attempt.id", taskAttemptId.toString)
-      hadoopConf.setBoolean("mapreduce.task.ismap", true)
-      hadoopConf.setInt("mapreduce.task.partition", 0)
-
-      createTaskAttemptContext(description, hadoopConf, taskAttemptId)
-    }
+    val taskAttemptContext = createTaskAttemptContext(
+      description, description.newTaskConf(taskAttemptId), taskAttemptId)
 
     committer.setupTask(taskAttemptContext)
 
