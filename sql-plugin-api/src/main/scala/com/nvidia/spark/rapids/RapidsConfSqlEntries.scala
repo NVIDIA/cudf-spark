@@ -395,7 +395,8 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
   val ENABLE_NATIVE_EXPRESSIONS = conf("spark.cudf.sql.expression.native.enabled")
       .doc("Enable native expression validation. DecimalMultiplyNativeOp and RoundNativeOp " +
         "exercise cudf_spark_lib kernels. MultiplyNativeOp delegates to GpuMultiply's " +
-        "existing Arithmetic.multiply path.")
+        "existing Arithmetic.multiply path. JSON extraction parses paths natively and " +
+        "json_tuple passes literal field names directly to the named-field kernel.")
       .internal()
       .booleanConf
       .createWithDefault(false)

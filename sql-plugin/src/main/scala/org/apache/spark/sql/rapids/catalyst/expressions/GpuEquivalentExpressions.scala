@@ -382,7 +382,10 @@ object GpuEquivalentExpressions {
    * This takes a set of expressions and finds all multi-expressions that can be replaced
    * and replaces them.
    */
-  def replaceMultiExpressions(exprs: Seq[Expression], conf: SQLConf): Seq[Expression] = {
+  def replaceMultiExpressions(
+      exprs: Seq[Expression],
+      conf: SQLConf,
+      eligible: GpuCombinable => Boolean = _ => true): Seq[Expression] = {
     // GpuEquivalentExpressions is really find all expressions that will execute
     // unconditionally, or at least it will be. This gives us the ability to
     // know that if we combine expressions into multi-expressions then we will
@@ -402,7 +405,7 @@ object GpuEquivalentExpressions {
       })
     }
     equivalentExpressions.equivalenceMap.values.map(_.expr).foreach {
-      case e: GpuCombinable if isEnabled(e.getClass) =>
+      case e: GpuCombinable if eligible(e) && isEnabled(e.getClass) =>
         val key = e.getCombiner()
         combinableMap.get(key).map { c =>
           c.addExpression(e)

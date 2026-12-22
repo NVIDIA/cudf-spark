@@ -34,7 +34,8 @@ case class GpuNativeExpression(child: GpuExpression, op: NativeExprOp)
     case rnd: GpuRoundBase => rnd.ansiEnabled || rnd.hasSideEffects
     case _ => child.hasSideEffects
   }
-  override def disableTieredProjectCombine: Boolean = true
+  // All field extractions must share one native struct in the preceding tier.
+  override def disableTieredProjectCombine: Boolean = op != MultiGetJsonObjectNativeOp
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = child match {
     case _: GpuBoundReference => child.columnarEval(batch)
     case _ => op.eval(child, batch)

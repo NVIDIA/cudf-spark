@@ -134,7 +134,8 @@ def test_get_json_object_quoted_question():
         exist_classes='GpuGetJsonObject')
 
 
-def test_multi_get_json_object_quoted_question():
+@pytest.mark.parametrize('native', [False, True])
+def test_multi_get_json_object_quoted_question(native):
     schema = StructType([StructField("jsonStr", StringType())])
     data = [[r'{"?":"QUESTION","a?b":"EMBEDDED","outer":{"?":"NESTED"}}']]
 
@@ -143,10 +144,13 @@ def test_multi_get_json_object_quoted_question():
             f.get_json_object('jsonStr',r'''$['?']''').alias('question'),
             f.get_json_object('jsonStr',r'''$['a?b']''').alias('embedded'),
             f.get_json_object('jsonStr',r'''$.outer['?']''').alias('nested')),
-        exist_classes='GpuProjectExec,GpuGetJsonObject')
+        conf={'spark.cudf.sql.expression.native.enabled': str(native).lower()},
+        exist_classes='GpuProjectExec,' + ('GpuMultiGetJsonObject' if native else 'GpuGetJsonObject'),
+        non_exist_classes='GpuCpuBridgeExpression')
 
 
-def test_multi_get_json_object_all_invalid_paths():
+@pytest.mark.parametrize('native', [False, True])
+def test_multi_get_json_object_all_invalid_paths(native):
     schema = StructType([StructField("jsonStr", StringType())])
     data = [['{"a":"A"}']]
 
@@ -155,7 +159,9 @@ def test_multi_get_json_object_all_invalid_paths():
             'get_json_object(jsonStr, CAST(NULL AS STRING)) AS null_path',
             'get_json_object(jsonStr, "$[") AS malformed_path',
             'get_json_object(jsonStr, "not_a_path") AS missing_root'),
-        exist_classes='GpuProjectExec,GpuGetJsonObject')
+        conf={'spark.cudf.sql.expression.native.enabled': str(native).lower()},
+        exist_classes='GpuProjectExec,' + ('GpuMultiGetJsonObject' if native else 'GpuGetJsonObject'),
+        non_exist_classes='GpuCpuBridgeExpression')
 
 
 def test_get_json_object_escaped_string_data():
