@@ -333,7 +333,16 @@ def test_delta_row_tracking_rejects_reserved_row_index_column(spark_tmp_path):
         "in combination with _metadata.row_index column.")
 
 
-@pytest.mark.parametrize("unsupported", ["file_path", "row_index", "chunked", "multithreaded"])
+@pytest.mark.parametrize("projection", ["_metadata", "_metadata.*"])
+def test_delta_row_tracking_whole_metadata_fallback(row_tracking_table, projection):
+    assert_gpu_fallback_collect(
+        lambda spark: _read(spark, row_tracking_table).selectExpr(projection),
+        "FileSourceScanExec", conf=_CONF)
+
+
+@pytest.mark.parametrize("unsupported", [
+    "file_path", "row_index", "chunked", "multithreaded", "auto", "coalescing",
+])
 def test_delta_row_tracking_scan_fallback(row_tracking_table, unsupported):
     conf = dict(_CONF)
     columns = ["_metadata.row_id"]
@@ -342,7 +351,7 @@ def test_delta_row_tracking_scan_fallback(row_tracking_table, unsupported):
     elif unsupported == "chunked":
         conf["spark.rapids.sql.reader.chunked"] = "true"
     else:
-        conf["spark.rapids.sql.format.parquet.reader.type"] = "MULTITHREADED"
+        conf["spark.rapids.sql.format.parquet.reader.type"] = unsupported.upper()
     assert_gpu_fallback_collect(
         lambda spark: _read(spark, row_tracking_table).selectExpr(*columns),
         "FileSourceScanExec", conf=conf)
