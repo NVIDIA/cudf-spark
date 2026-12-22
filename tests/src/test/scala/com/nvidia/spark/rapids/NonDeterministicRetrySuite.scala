@@ -460,9 +460,10 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
         val sbRetry = closeOnExcept(buildBatch()) { cb =>
           SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
         }
-        assertThrows[IllegalStateException] {
+        val ex = intercept[IllegalStateException] {
           retryProj.projectAndCloseWithRetrySingleBatch(sbRetry)
         }
+        assert(ex.getMessage.contains("only inside a checkpoint-restore context"))
       } finally {
         RetryStateTracker.clearCurThreadRetrying()
       }
@@ -479,34 +480,50 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
         Seq(mixedExpr()), batchAttrs, conf, Map.empty)
       RetryStateTracker.setCurThreadRetrying(true)
       try {
-        assertThrows[IllegalStateException] {
+        val ex = intercept[IllegalStateException] {
           GpuFilter.filterAndClose(
             buildBatch(), retryCond, NoopMetric, NoopMetric, NoopMetric).toVector
         }
+        assert(ex.getMessage.contains("only inside a checkpoint-restore context"))
       } finally {
         RetryStateTracker.clearCurThreadRetrying()
       }
     }
   }
 
-  test("withNoRetryContext restores context depth when block throws") {
+  test("withNoRetryContext restores context depth across nested calls and throws") {
     val uuid = newGpuUuid()
     withResource(buildBatch()) { cb =>
-      assertThrows[IllegalStateException] {
+      val beforeEx = intercept[IllegalStateException] {
         uuid.columnarEval(cb)
       }
-      val err = intercept[RuntimeException] {
+      assert(beforeEx.getMessage.contains("outside of a checkpoint-restore context"))
+      val outerErr = intercept[RuntimeException] {
         GpuExpressionRetryable.withNoRetryContext(Seq(uuid)) {
           withResource(uuid.columnarEval(cb)) { col =>
             assert(col.getRowCount == NUM_ROWS)
           }
-          throw new RuntimeException("injected failure")
+          val innerErr = intercept[RuntimeException] {
+            GpuExpressionRetryable.withNoRetryContext(Seq(uuid)) {
+              withResource(uuid.columnarEval(cb)) { col =>
+                assert(col.getRowCount == NUM_ROWS)
+              }
+              throw new RuntimeException("inner failure")
+            }
+          }
+          assert(innerErr.getMessage == "inner failure")
+          // Outer no-retry context (depth 1) must still be active after inner exits
+          withResource(uuid.columnarEval(cb)) { col =>
+            assert(col.getRowCount == NUM_ROWS)
+          }
+          throw new RuntimeException("outer failure")
         }
       }
-      assert(err.getMessage == "injected failure")
-      assertThrows[IllegalStateException] {
+      assert(outerErr.getMessage == "outer failure")
+      val afterEx = intercept[IllegalStateException] {
         uuid.columnarEval(cb)
       }
+      assert(afterEx.getMessage.contains("outside of a checkpoint-restore context"))
     }
   }
 

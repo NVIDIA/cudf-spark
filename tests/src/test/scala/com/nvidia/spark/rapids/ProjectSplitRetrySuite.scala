@@ -16,16 +16,19 @@
 
 package com.nvidia.spark.rapids
 
+import scala.collection.mutable
+
 import ai.rapids.cudf.ColumnVector
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
-import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.jni.{GpuRetryOOM, GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.shims.ShimUnaryExpression
 
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, ExprId,
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId,
   NamedExpression}
 import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.internal.SQLConf
@@ -276,6 +279,63 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
       }
       assert(outputs.head === outputs(1))
       assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
+    }
+  }
+
+  private case class GpuInjectOomSequence(
+      child: Expression,
+      failures: mutable.Queue[Option[Throwable]])
+    extends ShimUnaryExpression with GpuExpression {
+    override def dataType: DataType = child.dataType
+    override def nullable: Boolean = child.nullable
+    override lazy val retryable: Boolean = true
+    override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+      if (failures.nonEmpty) {
+        failures.dequeue().foreach(throw _)
+      }
+      child.asInstanceOf[GpuExpression].columnarEval(batch)
+    }
+  }
+
+  test("flat and tiered GpuUuid split-retry restores non-zero rowOffset on second-half retry") {
+    Seq(false, true).foreach { useTiered =>
+      val outputs = Seq(true, false).map { injectFailures =>
+        val failures = if (injectFailures) {
+          mutable.Queue[Option[Throwable]](
+            Some(new GpuSplitAndRetryOOM("test: split full batch")),
+            None,
+            Some(new GpuRetryOOM("test: retry second half after first half committed")))
+        } else {
+          mutable.Queue.empty[Option[Throwable]]
+        }
+        val addOne = GpuAdd(
+          GpuBoundReference(0, IntegerType, true)(NamedExpression.newExprId, "int"),
+          GpuLiteral(1, IntegerType),
+          failOnError = false)()
+        val exprs: Seq[GpuExpression] = Seq(
+          GpuAlias(GpuUuid(RAND_SEED.toLong, doContextCheck = true), "uuid")(),
+          GpuAlias(GpuInjectOomSequence(addOne, failures), "plus_one")())
+        val tierOpt = if (useTiered) {
+          val tier = GpuBindReferences.bindGpuReferencesTiered(
+            exprs, batchAttrs, new SQLConf(), Map.empty)
+          assert(tier.areAllRetryable)
+          Some(tier)
+        } else {
+          None
+        }
+        val sb = newSpillable()
+        val out = tierOpt.map(_.projectAndCloseWithRetrySingleBatch(sb))
+          .getOrElse(GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprs))
+        assert(failures.isEmpty)
+        withResource(out) { cb =>
+          val uuids = withResource(cb.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
+            (0 until cb.numRows()).map(i => h.getUTF8String(i).toString)
+          }
+          (collectInts(cb, 1).toSeq, uuids)
+        }
+      }
+      assert(outputs.head === outputs(1))
+      assert(outputs.head._2.toSet.size === NUM_ROWS)
     }
   }
 
