@@ -551,7 +551,8 @@ def test_get_json_object_single_wildcard_surrogate_raw_value():
 def test_get_json_object_lone_surrogate_row_isolation():
     """A row nulled by a lone surrogate must not disturb its neighbours or later values in the
     same document: each row writes its own output slot, and the surrogate check is per token.
-    Alternating nulled and clean rows cross the 32- and 64-row validity-mask edges."""
+    The 73 rows are put in one partition so the alternating nulled and clean rows cross the
+    32- and 64-row validity-mask edges."""
     data = []
     for i in range(70):
         if i % 2 == 0:
@@ -565,7 +566,8 @@ def test_get_json_object_lone_surrogate_row_isolation():
     ]
     schema = StructType([StructField("jsonStr", StringType())])
     assert_cpu_and_gpu_are_equal_collect_with_capture(
-        lambda spark: spark.createDataFrame(data, schema=schema).select(
+        lambda spark: spark.createDataFrame(
+            spark.sparkContext.parallelize(data, 1), schema=schema).select(
             f.get_json_object('jsonStr', '$.a')),
         exist_classes='GpuGetJsonObject')
 
