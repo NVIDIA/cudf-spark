@@ -692,14 +692,16 @@ object GpuOverrides extends Logging {
     }
 
     val aqeSubPlan = findRootProcessingNode(adaptivePlan.executedPlan)
-    aqeSubPlan match {
+    if (RapidsMeta.requiredCpuPlanReasons(adaptivePlan).nonEmpty) {
+      false
+    } else aqeSubPlan match {
       case _: GpuExec =>
         // plan is already on the GPU
         true
       case p =>
         // see if the root processing node of the current subplan will translate to the GPU
         val meta = GpuOverrides.wrapAndTagPlan(p, conf)
-        meta.canThisBeReplaced && p.getTagValue(RapidsMeta.requiredCpuPlanTag).isEmpty
+        meta.canThisBeReplaced && RapidsMeta.requiredCpuPlanReasons(p).isEmpty
     }
   }
 

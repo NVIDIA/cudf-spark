@@ -985,7 +985,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
     GpuOverrideUtil.tryOverride { plan =>
     this.rapidsConf = new RapidsConf(plan.conf)
     val gpuSqlEnabled = rapidsConf.isSqlEnabled && rapidsConf.isSqlExecuteOnGPU
-    if (gpuSqlEnabled && plan.getTagValue(RapidsMeta.requiredCpuPlanTag).isEmpty) {
+    if (gpuSqlEnabled && RapidsMeta.requiredCpuPlanReasons(plan).isEmpty) {
       GpuOverrides.logDuration(rapidsConf.shouldExplain,
         t => f"GPU plan transition optimization took $t%.2f ms") {
         var updatedPlan = DeltaProvider().pruneFileMetadata(plan)

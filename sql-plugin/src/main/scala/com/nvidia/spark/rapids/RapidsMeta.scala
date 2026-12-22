@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag, UnaryLike}
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.{ScalarSubquery, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
@@ -66,9 +66,43 @@ final class NoRuleDataFromReplacementRule extends DataFromReplacementRule {
 
 object RapidsMeta {
   val gpuSupportedTag = TreeNodeTag[Set[String]]("rapids.gpu.supported")
-  private[rapids] val requiredCpuPlanTag = TreeNodeTag[String]("rapids.plan.requiresCpu")
+  private[rapids] val requiredCpuPlanTag = TreeNodeTag[Set[String]]("rapids.plan.requiresCpu")
   private[rapids] final val NOT_ALL_EXPRS_REPLACEABLE_MSG = "not all expressions can be replaced"
   private[rapids] final val CANNOT_CONVERT_TO_GPU_MSG = "Cannot be converted to GPU"
+
+  // Query stages and adaptive plans hide their physical plans from ordinary children
+  // traversal. Do not visit expression subqueries: their row-execution boundary is separate.
+  private def foreachCpuPlanNode(plan: SparkPlan)(f: SparkPlan => Unit): Unit = {
+    val visited = new java.util.IdentityHashMap[SparkPlan, java.lang.Boolean]()
+    def visit(node: SparkPlan): Unit = {
+      if (visited.put(node, java.lang.Boolean.TRUE) == null) {
+        f(node)
+        node match {
+          case adaptive: AdaptiveSparkPlanExec =>
+            visit(adaptive.inputPlan)
+            visit(adaptive.executedPlan)
+          case stage: QueryStageExec => visit(stage.plan)
+          case _ => node.children.foreach(visit)
+        }
+      }
+    }
+    visit(plan)
+  }
+
+  private[rapids] def requireCpuPlan(plan: SparkPlan, because: String): Unit = {
+    foreachCpuPlanNode(plan) { node =>
+      val reasons = node.getTagValue(requiredCpuPlanTag).getOrElse(Set.empty)
+      node.setTagValue(requiredCpuPlanTag, reasons + because)
+    }
+  }
+
+  private[rapids] def requiredCpuPlanReasons(plan: SparkPlan): Set[String] = {
+    val reasons = mutable.Set.empty[String]
+    foreachCpuPlanNode(plan) { node =>
+      reasons ++= node.getTagValue(requiredCpuPlanTag).getOrElse(Set.empty)
+    }
+    reasons.toSet
+  }
 
   def noNeedToReplaceReason(klass: Class[_]) = s"there is no need to replace $klass"
 }
@@ -220,11 +254,7 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
     case Some(ancestor) => ancestor.entirePlanMustRunOnCpu(because)
     case None => wrapped match {
       case plan: SparkPlan =>
-        val tag = RapidsMeta.requiredCpuPlanTag
-        if (!plan.getTagValue(tag).contains(because)) {
-          // AQE can plan a query stage separately from the expression that tagged the plan.
-          plan.foreach(_.setTagValue(tag, because))
-        }
+        RapidsMeta.requireCpuPlan(plan, because)
       case _ =>
     }
   }
@@ -723,16 +753,11 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
   }
 
   def getReasonsNotToReplaceEntirePlan: Set[String] = {
-    wrapped.getTagValue(RapidsMeta.requiredCpuPlanTag) match {
-      case Some(reason) => Set(reason)
-      case None =>
-        val childReasons = childPlans.flatMap(_.getReasonsNotToReplaceEntirePlan)
-        if (conf.allowDisableEntirePlan) {
-          entirePlanExcludedReasons ++ childReasons
-        } else {
-          childReasons.toSet
-        }
+    def optionalReasons(meta: SparkPlanMeta[_]): Set[String] = {
+      meta.entirePlanExcludedReasons ++ meta.childPlans.flatMap(optionalReasons)
     }
+    val optional = if (conf.allowDisableEntirePlan) optionalReasons(this) else Set.empty[String]
+    RapidsMeta.requiredCpuPlanReasons(wrapped) ++ optional
   }
 
   // For adaptive execution we have to ensure we mark everything properly

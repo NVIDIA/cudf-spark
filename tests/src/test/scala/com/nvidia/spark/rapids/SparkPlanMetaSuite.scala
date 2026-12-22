@@ -25,12 +25,36 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Range}
 import org.apache.spark.sql.catalyst.plans.physical.{IdentityBroadcastMode, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{RangeExec, SparkPlan}
+import org.apache.spark.sql.execution.{ProjectExec, RangeExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.rapids.execution.GpuBroadcastExchangeExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class SparkPlanMetaSuite extends SparkQueryCompareTestSuite {
+  test("mandatory CPU reasons survive retagging and merge with optional reasons") {
+    Seq(false, true).foreach { allowOptional =>
+      val child = RangeExec(Range(0L, 10L, 1L, Some(1)))
+      val root = ProjectExec(child.output, child)
+      val conf = new RapidsConf(Map(
+        RapidsConf.ALLOW_DISABLE_ENTIRE_PLAN.key -> allowOptional.toString))
+      val meta = GpuOverrides.wrapAndTagPlan(root, conf)
+      meta.entirePlanMustRunOnCpu("first")
+      child.unsetTagValue(RapidsMeta.requiredCpuPlanTag)
+      meta.entirePlanMustRunOnCpu("first")
+      assert(child.getTagValue(RapidsMeta.requiredCpuPlanTag).contains(Set("first")))
+      meta.childPlans.head.entirePlanMustRunOnCpu("second")
+      assert(root.getTagValue(RapidsMeta.requiredCpuPlanTag).contains(Set("first", "second")))
+      assert(child.getTagValue(RapidsMeta.requiredCpuPlanTag).contains(Set("first", "second")))
+      // A fresh ancestor has no tag. A new reason on the child must still be reported.
+      root.unsetTagValue(RapidsMeta.requiredCpuPlanTag)
+      child.setTagValue(RapidsMeta.requiredCpuPlanTag, Set("first", "second", "child-only"))
+      meta.entirePlanWillNotWork("optional")
+      val expected = Set("first", "second", "child-only") ++
+        (if (allowOptional) Set("optional") else Set.empty[String])
+      assert(meta.getReasonsNotToReplaceEntirePlan == expected)
+    }
+  }
+
   test("AQE exchange conversion preserves all tags") {
     val child = RangeExec(Range(0L, 10L, 1L, Some(1)))
     val exchanges = Seq(

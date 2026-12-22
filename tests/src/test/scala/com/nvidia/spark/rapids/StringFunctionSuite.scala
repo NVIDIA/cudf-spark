@@ -20,8 +20,9 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.{RangeExec, RowToColumnarExec, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.functions.{col, lower, upper}
 import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuRegExpUtils}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
@@ -190,6 +191,66 @@ object TestCodepoints {
 }
 
 class StringOperatorsSuite extends SparkQueryCompareTestSuite {
+  test("coalesce skips substring_index with a dynamic minimum count") {
+    val conf = minCountFilterConf
+    def query(spark: SparkSession): DataFrame = spark.sql(
+      """SELECT coalesce(if(id < 2, 'ok', null),
+        |  substring_index('a', 'a', if(id = 0, 1, -2147483648))) AS out
+        |FROM range(0, 2, 1, 1)""".stripMargin)
+    val expected = withCpuSparkSession(spark => query(spark).collect().toSeq, conf)
+    assert(expected == Seq(Row("ok"), Row("ok")))
+    withGpuSparkSession(spark => {
+      val df = query(spark)
+      assert(df.collect().toSeq == expected)
+      assertRowPlan(df.queryExecution.executedPlan)
+    }, conf)
+  }
+
+  test("an untagged columnar wrapper preserves mandatory CPU execution") {
+    withGpuSparkSession(spark => {
+      val child = RangeExec(org.apache.spark.sql.catalyst.plans.logical.Range(
+        0L, 3L, 1L, Some(1)))
+      RapidsMeta.requireCpuPlan(child, "test mandatory row execution")
+      val wrapper = RowToColumnarExec(child)
+      assert(wrapper.getTagValue(RapidsMeta.requiredCpuPlanTag).isEmpty)
+      assertRowPlan(new GpuTransitionOverrides(spark).apply(wrapper))
+    }, minCountFilterConf.set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+      "RowToColumnarExec,RangeExec"))
+  }
+
+  test("AQE join rewrites preserve mandatory CPU execution across query stages") {
+    val conf = minCountFilterConf
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "10485760")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,SortExec,SortMergeJoinExec," +
+          "BroadcastHashJoinExec,BroadcastExchangeExec,AQEShuffleReadExec")
+    def joined(spark: SparkSession): DataFrame = {
+      def side = spark.range(0, 4, 1, 1).where(
+        "id < 3 AND substring_index(if(id < 3, null, 'a'), 'a', -2147483648) IS NULL")
+        .repartition(2)
+      val left = side
+      val right = side.selectExpr("id AS rid")
+      left.join(right, left("id") === right("rid"))
+    }
+    val expected = withCpuSparkSession(spark => joined(spark).collect().toSet, conf)
+    assert(expected == Set(Row(0L, 0L), Row(1L, 1L), Row(2L, 2L)))
+    withGpuSparkSession(spark => {
+      val df = joined(spark)
+      val adaptive = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+      assert(PlanUtils.findOperators(adaptive,
+        _.isInstanceOf[SortMergeJoinExec]).nonEmpty)
+      assert(df.collect().toSet == expected)
+      val finalPlan = adaptive.executedPlan
+      assert(PlanUtils.findOperators(finalPlan,
+        _.isInstanceOf[BroadcastHashJoinExec]).nonEmpty, finalPlan)
+      assert(PlanUtils.findOperators(finalPlan, _.isInstanceOf[QueryStageExec]).nonEmpty)
+      assertRowPlan(finalPlan)
+      assert(!GpuOverrides.probablyGpuPlan(adaptive, new RapidsConf(adaptive.conf)))
+    }, conf)
+  }
+
   private val minCountOnThirdRow = "substring_index(if(id < 2, null, 'a'), 'a', -2147483648)"
 
   private def assertRowPlan(plan: SparkPlan): Unit = {

@@ -1793,11 +1793,13 @@ class SubstringIndexMeta(
 
   // Spark can throw NegativeArraySizeException for Int.MinValue. Both GPU and CPU
   // bridge evaluation can visit rows that a conditional or LIMIT would skip.
-  private lazy val hasMinCount = GpuOverrides.extractLit(expr.third).exists(_.value == Int.MinValue)
+  private lazy val requiresRowEvaluation =
+    !GpuOverrides.extractLit(expr.third).exists(_.value != Int.MinValue)
 
   override def tagExprForGpu(): Unit = {
-    if (hasMinCount) {
-      val reason = "substring_index with Int.MinValue requires row-wise evaluation"
+    if (requiresRowEvaluation) {
+      val reason =
+        "substring_index with a count that may be Int.MinValue requires row-wise evaluation"
       willNotWorkOnGpu(reason)
 
       // Actions such as Dataset.isEmpty can stop early without a physical limit. Keep
@@ -1806,7 +1808,7 @@ class SubstringIndexMeta(
     }
   }
 
-  override def isBridgeCompatible: Boolean = !hasMinCount && super.isBridgeCompatible
+  override def isBridgeCompatible: Boolean = !requiresRowEvaluation && super.isBridgeCompatible
 
   override def convertToGpu(
       column: Expression,
