@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -30,6 +30,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, Partitioning}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionRetryable
 import org.apache.spark.sql.rapids.execution.python.shims.{GpuGroupedPythonRunnerFactory, PythonArgumentUtils}
 import org.apache.spark.sql.rapids.shims.DataTypeUtilsShim
 import org.apache.spark.sql.types.{StructField, StructType}
@@ -123,7 +124,7 @@ case class GpuAggregateInPandasExec(
     }.toArray)
 
     // Start processing
-    child.executeColumnar().mapPartitionsInternal { inputIter =>
+    child.executeColumnar().mapPartitionsWithIndexInternal { (partIndex, inputIter) =>
       val context = TaskContext.get()
 
       if (isPythonOnGpuEnabled) {
@@ -138,11 +139,16 @@ case class GpuAggregateInPandasExec(
         childOutput, allMetrics)
       val pyInputRefs = GpuBindReferences.bindGpuReferences(udfArgs.flattenedArgs,
         childOutput, allMetrics)
+      val inputExprs = groupingRefs ++ pyInputRefs
+      GpuNondeterministic.initializeAll(inputExprs, partIndex)
+      val inputRetryables = GpuExpressionsUtils.collectRetryables(inputExprs)
       val miniIter = inputIter.map { batch =>
         mNumInputBatches += 1
         mNumInputRows += batch.numRows()
         withResource(batch) { b =>
-          GpuProjectExec.project(b, groupingRefs ++ pyInputRefs)
+          GpuExpressionRetryable.withNoRetryContext(inputRetryables) {
+            GpuProjectExec.project(b, inputExprs)
+          }
         }
       }
 
@@ -204,12 +210,16 @@ case class GpuAggregateInPandasExec(
         val combinedAttrs = gpuGroupingExpressions.map(_.toAttribute) ++ pyOutAttributes
         val resultRefs = GpuBindReferences.bindGpuReferences(resultExprs, combinedAttrs,
           allMetrics)
+        GpuNondeterministic.initializeAll(resultRefs, partIndex)
+        val resultRetryables = GpuExpressionsUtils.collectRetryables(resultRefs)
         // Gets the combined batch for each group and projects for the output.
         new CombiningIterator(batchProducer.getBatchQueue, pyOutputIterator,
             pyRunner.asInstanceOf[GpuArrowOutput], mNumOutputRows,
             mNumOutputBatches).map { combinedBatch =>
           withResource(combinedBatch) { batch =>
-            GpuProjectExec.project(batch, resultRefs)
+            GpuExpressionRetryable.withNoRetryContext(resultRetryables) {
+              GpuProjectExec.project(batch, resultRefs)
+            }
           }
         }
       } else {
