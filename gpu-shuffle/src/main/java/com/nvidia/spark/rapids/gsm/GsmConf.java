@@ -68,7 +68,8 @@ public final class GsmConf {
     private static final String COMPRESS_THREADS_KEY = gsmKey("codecCompressThreads");
     private static final String COMPRESS_GROUP_SIZE_KEY = gsmKey("compress.groupSize");
     private static final String COMPRESS_LOG_MS_KEY = gsmKey("compress.logMs");
-    private static final String IPC_COMPRESS_FRAME_BYTES_KEY = gsmKey("ipcCompressFrameBytes");
+    private static final String COMPRESS_SCRATCH_RETAIN_BYTES_KEY =
+        gsmKey("compress.scratchRetainBytes");
     private static final String DROP_LOCAL_AFTER_DISK_KEY = gsmKey("compress.dropLocalAfterDisk");
 
     // Disk sink.
@@ -159,10 +160,11 @@ public final class GsmConf {
         return longConf(COMPRESS_LOG_MS_KEY, "200");
     }
 
-    /** Raw frame size whose compressed bound sizes each compressor thread's scratch (default
-     *  128m). */
-    public long ipcCompressFrameBytes() {
-        return byteConf(IPC_COMPRESS_FRAME_BYTES_KEY, "128m");
+    /** Partitions up to this many raw bytes compress into a scratch buffer each compressor
+     *  thread keeps, sized to the codec's compressed bound for this many bytes; larger ones use a
+     *  buffer freed after the copy (default 128m). */
+    public long compressScratchRetainBytes() {
+        return byteConf(COMPRESS_SCRATCH_RETAIN_BYTES_KEY, "128m");
     }
 
     /** Free a block's memory as soon as it drains to disk instead of queueing it for eviction

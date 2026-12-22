@@ -67,7 +67,7 @@ class GsmConfSuite extends AnyFunSuite {
     assert(c.codecCompressThreads() === math.min(16, halfCores))
     assert(c.compressGroupSize(7) === 7)
     assert(c.compressLogMs() === 200L)
-    assert(c.ipcCompressFrameBytes() === 128 * MiB)
+    assert(c.compressScratchRetainBytes() === 128 * MiB)
     assert(!c.dropLocalAfterDisk())
     assert(!c.diskSinkDisabled())
     assert(c.diskSinkThreads() === 128)
@@ -96,7 +96,7 @@ class GsmConfSuite extends AnyFunSuite {
       "spark.cudf.gsm.codecCompressThreads" -> "3",
       "spark.cudf.gsm.compress.groupSize" -> "5",
       "spark.cudf.gsm.compress.logMs" -> "10",
-      "spark.cudf.gsm.ipcCompressFrameBytes" -> "1m",
+      "spark.cudf.gsm.compress.scratchRetainBytes" -> "1m",
       "spark.cudf.gsm.compress.dropLocalAfterDisk" -> "true",
       "spark.cudf.gsm.diskSink.disabled" -> "TRUE",
       "spark.cudf.gsm.diskSinkThreads" -> "4",
@@ -114,7 +114,7 @@ class GsmConfSuite extends AnyFunSuite {
     assert(c.codecCompressThreads() === 3)
     assert(c.compressGroupSize(7) === 5)
     assert(c.compressLogMs() === 10L)
-    assert(c.ipcCompressFrameBytes() === MiB)
+    assert(c.compressScratchRetainBytes() === MiB)
     assert(c.dropLocalAfterDisk())
     assert(c.diskSinkDisabled())
     assert(c.diskSinkThreads() === 4)
@@ -125,7 +125,8 @@ class GsmConfSuite extends AnyFunSuite {
   }
 
   test("a byte size without a unit is bytes") {
-    assert(conf("spark.cudf.gsm.ipcCompressFrameBytes" -> "4096").ipcCompressFrameBytes() === 4096L)
+    val c = conf("spark.cudf.gsm.compress.scratchRetainBytes" -> "4096")
+    assert(c.compressScratchRetainBytes() === 4096L)
   }
 
   test("ingestBudgetBytes defaults to the configured pinnedPoolSize") {
@@ -167,7 +168,7 @@ class GsmConfSuite extends AnyFunSuite {
       ("spark.cudf.gsm.diskSinkThreads", "many", _.diskSinkThreads()),
       ("spark.cudf.gsm.codecCompressThreads", "9999999999", _.codecCompressThreads()),
       ("spark.cudf.gsm.compress.logMs", "1.5", _.compressLogMs()),
-      ("spark.cudf.gsm.ipcCompressFrameBytes", "128q", _.ipcCompressFrameBytes()),
+      ("spark.cudf.gsm.compress.scratchRetainBytes", "128q", _.compressScratchRetainBytes()),
       ("spark.cudf.gsm.pinnedPoolSize", "1.5g", _.pinnedPoolSize()),
       ("spark.cudf.gsm.pageablePoolBytes", "lots", _.maxCompressedCachedMb()))
     for ((key, value, read) <- cases) {
@@ -193,7 +194,7 @@ class GsmConfSuite extends AnyFunSuite {
     val keys = Seq("pinnedPoolSize", "ingestBudgetBytes", "pageablePoolBytes",
       "maxCompressedCachedMB", "compressedPoolWaitTimeoutMs", "compress.algo",
       "compress.zstdLevel", "compress.lz4BlockSize", "codecCompressThreads",
-      "compress.groupSize", "compress.logMs", "ipcCompressFrameBytes",
+      "compress.groupSize", "compress.logMs", "compress.scratchRetainBytes",
       "compress.dropLocalAfterDisk", "diskSink.disabled", "diskSinkThreads",
       "diskSink.perFileQueue", "diskSink.directIO", "diskSink.directIOZeroCopy",
       "disk.futureAtime", "nvtx.enabled").map("spark.cudf.gsm." + _)

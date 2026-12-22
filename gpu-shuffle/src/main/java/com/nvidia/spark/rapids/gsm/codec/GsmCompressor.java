@@ -26,7 +26,7 @@ import java.util.function.IntFunction;
  * Compresses one partition with a {@code GsmCodec} into a per-thread cuDF
  * {@code HostMemoryBuffer} scratch (outside MaxDirectMemorySize, so no System.gc() via
  * java.nio.Bits). The scratch is reused per thread and grown up to {@code scratchRetainCap},
- * the codec's compressed bound for an {@code ipcCompressFrameBytes} input. Larger inputs get a
+ * the codec's compressed bound for a {@code scratchRetainBytes} input. Larger inputs get a
  * transient buffer so one oversized partition cannot pin a huge scratch.
  * The compressor owns its codec and closes it in {@code #close}.
  */
@@ -52,27 +52,27 @@ public final class GsmCompressor implements AutoCloseable {
     /**
      * @param codec the codec Spark's reader expects ({@code GsmCodec#fromConf}); the compressor
      *     takes ownership and closes it in {@code #close}
-     * @param ipcCompressFrameBytes {@code spark.cudf.gsm.ipcCompressFrameBytes}: the retained
+     * @param scratchRetainBytes {@code spark.cudf.gsm.compress.scratchRetainBytes}: the retained
      *     scratch holds {@code codec.maxCompressedLength} of this many bytes
-     * @throws IllegalArgumentException if {@code ipcCompressFrameBytes} is not in
+     * @throws IllegalArgumentException if {@code scratchRetainBytes} is not in
      *     [1, Integer.MAX_VALUE] or its compressed bound does not fit in an int; the caller
      *     then still owns {@code codec}
      */
-    public GsmCompressor(GsmCodec codec, long ipcCompressFrameBytes) {
-        this(codec, ipcCompressFrameBytes, n -> HostMemoryBuffer.allocate(n, false));
+    public GsmCompressor(GsmCodec codec, long scratchRetainBytes) {
+        this(codec, scratchRetainBytes, n -> HostMemoryBuffer.allocate(n, false));
     }
 
     /** {@code allocate} supplies every scratch buffer; tests inject failures through it. */
-    GsmCompressor(GsmCodec codec, long ipcCompressFrameBytes,
+    GsmCompressor(GsmCodec codec, long scratchRetainBytes,
                   IntFunction<HostMemoryBuffer> allocate) {
-        if (ipcCompressFrameBytes < 1 || ipcCompressFrameBytes > Integer.MAX_VALUE) {
+        if (scratchRetainBytes < 1 || scratchRetainBytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException(
-                "spark.cudf.gsm.ipcCompressFrameBytes must be in [1, " + Integer.MAX_VALUE
-                    + "], got " + ipcCompressFrameBytes);
+                "spark.cudf.gsm.compress.scratchRetainBytes must be in [1, " + Integer.MAX_VALUE
+                    + "], got " + scratchRetainBytes);
         }
         this.codec = codec;
         this.allocate = allocate;
-        this.scratchRetainCap = codec.maxCompressedLength((int) ipcCompressFrameBytes);
+        this.scratchRetainCap = codec.maxCompressedLength((int) scratchRetainBytes);
     }
 
     int scratchRetainCap() { return scratchRetainCap; }

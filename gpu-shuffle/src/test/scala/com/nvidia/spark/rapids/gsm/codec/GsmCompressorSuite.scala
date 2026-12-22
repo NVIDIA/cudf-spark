@@ -85,7 +85,7 @@ class GsmCompressorSuite extends AnyFunSuite {
     for (frame <- Seq(0L, -1L, Int.MaxValue.toLong + 1)) {
       val codec = new GsmNoneCodec
       val e = intercept[IllegalArgumentException](new GsmCompressor(codec, frame))
-      assert(e.getMessage.contains("spark.cudf.gsm.ipcCompressFrameBytes"), frame)
+      assert(e.getMessage.contains("spark.cudf.gsm.compress.scratchRetainBytes"), frame)
       codec.close()
     }
     val lz4 = new GsmLz4Codec(32 * 1024)
