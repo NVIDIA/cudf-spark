@@ -204,11 +204,16 @@ private[iceberg] case object InheritRowId extends ColumnAction {
     firstRowId match {
       case None => GpuColumnVector.columnVectorFromNull(ctx.numRows, LongType)
       case Some(base) =>
-        withResource(ctx.processor.getInheritedRowIds(ctx.numRows, base)) { inherited =>
-          ctx.column match {
-            case Some(col) => col.replaceNulls(inherited)
-            case None => inherited.incRefCount()
-          }
+        ctx.column match {
+          case Some(col) if col.getNullCount == 0 =>
+            ctx.processor.advanceRowIdPositions(ctx.numRows, base)
+            col.incRefCount()
+          case Some(col) =>
+            withResource(ctx.processor.getInheritedRowIds(ctx.numRows, base)) { inherited =>
+              col.replaceNulls(inherited)
+            }
+          case None =>
+            ctx.processor.getInheritedRowIds(ctx.numRows, base)
         }
     }
   }
@@ -808,6 +813,23 @@ class GpuParquetReaderPostProcessor(
 
   private lazy val projectsRowPosition: Boolean =
     expectedSchema.idToName().containsKey(MetadataColumns.ROW_POSITION.fieldId())
+
+  private[iceberg] def advanceRowIdPositions(
+      numRows: Int,
+      firstRowId: Long): Unit = {
+    // If `_pos` is also projected or a native deletion-vector position column is already cached,
+    // populate/reuse the shared cache so position counters advance once and overflow validation
+    // matches the materialized path.
+    if (projectsRowPosition || currentRowPositions != null) {
+      withResource(getRowPositions(numRows)) { _ =>
+        checkRowIdRange(firstRowId)
+      }
+    } else {
+      val plan = planRowPositions(numRows)
+      checkRowIdRange(firstRowId, plan.maxPosition)
+      commitPositionPlan(plan)
+    }
+  }
 
   private[iceberg] def getInheritedRowIds(
       numRows: Int,

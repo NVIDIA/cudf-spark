@@ -1368,6 +1368,130 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
       Seq[java.lang.Long](null, 904L, null), Seq(1503L, 904L, 1505L))
   }
 
+  test("Physical non-null row IDs share _pos and enforce overflow across batches") {
+    assume(supportsRowLineageInheritance,
+      "The selected Iceberg runtime does not support row lineage inheritance")
+    val rowIdFieldId = ShimUtils.rowIdFieldId()
+    val rowPosFieldId = MetadataColumns.ROW_POSITION.fieldId()
+    val rowIdType = ShadedTypes
+      .primitive(ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL)
+      .id(rowIdFieldId).named("_row_id")
+    val parquetSchema = new ShadedMessageType("test", Seq[ShadedType](rowIdType).asJava)
+    val rowIdField = Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get())
+    val rowPosField = Types.NestedField.optional(rowPosFieldId, "_pos", Types.LongType.get())
+
+    def physicalRowIdBatch(values: Seq[java.lang.Long]): ColumnarBatch = {
+      val rowIds = closeOnExcept(CudfColumnVector.fromBoxedLongs(values: _*)) { cudf =>
+        GpuColumnVector.from(cudf, LongType)
+      }
+      new ColumnarBatch(Array(rowIds), values.length)
+    }
+
+    val schemas = Seq(
+      (new Schema(rowIdField, rowPosField), 0, 1),
+      (new Schema(rowPosField, rowIdField), 1, 0))
+    schemas.foreach { case (expectedSchema, rowIdColIdx, posColIdx) =>
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, 1000L)
+      val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+        parquetSchema,
+        blockRowCounts = Seq(2L, 3L),
+        firstFileGlobalRowIndex = 500L,
+        blockFirstRowIndices = Some(Seq(500L, 900L)))
+      val processor = new GpuParquetReaderPostProcessor(
+        parquetInfo, constants, expectedSchema, shadedSchema, Map.empty)
+
+      withResource(processor.process(
+        physicalRowIdBatch(Seq[java.lang.Long](10L, 11L)))) { output =>
+        withResource(output.column(rowIdColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+          assert((0 until 2).map(i => ids.getBase.getLong(i)) == Seq(10L, 11L))
+        }
+        withResource(output.column(posColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { pos =>
+          assert((0 until 2).map(i => pos.getBase.getLong(i)) == Seq(500L, 501L))
+        }
+      }
+
+      withResource(processor.process(
+        physicalRowIdBatch(Seq[java.lang.Long](null, 20L, null)))) { output =>
+        withResource(output.column(rowIdColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+          assert((0 until 3).map(i => ids.getBase.getLong(i)) == Seq(1900L, 20L, 1902L))
+        }
+        withResource(output.column(posColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { pos =>
+          assert((0 until 3).map(i => pos.getBase.getLong(i)) == Seq(900L, 901L, 902L))
+        }
+      }
+    }
+
+    // Physical non-null `_row_id`-only batches still enforce the 64-bit overflow check.
+    val rowIdOnlySchema = new Schema(rowIdField)
+    val maxPos = 902L
+    val exactMaxFirstRowId = Long.MaxValue - maxPos
+    def newRowIdOnlyProcessor(firstRowId: Long): GpuParquetReaderPostProcessor = {
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, firstRowId)
+      val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+        parquetSchema,
+        blockRowCounts = Seq(2L, 3L),
+        firstFileGlobalRowIndex = 500L,
+        blockFirstRowIndices = Some(Seq(500L, 900L)))
+      new GpuParquetReaderPostProcessor(
+        parquetInfo, constants, rowIdOnlySchema, shadedSchema, Map.empty)
+    }
+
+    val nonNullIds = Seq[java.lang.Long](10L, 11L, 12L, 13L, 14L)
+    withResource(newRowIdOnlyProcessor(exactMaxFirstRowId).process(
+      physicalRowIdBatch(nonNullIds))) { output =>
+      withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+        assert((0 until 5).map(i => ids.getBase.getLong(i)) == Seq(10L, 11L, 12L, 13L, 14L))
+      }
+    }
+    val directOverflow = intercept[ArithmeticException] {
+      newRowIdOnlyProcessor(exactMaxFirstRowId + 1L).process(physicalRowIdBatch(nonNullIds))
+    }
+    assert(directOverflow.getMessage.contains("Iceberg row ID overflow"))
+    assert(directOverflow.getMessage.contains(s"_pos=$maxPos"))
+
+    // Native deletion-vector path with physical non-null `_row_id` also enforces overflow.
+    val nativePositions = Seq(0L, 2L, 5L)
+    val nativeMaxPos = nativePositions.last
+    val exactNativeMaxFirstRowId = Long.MaxValue - nativeMaxPos
+    def newNativeDvProcessor(firstRowId: Long): GpuParquetReaderPostProcessor = {
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, firstRowId)
+      val (parquetInfo, shadedSchema) = createParquetInfo(parquetSchema, rowCount = 6)
+      new GpuParquetReaderPostProcessor(
+        parquetInfo,
+        constants,
+        rowIdOnlySchema,
+        GpuIcebergParquetReaderUtils.withNativeRowIndex(shadedSchema),
+        Map.empty)
+    }
+    def nativeDvPhysicalBatch(values: Seq[Long]): ColumnarBatch = {
+      val rowPositions = closeOnExcept(CudfColumnVector.fromLongs(nativePositions: _*)) { col =>
+        GpuColumnVector.from(col, LongType)
+      }
+      val rowIds = closeOnExcept(rowPositions) { _ =>
+        closeOnExcept(CudfColumnVector.fromLongs(values: _*)) { col =>
+          GpuColumnVector.from(col, LongType)
+        }
+      }
+      new ColumnarBatch(Array(rowPositions, rowIds), values.length)
+    }
+
+    withResource(newNativeDvProcessor(exactNativeMaxFirstRowId).process(
+      nativeDvPhysicalBatch(Seq(30L, 31L, 32L)))) { output =>
+      withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+        assert((0 until 3).map(i => ids.getBase.getLong(i)) == Seq(30L, 31L, 32L))
+      }
+    }
+    val nativeOverflow = intercept[ArithmeticException] {
+      newNativeDvProcessor(exactNativeMaxFirstRowId + 1L).process(
+        nativeDvPhysicalBatch(Seq(30L, 31L, 32L)))
+    }
+    assert(nativeOverflow.getMessage.contains("Iceberg row ID overflow"))
+    assert(nativeOverflow.getMessage.contains(s"_pos=$nativeMaxPos"))
+  }
+
   test("native deletion-vector row index supplies _pos and shifts physical columns") {
     val dataFieldId = 1
     val rowPositionFieldId = MetadataColumns.ROW_POSITION.fieldId()
