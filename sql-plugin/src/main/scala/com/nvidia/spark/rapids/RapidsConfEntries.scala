@@ -404,17 +404,20 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.cudf.shuffle.compression.lz
   val SHUFFLE_MULTITHREADED_MAX_BYTES_IN_FLIGHT =
     conf("spark.cudf.shuffle.multiThreaded.maxBytesInFlight")
       .doc(
-        "The per-task admission budget, in bytes, for concurrent serialization or " +
-        "deserialization in the RAPIDS shuffle manager configured in \"MULTITHREADED\" mode. " +
-        "With Zstd shuffle compression, more than one reader thread, and " +
+        "The admission budget, in bytes, for concurrent serialization or deserialization in " +
+        "the RAPIDS shuffle manager configured in \"MULTITHREADED\" mode. The budget is " +
+        "enforced separately for each threaded reader iterator (when " +
+        "spark.cudf.shuffle.multiThreaded.reader.threads > 1) and for each threaded writer " +
+        "instance. A reader's decoded batch payload charge remains held until the batch is " +
+        "dequeued. With Zstd shuffle compression, more than one reader thread, and " +
         "spark.cudf.shuffle.multiThreaded.codecWorkspaceAccounting.enabled=true, the reader " +
         "charges estimated native decoder workspace as well as decoded batches. The first " +
-        "stream's workspace estimate is reused for subsequent streams in that reader task, " +
-        "and each stream's reservation remains charged until the stream closes, including " +
-        "pauses between batches. The same budget can therefore allow fewer streams to be open " +
-        "concurrently. This is not a strict task-memory or executor-memory cap: one " +
-        "oversized codec can be admitted on an empty reader, and one batch can proceed when " +
-        "only codec reservations remain. The estimate excludes Java buffers and " +
+        "stream's workspace estimate is reused for subsequent streams in that reader " +
+        "iterator, and each stream's reservation remains charged until the stream closes, " +
+        "including pauses between batches. The same budget can therefore allow fewer streams " +
+        "to be open concurrently. This is not a strict task-memory or executor-memory cap: " +
+        "one oversized codec can be admitted on an empty reader, and one batch can proceed " +
+        "when only codec reservations remain. The estimate excludes Java buffers and " +
         "dictionaries and may differ for later frames or another native Zstd build. This " +
         "should be set larger than Spark's default maxBytesInFlight (48MB). Larger budgets " +
         "allow more shuffle chunks to be processed concurrently. Account separately for " +
