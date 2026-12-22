@@ -217,7 +217,8 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
 
   private def tryAllocInternal(amount: Long,
       preferPinned: Boolean,
-      blocking: Boolean): (Option[HostMemoryBuffer], Boolean) = {
+      blocking: Boolean,
+      pageableOnly: Boolean = false): (Option[HostMemoryBuffer], Boolean) = {
     var retryCount = 0L
     var ret = Option.empty[HostAllocResult]
     var shouldRetry = false
@@ -226,16 +227,20 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
     var allocAttemptFinishedWithoutException = false
     try {
       do {
-        ret = (
-          if (preferPinned) {
+        ret = if (pageableOnly) {
+          tryAllocNonPinned(amount)
+            .map(HostAllocResult(_, isPinned = false))
+        } else {
+          (if (preferPinned) {
             tryAllocPinned(amount).map(HostAllocResult(_, isPinned = true))
           } else {
             tryAllocNonPinned(amount).map(HostAllocResult(_, isPinned = false))
           }).orElse {
-          if (preferPinned) {
-            tryAllocNonPinned(amount).map(HostAllocResult(_, isPinned = false))
-          } else {
-            tryAllocPinned(amount).map(HostAllocResult(_, isPinned = true))
+            if (preferPinned) {
+              tryAllocNonPinned(amount).map(HostAllocResult(_, isPinned = false))
+            } else {
+              tryAllocPinned(amount).map(HostAllocResult(_, isPinned = true))
+            }
           }
         }
         if (ret.isEmpty) {
@@ -280,6 +285,38 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
       shouldRetry = sr
     }
     ret
+  }
+
+  // Staged destinations must not consume pinned memory when pageable/raw budgets are full.
+  def tryAllocPageableForDeviceToHost(amount: Long): Option[HostMemoryBuffer] = {
+    if (!isUnlimited && amount > pageableLimit && amount > nonPinnedLimit) {
+      None
+    } else {
+      var shouldRetry = true
+      var ret = Option.empty[HostMemoryBuffer]
+      while (shouldRetry) {
+        val (buffer, retry) = tryAllocInternal(amount, preferPinned = false,
+          blocking = false, pageableOnly = true)
+        ret = buffer
+        shouldRetry = retry
+      }
+      ret
+    }
+  }
+
+  def allocPageableForDeviceToHost(amount: Long): HostMemoryBuffer = {
+    require(isUnlimited || amount <= pageableLimit || amount <= nonPinnedLimit,
+      s"Device-to-host allocation $amount exceeds both pageable pool and raw limits")
+    var ret = Option.empty[HostMemoryBuffer]
+    var count = 0
+    while (ret.isEmpty && count < 1000) {
+      val (buffer, _) = tryAllocInternal(amount, preferPinned = false,
+        blocking = true, pageableOnly = true)
+      ret = buffer
+      count += 1
+    }
+    ret.getOrElse(throw new CpuRetryOOM(
+      "Could not allocate pageable device-to-host buffer after 1000 retries"))
   }
 
   def alloc(amount: Long, preferPinned: Boolean = true): HostMemoryBuffer = {
@@ -327,6 +364,7 @@ private class PooledHostAlloc(nonPinnedLimit: Long, poolLimit: Long)
     // Pool sub-allocations use the reserved pool budget, not the raw budget.
     val pooled = Option(PageableMemoryPool.tryAllocate(amount))
     pooled.foreach { b =>
+      HostAlloc.markPageablePoolBuffer(b)
       trackPageableAllocation(amount)
       HostAlloc.addEventHandler(b, new OnPooledCloseCallback(b.getAddress, amount))
     }
@@ -338,7 +376,26 @@ private class PooledHostAlloc(nonPinnedLimit: Long, poolLimit: Long)
  * A new API for host memory allocation. This can be used to limit the amount of host memory.
  */
 object HostAlloc extends Logging {
+  // Track allocation provenance without inspecting cuDF's private cleaner implementation.
+  private object PageablePoolAllocation extends MemoryBuffer.EventHandler {
+    override def onClosed(refCount: Int): Unit = ()
+  }
+
+  private[rapids] def markPageablePoolBuffer(buffer: HostMemoryBuffer): Unit = {
+    addEventHandler(buffer, PageablePoolAllocation)
+  }
+
+  private[rapids] def isPageablePoolBuffer(buffer: HostMemoryBuffer): Boolean = {
+    findEventHandler(buffer) { case PageablePoolAllocation => true }.getOrElse(false)
+  }
+
   private var singleton: HostAlloc = new RawHostAlloc(-1)
+
+  def tryAllocPageableForDeviceToHost(amount: Long): Option[HostMemoryBuffer] =
+    getSingleton.tryAllocPageableForDeviceToHost(amount)
+
+  def allocPageableForDeviceToHost(amount: Long): HostMemoryBuffer =
+    getSingleton.allocPageableForDeviceToHost(amount)
 
   private def getSingleton: HostAlloc = synchronized {
     singleton
