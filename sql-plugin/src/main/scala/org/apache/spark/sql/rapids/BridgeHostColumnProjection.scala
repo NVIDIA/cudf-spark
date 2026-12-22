@@ -186,6 +186,205 @@ object BridgeHostColumnProjection
   private def cloneFunction(function: AnyRef): AnyRef =
     org.apache.spark.util.Utils.clone[AnyRef](function, bridgeSerializer)
 
+  // Spark's ScalaUDF constructor eagerly casts `function` to Function0..Function22 based on
+  // `children.size`, so slot placeholders must implement the matching Scala FunctionN trait.
+  private sealed abstract class SerializedUdfFunctionRef(
+      val index: Int,
+      val arity: Int) extends Serializable {
+    protected final def failUnexpectedInvocation(): Nothing =
+      throw new IllegalStateException(
+        s"SerializedUdfFunctionRef($index) was invoked before UDF restoration")
+
+    override def equals(other: Any): Boolean = other match {
+      case that: SerializedUdfFunctionRef =>
+        this.index == that.index && this.arity == that.arity
+      case _ => false
+    }
+
+    override def hashCode(): Int = 31 * index + arity
+  }
+
+  private object SerializedUdfFunctionRef {
+    private final class Ref0(i: Int) extends SerializedUdfFunctionRef(i, 0) with (() => Any) {
+      override def apply(): Any = failUnexpectedInvocation()
+    }
+    private final class Ref1(i: Int) extends SerializedUdfFunctionRef(i, 1) with (Any => Any) {
+      override def apply(a1: Any): Any = failUnexpectedInvocation()
+    }
+    private final class Ref2(i: Int) extends SerializedUdfFunctionRef(i, 2)
+        with ((Any, Any) => Any) {
+      override def apply(a1: Any, a2: Any): Any = failUnexpectedInvocation()
+    }
+    private final class Ref3(i: Int) extends SerializedUdfFunctionRef(i, 3)
+        with ((Any, Any, Any) => Any) {
+      override def apply(a1: Any, a2: Any, a3: Any): Any = failUnexpectedInvocation()
+    }
+    private final class Ref4(i: Int) extends SerializedUdfFunctionRef(i, 4)
+        with ((Any, Any, Any, Any) => Any) {
+      override def apply(a1: Any, a2: Any, a3: Any, a4: Any): Any = failUnexpectedInvocation()
+    }
+    private final class Ref5(i: Int) extends SerializedUdfFunctionRef(i, 5)
+        with ((Any, Any, Any, Any, Any) => Any) {
+      override def apply(a1: Any, a2: Any, a3: Any, a4: Any, a5: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref6(i: Int) extends SerializedUdfFunctionRef(i, 6)
+        with ((Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref7(i: Int) extends SerializedUdfFunctionRef(i, 7)
+        with ((Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref8(i: Int) extends SerializedUdfFunctionRef(i, 8)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref9(i: Int) extends SerializedUdfFunctionRef(i, 9)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref10(i: Int) extends SerializedUdfFunctionRef(i, 10)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref11(i: Int) extends SerializedUdfFunctionRef(i, 11)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref12(i: Int) extends SerializedUdfFunctionRef(i, 12)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref13(i: Int) extends SerializedUdfFunctionRef(i, 13)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref14(i: Int) extends SerializedUdfFunctionRef(i, 14)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref15(i: Int) extends SerializedUdfFunctionRef(i, 15)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any, a15: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref16(i: Int) extends SerializedUdfFunctionRef(i, 16)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any,
+          Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any, a15: Any, a16: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref17(i: Int) extends SerializedUdfFunctionRef(i, 17)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any,
+          Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any, a15: Any, a16: Any,
+          a17: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref18(i: Int) extends SerializedUdfFunctionRef(i, 18)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any,
+          Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any, a15: Any, a16: Any,
+          a17: Any, a18: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref19(i: Int) extends SerializedUdfFunctionRef(i, 19)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any,
+          Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any, a15: Any, a16: Any,
+          a17: Any, a18: Any, a19: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref20(i: Int) extends SerializedUdfFunctionRef(i, 20)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any,
+          Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any, a15: Any, a16: Any,
+          a17: Any, a18: Any, a19: Any, a20: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref21(i: Int) extends SerializedUdfFunctionRef(i, 21)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any,
+          Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any, a15: Any, a16: Any,
+          a17: Any, a18: Any, a19: Any, a20: Any, a21: Any): Any =
+        failUnexpectedInvocation()
+    }
+    private final class Ref22(i: Int) extends SerializedUdfFunctionRef(i, 22)
+        with ((Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any,
+          Any, Any, Any, Any, Any, Any, Any) => Any) {
+      override def apply(
+          a1: Any, a2: Any, a3: Any, a4: Any, a5: Any, a6: Any, a7: Any, a8: Any,
+          a9: Any, a10: Any, a11: Any, a12: Any, a13: Any, a14: Any, a15: Any, a16: Any,
+          a17: Any, a18: Any, a19: Any, a20: Any, a21: Any, a22: Any): Any =
+        failUnexpectedInvocation()
+    }
+
+    def apply(index: Int, arity: Int): SerializedUdfFunctionRef = arity match {
+      case 0 => new Ref0(index)
+      case 1 => new Ref1(index)
+      case 2 => new Ref2(index)
+      case 3 => new Ref3(index)
+      case 4 => new Ref4(index)
+      case 5 => new Ref5(index)
+      case 6 => new Ref6(index)
+      case 7 => new Ref7(index)
+      case 8 => new Ref8(index)
+      case 9 => new Ref9(index)
+      case 10 => new Ref10(index)
+      case 11 => new Ref11(index)
+      case 12 => new Ref12(index)
+      case 13 => new Ref13(index)
+      case 14 => new Ref14(index)
+      case 15 => new Ref15(index)
+      case 16 => new Ref16(index)
+      case 17 => new Ref17(index)
+      case 18 => new Ref18(index)
+      case 19 => new Ref19(index)
+      case 20 => new Ref20(index)
+      case 21 => new Ref21(index)
+      case 22 => new Ref22(index)
+      case other =>
+        throw new IllegalArgumentException(s"Unsupported ScalaUDF arity: $other")
+    }
+  }
+
   /**
    * Returns true if the expression tree contains any `ScalaUDF`.
    */
@@ -194,7 +393,8 @@ object BridgeHostColumnProjection
 
   /**
    * Extracts all `ScalaUDF` function objects from `expr` in `transformUp` order, returning
-   * a copy of `expr` with those function references cleared and the serialized function bytes.
+   * a copy of `expr` with those function references replaced by indexed slot placeholders and
+   * the serialized function bytes.
    *
    * Used during task serialization so per-projection UDF copies on executors are deserialized
    * directly from the driver's bytes instead of round-tripping an already-deserialized object.
@@ -203,8 +403,12 @@ object BridgeHostColumnProjection
     val functions = scala.collection.mutable.ArrayBuffer[AnyRef]()
     val stripped = expr.transformUp {
       case udf: ScalaUDF =>
+        if (udf.function.isInstanceOf[SerializedUdfFunctionRef]) {
+          throw new IllegalStateException("ScalaUDF function was already extracted")
+        }
+        val idx = functions.length
         functions += udf.function
-        udf.copy(function = null)
+        udf.copy(function = SerializedUdfFunctionRef(idx, udf.children.size))
     }
     val buf = bridgeSerializer.serialize(functions.toArray)
     val bytes = new Array[Byte](buf.remaining())
@@ -281,17 +485,19 @@ object BridgeHostColumnProjection
 
   private def cloneForBridge(
       expr: Expression,
-      nextUdfFunction: Option[() => AnyRef]): Expression = {
+      resolveUdfFunction: Option[AnyRef => AnyRef]): Expression = {
     refreshLambdaVariables(cloneExpressionPreservingSubqueries(expr)).transformUp {
       case udf: ScalaUDF =>
-        val func = nextUdfFunction match {
-          case Some(next) => next()
+        val func = resolveUdfFunction match {
+          case Some(resolve) => resolve(udf.function)
           case None =>
-            if (udf.function == null) {
-              throw new IllegalStateException(
-                "ScalaUDF function is missing and no serialized driver bytes were provided")
+            udf.function match {
+              case null | _: SerializedUdfFunctionRef =>
+                throw new IllegalStateException(
+                  "ScalaUDF function is missing and no serialized driver bytes were provided")
+              case original =>
+                cloneFunction(original)
             }
-            cloneFunction(udf.function)
         }
         udf.copy(function = func)
     }
@@ -318,20 +524,31 @@ object BridgeHostColumnProjection
       classLoader: ClassLoader = Thread.currentThread().getContextClassLoader
   ): BridgeHostColumnProjection = {
     val functions = deserializeUdfFunctions(serializedUdfFunctions, classLoader)
-    var idx = 0
-    val nextFn: () => AnyRef = () => {
-      if (idx >= functions.length) {
+    val seenSlots = new Array[Boolean](functions.length)
+    var matchedCount = 0
+    val resolveFn: AnyRef => AnyRef = {
+      case ref: SerializedUdfFunctionRef =>
+        val idx = ref.index
+        if (idx < 0 || idx >= functions.length) {
+          throw new IllegalStateException(
+            s"Serialized ScalaUDF slot $idx is out of range for ${functions.length} functions")
+        }
+        if (seenSlots(idx)) {
+          throw new IllegalStateException(
+            s"Duplicate serialized ScalaUDF slot reference $idx")
+        }
+        seenSlots(idx) = true
+        matchedCount += 1
+        functions(idx)
+      case other =>
         throw new IllegalStateException(
-          s"Expected at most ${functions.length} ScalaUDF instances, found more")
-      }
-      val fn = functions(idx)
-      idx += 1
-      fn
+          "Expected serialized ScalaUDF slot reference, found " +
+            Option(other).map(_.getClass.getName).getOrElse("null"))
     }
-    val prepared = exprs.map(cloneForBridge(_, Some(nextFn)))
-    if (idx != functions.length) {
+    val prepared = exprs.map(cloneForBridge(_, Some(resolveFn)))
+    if (matchedCount != functions.length) {
       throw new IllegalStateException(
-        s"Expected ${functions.length} ScalaUDF instances, found $idx")
+        s"Expected ${functions.length} ScalaUDF instances, found $matchedCount")
     }
     createObject(prepared)
   }

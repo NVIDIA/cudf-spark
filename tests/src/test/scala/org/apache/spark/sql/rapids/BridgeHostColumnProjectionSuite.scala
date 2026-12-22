@@ -330,18 +330,58 @@ class BridgeHostColumnProjectionSuite extends AnyFunSuite {
     assert(p1B != p2B)
   }
 
-  test("projection rejects mismatched serialized ScalaUDF count") {
+  test("projection restores ScalaUDF functions by slot index after child reordering") {
+    val udfA = new ReadObjectDoublingUDF(3L) // deserialized factor = 6
+    val udfB = new ReadObjectDoublingUDF(7L) // deserialized factor = 14
+    val expr = Add(
+      ScalaUDF(udfA, LongType, Seq(Literal(2L))),
+      ScalaUDF(udfB, LongType, Seq(Literal(5L))))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+    val strippedAdd = stripped.asInstanceOf[Add]
+    val reordered = Add(strippedAdd.right, strippedAdd.left)
+
+    val projection = BridgeHostColumnProjection.create(Seq(reordered), udfBytes)
+    val resultType = GpuColumnVector.convertFrom(LongType, true)
+    withResource(new RapidsHostColumnBuilder(resultType, 1)) { builder =>
+      projection.apply(Iterator(InternalRow.empty), Array(builder))
+      withResource(builder.build()) { result =>
+        // udfB(5) + udfA(2) = (5 * 14) + (2 * 6) = 82 (swapped binding would give 58)
+        assert(result.getLong(0) == 82L)
+      }
+    }
+  }
+
+  test("projection rejects mismatched or invalid serialized ScalaUDF slots") {
     val expr = ScalaUDF(new ReadObjectDoublingUDF(5L), LongType, Seq(Literal(1L)))
     val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
 
     intercept[IllegalStateException] {
+      BridgeHostColumnProjection.extractAndSerializeScalaUdfs(stripped)
+    }
+    intercept[IllegalStateException] {
       BridgeHostColumnProjection.create(Seq(stripped))
+    }
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(ScalaUDF(null, LongType, Seq(Literal(1L)))))
     }
     intercept[IllegalStateException] {
       BridgeHostColumnProjection.create(Seq(Literal(1L)), udfBytes)
     }
     intercept[IllegalStateException] {
       BridgeHostColumnProjection.create(Seq(Add(stripped, stripped)), udfBytes)
+    }
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(expr), udfBytes)
+    }
+
+    val twoUdfExpr = Add(
+      ScalaUDF(new ReadObjectDoublingUDF(3L), LongType, Seq(Literal(2L))),
+      ScalaUDF(new ReadObjectDoublingUDF(7L), LongType, Seq(Literal(5L))))
+    val (twoStripped, twoUdfBytes) =
+      BridgeHostColumnProjection.extractAndSerializeScalaUdfs(twoUdfExpr)
+    val leftOnly = twoStripped.asInstanceOf[Add].left
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(Add(leftOnly, leftOnly)), twoUdfBytes)
     }
   }
 

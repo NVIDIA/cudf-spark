@@ -17,15 +17,16 @@
 package com.nvidia.spark.rapids
 
 import java.io.ObjectInputStream
+import java.util.concurrent.ConcurrentLinkedQueue
 
-import ai.rapids.cudf.ColumnVector
+import ai.rapids.cudf.{ColumnVector, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.api.java.UDF1
-import org.apache.spark.sql.catalyst.expressions.{Abs, Add, BoundReference, Literal,
-  NamedExpression, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Add, Attribute, AttributeReference,
+  BoundReference, Literal, NamedExpression, ScalaUDF}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.functions.{col, sum, udf}
 import org.apache.spark.sql.types.{DataTypes, IntegerType, LongType}
@@ -67,6 +68,53 @@ private class ReadObjectDoublingScalaUDF(private var k: Int) extends (Any => Any
   }
 
   override def apply(x: Any): Any = x.asInstanceOf[Int] * k + 1
+}
+
+private class ReadObjectDoublingBinaryScalaUDF(
+    private var factor: Int,
+    argWeight: Int) extends ((Any, Any) => Any) with Serializable {
+  private def readObject(in: ObjectInputStream): Unit = {
+    in.defaultReadObject()
+    factor = factor * 2
+  }
+
+  override def apply(x: Any, y: Any): Any =
+    x.asInstanceOf[Int] * factor + y.asInstanceOf[Int] * argWeight
+}
+
+private object ParallelWorkerClassLoaderTracker {
+  val readObjectObservations = new ConcurrentLinkedQueue[(Thread, ClassLoader)]()
+  val applyObservations = new ConcurrentLinkedQueue[(Thread, ClassLoader)]()
+
+  def clear(): Unit = {
+    readObjectObservations.clear()
+    applyObservations.clear()
+  }
+}
+
+private class ParallelWorkerClassLoaderTrackingUDF(
+    shouldThrow: Boolean) extends (Any => Any) with Serializable {
+  @transient private var recordedApply: Boolean = false
+
+  private def readObject(in: ObjectInputStream): Unit = {
+    in.defaultReadObject()
+    val thread = Thread.currentThread()
+    ParallelWorkerClassLoaderTracker.readObjectObservations.add(
+      (thread, thread.getContextClassLoader))
+  }
+
+  override def apply(x: Any): Any = {
+    if (!recordedApply) {
+      recordedApply = true
+      val thread = Thread.currentThread()
+      ParallelWorkerClassLoaderTracker.applyObservations.add(
+        (thread, thread.getContextClassLoader))
+    }
+    if (shouldThrow) {
+      throw new IllegalStateException("expected parallel udf failure")
+    }
+    x.asInstanceOf[Int] + 1
+  }
 }
 
 /**
@@ -434,12 +482,13 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
     assert(first != differentUdf)
     assert(!first.semanticEquals(differentUdf))
 
-    val replacementInput = GpuBoundReference(0, IntegerType, nullable = false)(
+    val replacementInput = GpuBoundReference(0, IntegerType, nullable = true)(
       NamedExpression.newExprId, "rewritten_x")
     val rewritten = first.mapChildren {
       case _: GpuBoundReference => replacementInput
       case child => child
     }.asInstanceOf[GpuCpuBridgeExpression]
+    assert(rewritten ne first)
     val canonicalized = first.canonicalized.asInstanceOf[GpuCpuBridgeExpression]
 
     Seq(rewritten, canonicalized).foreach { expr =>
@@ -456,5 +505,266 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
         }
       }
     }
+  }
+
+  private def snapshotBridgeWorkerClassLoaders(): Map[Thread, ClassLoader] = {
+    val result = scala.collection.mutable.Map[Thread, ClassLoader]()
+    val iter = Thread.getAllStackTraces.keySet().iterator()
+    while (iter.hasNext) {
+      val thread = iter.next()
+      if (thread.getName.startsWith("gpu-cpu-bridge-worker-")) {
+        result(thread) = thread.getContextClassLoader
+      }
+    }
+    result.toMap
+  }
+
+  private def drainQueue[T](queue: ConcurrentLinkedQueue[T]): Seq[T] = {
+    val items = scala.collection.mutable.ArrayBuffer[T]()
+    var next = queue.poll()
+    while (next != null) {
+      items += next
+      next = queue.poll()
+    }
+    items.toSeq
+  }
+
+  test("parallel CPU bridge workers bind and restore the task context classloader") {
+    withGpuSparkSession(_ => {
+      val numRows = 500000
+      assert(GpuCpuBridgeThreadPool.shouldParallelize(numRows))
+
+      val callingThread = Thread.currentThread()
+      val originalClassLoader = callingThread.getContextClassLoader
+      // Prestart core workers while the calling thread still has its original TCCL so every
+      // worker thread's prior TCCL is distinct from taskClassLoader.
+      val pool = GpuCpuBridgeThreadPool.getThreadPool
+      pool.prestartAllCoreThreads()
+      val initialWorkerClassLoaders = snapshotBridgeWorkerClassLoaders()
+      assert(initialWorkerClassLoaders.nonEmpty)
+
+      val taskClassLoader = new ClassLoader(originalClassLoader) {}
+      assert(initialWorkerClassLoaders.values.forall(_ ne taskClassLoader))
+
+      val serializer = new JavaSerializer(new SparkConf()).newInstance()
+      def makeDeserializedBridge(shouldThrow: Boolean): GpuCpuBridgeExpression = {
+        val gpuInput = GpuBoundReference(0, IntegerType, nullable = false)(
+          NamedExpression.newExprId, "x")
+        val udfExpr = ScalaUDF(
+          new ParallelWorkerClassLoaderTrackingUDF(shouldThrow),
+          IntegerType,
+          Seq(BoundReference(0, IntegerType, nullable = false)))
+        val bridge = GpuCpuBridgeExpression(
+          Seq(gpuInput), udfExpr, IntegerType, outputNullable = true)
+        serializer.deserialize[GpuCpuBridgeExpression](serializer.serialize(bridge))
+      }
+
+      def assertWorkerObservations(): Unit = {
+        val readObs = drainQueue(ParallelWorkerClassLoaderTracker.readObjectObservations)
+        val applyObs = drainQueue(ParallelWorkerClassLoaderTracker.applyObservations)
+        assert(readObs.nonEmpty)
+        assert(applyObs.nonEmpty)
+        (readObs ++ applyObs).foreach { case (workerThread, seenLoader) =>
+          assert(workerThread ne callingThread)
+          assert(workerThread.getName.startsWith("gpu-cpu-bridge-worker-"))
+          assert(seenLoader eq taskClassLoader)
+          val expectedRestored = initialWorkerClassLoaders.getOrElse(
+            workerThread,
+            fail(s"Unexpected worker thread ${workerThread.getName}"))
+          assert(workerThread.getContextClassLoader eq expectedRestored)
+        }
+      }
+
+      try {
+        callingThread.setContextClassLoader(taskClassLoader)
+        withResource(Scalar.fromInt(7)) { scalar =>
+          withResource(ColumnVector.fromScalar(scalar, numRows)) { cv =>
+            val inputCol = GpuColumnVector.from(cv.incRefCount(), IntegerType)
+            withResource(new ColumnarBatch(Array(inputCol), numRows)) { batch =>
+              ParallelWorkerClassLoaderTracker.clear()
+              val normalBridge = makeDeserializedBridge(shouldThrow = false)
+              withResource(normalBridge.columnarEval(batch)) { result =>
+                withResource(result.copyToHost()) { hostResult =>
+                  assert(hostResult.getRowCount == numRows)
+                  assert(hostResult.getInt(0) == 8)
+                  assert(hostResult.getInt(numRows - 1) == 8)
+                }
+              }
+              assertWorkerObservations()
+
+              ParallelWorkerClassLoaderTracker.clear()
+              val failingBridge = makeDeserializedBridge(shouldThrow = true)
+              val error = intercept[SparkException] {
+                failingBridge.columnarEval(batch).close()
+              }
+              assert(error.getCause.isInstanceOf[IllegalStateException])
+              assert(error.getCause.getMessage == "expected parallel udf failure")
+              assertWorkerObservations()
+            }
+          }
+        }
+      } finally {
+        callingThread.setContextClassLoader(originalClassLoader)
+      }
+    })
+  }
+
+  test("bind preserves serialized UDF state without sharing mutable metrics across copies") {
+    val inputAttr = AttributeReference("x", IntegerType, nullable = false)()
+    val udfExpr = ScalaUDF(
+      new ReadObjectDoublingScalaUDF(10),
+      IntegerType,
+      Seq(BoundReference(0, IntegerType, nullable = false)))
+    val driverBridge = GpuCpuBridgeExpression(
+      Seq(inputAttr), udfExpr, IntegerType, outputNullable = true)
+
+    val serializer = new JavaSerializer(new SparkConf()).newInstance()
+    def roundTrip(expr: GpuCpuBridgeExpression): GpuCpuBridgeExpression =
+      serializer.deserialize[GpuCpuBridgeExpression](serializer.serialize(expr))
+
+    val unbound = roundTrip(driverBridge)
+    val bound = unbound.bind(Seq(inputAttr)).asInstanceOf[GpuCpuBridgeExpression]
+    val procMetric = new LocalGpuMetric
+    val waitMetric = new LocalGpuMetric
+    bound.injectMetrics(Map(
+      GpuMetric.CPU_BRIDGE_PROCESSING_TIME -> procMetric,
+      GpuMetric.CPU_BRIDGE_WAIT_TIME -> waitMetric))
+
+    val noMetricsBound = unbound.bind(Seq(inputAttr)).asInstanceOf[GpuCpuBridgeExpression]
+    val canonicalizedUnbound = unbound.canonicalized.asInstanceOf[GpuCpuBridgeExpression]
+    val canonicalizedNoMetrics = noMetricsBound.canonicalized.asInstanceOf[GpuCpuBridgeExpression]
+    val rewrittenBound = bound.mapChildren {
+      case ref: GpuBoundReference =>
+        GpuBoundReference(ref.ordinal, ref.dataType, !ref.nullable)(
+          NamedExpression.newExprId, "rewritten_x")
+      case child => child
+    }.asInstanceOf[GpuCpuBridgeExpression]
+    assert(rewrittenBound ne bound)
+    val reserializedBound = roundTrip(bound)
+
+    assert(unbound.processingTimeMetric.isEmpty)
+    assert(unbound.waitTimeMetric.isEmpty)
+    assert(noMetricsBound.processingTimeMetric.isEmpty)
+    assert(noMetricsBound.waitTimeMetric.isEmpty)
+    assert(canonicalizedUnbound.processingTimeMetric.isEmpty)
+    assert(canonicalizedUnbound.waitTimeMetric.isEmpty)
+    assert(canonicalizedNoMetrics.processingTimeMetric.isEmpty)
+    assert(canonicalizedNoMetrics.waitTimeMetric.isEmpty)
+    assert(rewrittenBound.processingTimeMetric.contains(procMetric))
+    assert(rewrittenBound.waitTimeMetric.contains(waitMetric))
+    assert(reserializedBound.processingTimeMetric.isDefined)
+    assert(reserializedBound.waitTimeMetric.isDefined)
+
+    def evalAndAssert(expr: GpuCpuBridgeExpression): Unit = {
+      withResource(ColumnVector.fromInts(1, 2, 3)) { cv =>
+        val inputCol = GpuColumnVector.from(cv.incRefCount(), IntegerType)
+        withResource(new ColumnarBatch(Array(inputCol), 3)) { batch =>
+          withResource(expr.columnarEval(batch)) { result =>
+            withResource(result.copyToHost()) { hostResult =>
+              assert(hostResult.getInt(0) == 21)
+              assert(hostResult.getInt(1) == 41)
+              assert(hostResult.getInt(2) == 61)
+            }
+          }
+        }
+      }
+    }
+
+    evalAndAssert(bound)
+    assert(procMetric.value > 0L)
+    assert(waitMetric.value > 0L)
+
+    procMetric.set(0L)
+    waitMetric.set(0L)
+    evalAndAssert(noMetricsBound)
+    evalAndAssert(canonicalizedNoMetrics)
+    val boundFromCanonicalized = canonicalizedUnbound
+      .bind(Seq(inputAttr.canonicalized.asInstanceOf[Attribute]))
+      .asInstanceOf[GpuCpuBridgeExpression]
+    evalAndAssert(boundFromCanonicalized)
+    assert(procMetric.value == 0L)
+    assert(waitMetric.value == 0L)
+
+    evalAndAssert(rewrittenBound)
+    assert(procMetric.value > 0L)
+    assert(waitMetric.value > 0L)
+
+    // Clearing metrics on a rewritten copy must not affect the original bound expression.
+    rewrittenBound.injectMetrics(Map.empty)
+    procMetric.set(0L)
+    waitMetric.set(0L)
+    evalAndAssert(rewrittenBound)
+    assert(procMetric.value == 0L)
+    assert(waitMetric.value == 0L)
+
+    evalAndAssert(bound)
+    assert(procMetric.value > 0L)
+    assert(waitMetric.value > 0L)
+
+    evalAndAssert(reserializedBound)
+  }
+
+  test("commutative multi-UDF canonicalization preserves UDF slot bindings and inequality") {
+    val sharedGpuInput = GpuBoundReference(0, IntegerType, nullable = false)(
+      NamedExpression.newExprId, "x")
+    val udfF = new ReadObjectDoublingBinaryScalaUDF(10, 1)   // after 1 deser: 20 * x + y
+    val udfG = new ReadObjectDoublingBinaryScalaUDF(100, 10) // after 1 deser: 200 * x + 10 * y
+
+    val serializer = new JavaSerializer(new SparkConf()).newInstance()
+    def roundTrip(expr: GpuCpuBridgeExpression): GpuCpuBridgeExpression =
+      serializer.deserialize[GpuCpuBridgeExpression](serializer.serialize(expr))
+
+    def makeCommutativeBridge(leftConst: Int, rightConst: Int): GpuCpuBridgeExpression = {
+      val leftUdf = ScalaUDF(
+        udfF,
+        IntegerType,
+        Seq(BoundReference(0, IntegerType, nullable = false), Literal(leftConst)))
+      val rightUdf = ScalaUDF(
+        udfG,
+        IntegerType,
+        Seq(BoundReference(0, IntegerType, nullable = false), Literal(rightConst)))
+      GpuCpuBridgeExpression(
+        Seq(sharedGpuInput),
+        Add(leftUdf, rightUdf),
+        IntegerType,
+        outputNullable = true)
+    }
+
+    val (leftConst, rightConst, deser) = Seq(
+      (1, 2), (2, 1), (1, 10), (10, 1), (3, 7), (7, 3), (11, 29), (29, 11)
+    ).view.map { case (l, r) =>
+      (l, r, roundTrip(makeCommutativeBridge(l, r)))
+    }.find { case (_, _, expr) =>
+      val add = expr.cpuExpression.asInstanceOf[Add]
+      add.left.canonicalized.hashCode > add.right.canonicalized.hashCode
+    }.getOrElse(fail("Could not find literal pair where Add.canonicalized reorders UDF children"))
+
+    val origAdd = deser.cpuExpression.asInstanceOf[Add]
+    val canonicalized = deser.canonicalized.asInstanceOf[GpuCpuBridgeExpression]
+    val canonAdd = canonicalized.cpuExpression.asInstanceOf[Add]
+    assert(canonAdd.left == origAdd.right.canonicalized)
+    assert(canonAdd.right == origAdd.left.canonicalized)
+
+    Seq(deser, canonicalized).foreach { expr =>
+      withResource(ColumnVector.fromInts(1, 2, 3)) { cv =>
+        val inputCol = GpuColumnVector.from(cv.incRefCount(), IntegerType)
+        withResource(new ColumnarBatch(Array(inputCol), 3)) { batch =>
+          withResource(expr.columnarEval(batch)) { result =>
+            withResource(result.copyToHost()) { hostResult =>
+              Seq(1, 2, 3).zipWithIndex.foreach { case (x, idx) =>
+                val expected = (20 * x + leftConst) + (200 * x + 10 * rightConst)
+                assert(hostResult.getInt(idx) == expected)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    val exprAB = roundTrip(makeCommutativeBridge(1, 2))
+    val exprBA = roundTrip(makeCommutativeBridge(2, 1))
+    assert(exprAB != exprBA)
+    assert(exprAB.canonicalized != exprBA.canonicalized)
+    assert(!exprAB.semanticEquals(exprBA))
   }
 }

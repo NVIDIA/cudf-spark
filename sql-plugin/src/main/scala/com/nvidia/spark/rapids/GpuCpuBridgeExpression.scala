@@ -63,6 +63,13 @@ case class GpuCpuBridgeExpression(
   // Bridge expressions may contain CPU expressions with unknown side effects
   override def hasSideEffects: Boolean = true
 
+  // Mutable metrics fields - injected after binding and copied by value across tree rewrites
+  private var cpuBridgeProcessingTime: Option[GpuMetric] = None
+  private var cpuBridgeWaitTime: Option[GpuMetric] = None
+
+  private[rapids] def processingTimeMetric: Option[GpuMetric] = cpuBridgeProcessingTime
+  private[rapids] def waitTimeMetric: Option[GpuMetric] = cpuBridgeWaitTime
+
   private def writeReplace(): AnyRef = {
     val serializedUdfFunctions = bridgeState.serializedUdfFunctions
     if (serializedUdfFunctions != null) {
@@ -71,7 +78,9 @@ case class GpuCpuBridgeExpression(
         cpuExpression,
         outputDataType,
         outputNullable,
-        bridgeState)
+        bridgeState,
+        cpuBridgeProcessingTime,
+        cpuBridgeWaitTime)
     } else if (BridgeHostColumnProjection.containsScalaUdf(cpuExpression)) {
       val (strippedCpuExpression, udfBytes) =
         BridgeHostColumnProjection.extractAndSerializeScalaUdfs(cpuExpression)
@@ -80,7 +89,9 @@ case class GpuCpuBridgeExpression(
         strippedCpuExpression,
         outputDataType,
         outputNullable,
-        bridgeState.withSerializedUdfFunctions(udfBytes))
+        GpuCpuBridgeExpression.BridgeState.fromSerializedUdfFunctions(udfBytes),
+        cpuBridgeProcessingTime,
+        cpuBridgeWaitTime)
     } else {
       this
     }
@@ -91,8 +102,8 @@ case class GpuCpuBridgeExpression(
    */
   override def injectMetrics(metrics: Map[String, GpuMetric]): Unit = {
     import GpuMetric._
-    bridgeState.cpuBridgeProcessingTime = metrics.get(CPU_BRIDGE_PROCESSING_TIME)
-    bridgeState.cpuBridgeWaitTime = metrics.get(CPU_BRIDGE_WAIT_TIME)
+    cpuBridgeProcessingTime = metrics.get(CPU_BRIDGE_PROCESSING_TIME)
+    cpuBridgeWaitTime = metrics.get(CPU_BRIDGE_WAIT_TIME)
   }
 
   override def prettyName: String = "gpu_cpu_bridge"
@@ -105,6 +116,17 @@ case class GpuCpuBridgeExpression(
   override def sql: String = {
     val gpuInputsSql = gpuInputs.map(_.sql).mkString(", ")
     s"gpu_cpu_bridge(gpuInputs=[${gpuInputsSql}], cpuExpression=${cpuExpression.sql})"
+  }
+
+  override def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Expression = {
+    require(newChildren.size == gpuInputs.size + 1,
+      s"Expected ${gpuInputs.size + 1} children, got ${newChildren.size}")
+    val copied = copy(
+      gpuInputs = newChildren.dropRight(1),
+      cpuExpression = newChildren.last)
+    copied.cpuBridgeProcessingTime = this.cpuBridgeProcessingTime
+    copied.cpuBridgeWaitTime = this.cpuBridgeWaitTime
+    copied
   }
 
   override def bind(input: AttributeSeq): GpuExpression = {
@@ -121,8 +143,12 @@ case class GpuCpuBridgeExpression(
           GpuBoundReference(ordinal, lr.dataType, input(ordinal).nullable)(lr.exprId, lr.name)
       })
     }
-    GpuCpuBridgeExpression(boundGpuInputs, cpuExpression,
+    val boundExpression = GpuCpuBridgeExpression(boundGpuInputs, cpuExpression,
       outputDataType, outputNullable, bridgeState)
+    // Preserve metrics by value when binding
+    boundExpression.cpuBridgeProcessingTime = this.cpuBridgeProcessingTime
+    boundExpression.cpuBridgeWaitTime = this.cpuBridgeWaitTime
+    boundExpression
   }
 
   @transient private lazy val resultType = GpuColumnVector.convertFrom(dataType, nullable)
@@ -169,7 +195,7 @@ case class GpuCpuBridgeExpression(
     }
     
     // Time the entire CPU bridge operation from the SparkPlan perspective
-    GpuMetric.nsOption(bridgeState.cpuBridgeWaitTime) {
+    GpuMetric.nsOption(cpuBridgeWaitTime) {
       // Nondeterministic expressions are excluded from the bridge, so parallel evaluation is safe.
       if (GpuCpuBridgeThreadPool.shouldParallelize(numRows)) {
         logDebug(s"Using parallel processing for ${numRows} rows " +
@@ -192,7 +218,7 @@ case class GpuCpuBridgeExpression(
     val gpuInputColumns = gpuInputs.safeMap(_.columnarEval(batch))
 
     // Time the CPU processing (columnar->row->CPU expr->columnar)
-    GpuMetric.nsOption(bridgeState.cpuBridgeProcessingTime) {
+    GpuMetric.nsOption(cpuBridgeProcessingTime) {
       // Convert columnar data to rows for CPU expression evaluation
       // Note: ColumnarBatch takes ownership of the columns, so we don't close them separately
       val inputBatch = new ColumnarBatch(gpuInputColumns.toArray, numRows)
@@ -283,7 +309,7 @@ case class GpuCpuBridgeExpression(
     } finally {
       // Flush on both success and failure: a failing sub-batch throws out of the block above, and
       // the time already recorded by completed workers would otherwise be lost.
-      bridgeState.cpuBridgeProcessingTime.foreach(_.add(processingTimeNs.sum()))
+      cpuBridgeProcessingTime.foreach(_.add(processingTimeNs.sum()))
     }
   }
 
@@ -584,27 +610,15 @@ object GpuCpuBridgeExpression {
   }
 
   /**
-   * State that must survive Spark expression copies without changing bridge semantics.
-   *
-   * Equality intentionally includes only the serialized UDF bytes. Metrics must survive tree
-   * rewrites, but they are execution state and do not participate in expression equivalence.
+   * Immutable serialized UDF state that must survive Spark expression copies and participate in
+   * expression equality and hashing.
    */
   final class BridgeState private (
       private val udfFunctions: Array[Byte]) extends Serializable {
 
     private val udfFunctionsHashCode = java.util.Arrays.hashCode(udfFunctions)
 
-    private[rapids] var cpuBridgeProcessingTime: Option[GpuMetric] = None
-    private[rapids] var cpuBridgeWaitTime: Option[GpuMetric] = None
-
     private[rapids] def serializedUdfFunctions: Array[Byte] = udfFunctions
-
-    private[rapids] def withSerializedUdfFunctions(bytes: Array[Byte]): BridgeState = {
-      val newState = new BridgeState(bytes)
-      newState.cpuBridgeProcessingTime = cpuBridgeProcessingTime
-      newState.cpuBridgeWaitTime = cpuBridgeWaitTime
-      newState
-    }
 
     override def equals(other: Any): Boolean = other match {
       case that: BridgeState =>
@@ -617,7 +631,10 @@ object GpuCpuBridgeExpression {
   }
 
   private[rapids] object BridgeState {
-    def empty: BridgeState = new BridgeState(null)
+    val empty: BridgeState = new BridgeState(null)
+
+    def fromSerializedUdfFunctions(bytes: Array[Byte]): BridgeState =
+      if (bytes == null) empty else new BridgeState(bytes)
   }
 
   private case class SerializedGpuCpuBridgeExpression(
@@ -625,9 +642,16 @@ object GpuCpuBridgeExpression {
       cpuExpression: Expression,
       outputDataType: DataType,
       outputNullable: Boolean,
-      bridgeState: BridgeState) {
+      bridgeState: BridgeState,
+      cpuBridgeProcessingTime: Option[GpuMetric],
+      cpuBridgeWaitTime: Option[GpuMetric]) {
 
-    private def readResolve(): AnyRef =
-      GpuCpuBridgeExpression(gpuInputs, cpuExpression, outputDataType, outputNullable, bridgeState)
+    private def readResolve(): AnyRef = {
+      val expr = GpuCpuBridgeExpression(
+        gpuInputs, cpuExpression, outputDataType, outputNullable, bridgeState)
+      expr.cpuBridgeProcessingTime = cpuBridgeProcessingTime
+      expr.cpuBridgeWaitTime = cpuBridgeWaitTime
+      expr
+    }
   }
 }
