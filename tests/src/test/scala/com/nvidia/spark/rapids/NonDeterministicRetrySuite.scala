@@ -17,6 +17,7 @@
 package com.nvidia.spark.rapids
 
 import java.util.concurrent.atomic.AtomicBoolean
+
 import scala.collection.mutable
 
 import ai.rapids.cudf.{ColumnVector, Table}
