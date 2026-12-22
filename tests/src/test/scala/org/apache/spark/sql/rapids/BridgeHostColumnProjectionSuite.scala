@@ -16,6 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
+import java.io.ObjectInputStream
 import java.util.concurrent.ConcurrentLinkedQueue
 
 import ai.rapids.cudf.{DType, HostColumnVector}
@@ -25,8 +26,8 @@ import com.nvidia.spark.rapids.shims.{GpuScalarSubqueryShims, ShimExpression, Sp
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, Expression, ExprId, LeafExpression,
-  Literal, NamedExpression, NamedLambdaVariable, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.{Add, BoundReference, Expression, ExprId,
+  LeafExpression, Literal, NamedExpression, NamedLambdaVariable, ScalaUDF}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.trees.LeafLike
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
@@ -49,10 +50,67 @@ private object ScalaUDFCloneTracker {
   val seenIds = new ConcurrentLinkedQueue[Int]()
 }
 
+private object ScalaUDFClassLoaderTracker {
+  @volatile var seenClassLoader: ClassLoader = null
+  @volatile var seenApplyClassLoader: ClassLoader = null
+  @volatile var mutateInReadObject: ClassLoader = null
+
+  def clear(): Unit = {
+    seenClassLoader = null
+    seenApplyClassLoader = null
+    mutateInReadObject = null
+  }
+}
+
 private class IdentityTrackingUDF extends (Any => Any) with Serializable {
   override def apply(value: Any): Any = {
     ScalaUDFCloneTracker.seenIds.add(System.identityHashCode(this))
     value.asInstanceOf[Long] + 1L
+  }
+}
+
+private class ReadObjectDoublingUDF(private var factor: Long) extends (Any => Any)
+    with Serializable {
+  private def readObject(in: ObjectInputStream): Unit = {
+    in.defaultReadObject()
+    factor = factor * 2L
+  }
+
+  override def apply(value: Any): Any = {
+    ScalaUDFCloneTracker.seenIds.add(System.identityHashCode(this))
+    value.asInstanceOf[Long] * factor
+  }
+}
+
+private class NonSerializableRuntimeUDF(factor: Long) extends (Any => Any) {
+  override def apply(value: Any): Any = value.asInstanceOf[Long] * factor
+}
+
+private class ReadResolveNonSerializableUDF(factor: Long) extends (Any => Any) with Serializable {
+  private def readResolve(): AnyRef = new NonSerializableRuntimeUDF(factor * 2L)
+
+  override def apply(value: Any): Any = value.asInstanceOf[Long] * factor
+}
+
+private class ContextClassLoaderTrackingUDF(
+    shouldThrowInReadObject: Boolean = false) extends (Any => Any) with Serializable {
+  private def readObject(in: ObjectInputStream): Unit = {
+    in.defaultReadObject()
+    val thread = Thread.currentThread()
+    ScalaUDFClassLoaderTracker.seenClassLoader = thread.getContextClassLoader
+    val mutated = ScalaUDFClassLoaderTracker.mutateInReadObject
+    if (mutated != null) {
+      thread.setContextClassLoader(mutated)
+    }
+    if (shouldThrowInReadObject) {
+      throw new IllegalStateException("expected readObject failure")
+    }
+  }
+
+  override def apply(value: Any): Any = {
+    ScalaUDFClassLoaderTracker.seenApplyClassLoader =
+      Thread.currentThread().getContextClassLoader
+    value
   }
 }
 
@@ -204,6 +262,234 @@ class BridgeHostColumnProjectionSuite extends AnyFunSuite {
 
     assert(ScalaUDFCloneTracker.seenIds.size() == 1)
     assert(ScalaUDFCloneTracker.seenIds.peek() != originalId)
+  }
+
+  test("projection deserializes ScalaUDF from driver bytes without double deserialization") {
+    ScalaUDFCloneTracker.seenIds.clear()
+    val function = new ReadObjectDoublingUDF(5L)
+    val originalId = System.identityHashCode(function)
+    val expr = ScalaUDF(function, LongType, Seq(Literal(1L)))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+
+    val proj1 = BridgeHostColumnProjection.create(Seq(stripped), udfBytes)
+    val proj2 = BridgeHostColumnProjection.create(Seq(stripped), udfBytes)
+
+    val resultType = GpuColumnVector.convertFrom(LongType, true)
+    Seq(proj1, proj2).foreach { projection =>
+      withResource(new RapidsHostColumnBuilder(resultType, 1)) { builder =>
+        projection.apply(Iterator(InternalRow.empty), Array(builder))
+        withResource(builder.build()) { result =>
+          // factor=5 doubled once on deserialization -> 10 (not 20)
+          assert(result.getLong(0) == 10L)
+        }
+      }
+    }
+
+    assert(ScalaUDFCloneTracker.seenIds.size() == 2)
+    val id1 = ScalaUDFCloneTracker.seenIds.poll()
+    val id2 = ScalaUDFCloneTracker.seenIds.poll()
+    assert(id1 != originalId)
+    assert(id2 != originalId)
+    assert(id1 != id2)
+  }
+
+  test("projection supports ScalaUDF whose readResolve returns a non-serializable function") {
+    val expr = ScalaUDF(new ReadResolveNonSerializableUDF(5L), LongType, Seq(Literal(3L)))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+
+    val proj1 = BridgeHostColumnProjection.create(Seq(stripped), udfBytes)
+    val proj2 = BridgeHostColumnProjection.create(Seq(stripped), udfBytes)
+
+    val resultType = GpuColumnVector.convertFrom(LongType, true)
+    Seq(proj1, proj2).foreach { projection =>
+      withResource(new RapidsHostColumnBuilder(resultType, 1)) { builder =>
+        projection.apply(Iterator(InternalRow.empty), Array(builder))
+        withResource(builder.build()) { result =>
+          // factor=5 doubled once in readResolve -> 10; 3 * 10 = 30
+          assert(result.getLong(0) == 30L)
+        }
+      }
+    }
+  }
+
+  test("projection preserves nested and multiple ScalaUDF order from driver bytes") {
+    ScalaUDFCloneTracker.seenIds.clear()
+    val udfA = new ReadObjectDoublingUDF(3L) // deserialized factor = 6
+    val udfB = new ReadObjectDoublingUDF(7L) // deserialized factor = 14
+    val expr = Add(
+      ScalaUDF(udfA, LongType, Seq(Literal(2L))),
+      ScalaUDF(udfB, LongType, Seq(ScalaUDF(udfA, LongType, Seq(Literal(1L))))))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+
+    val proj1 = BridgeHostColumnProjection.create(Seq(stripped), udfBytes)
+    val proj2 = BridgeHostColumnProjection.create(Seq(stripped), udfBytes)
+
+    val resultType = GpuColumnVector.convertFrom(LongType, true)
+    Seq(proj1, proj2).foreach { projection =>
+      withResource(new RapidsHostColumnBuilder(resultType, 1)) { builder =>
+        projection.apply(Iterator(InternalRow.empty), Array(builder))
+        withResource(builder.build()) { result =>
+          // udfA(2) + udfB(udfA(1)) = (2 * 6) + ((1 * 6) * 14) = 12 + 84 = 96
+          assert(result.getLong(0) == 96L)
+        }
+      }
+    }
+
+    assert(ScalaUDFCloneTracker.seenIds.size() == 6)
+    val p1LeftA = ScalaUDFCloneTracker.seenIds.poll()
+    val p1InnerA = ScalaUDFCloneTracker.seenIds.poll()
+    val p1B = ScalaUDFCloneTracker.seenIds.poll()
+    val p2LeftA = ScalaUDFCloneTracker.seenIds.poll()
+    val p2InnerA = ScalaUDFCloneTracker.seenIds.poll()
+    val p2B = ScalaUDFCloneTracker.seenIds.poll()
+    // Within one projection, shared driver references stay shared (matching single task deser).
+    assert(p1LeftA == p1InnerA)
+    assert(p2LeftA == p2InnerA)
+    // Across projections, instances are independent.
+    assert(p1LeftA != p2LeftA)
+    assert(p1B != p2B)
+  }
+
+  test("projection restores ScalaUDF functions by slot index after child reordering") {
+    val udfA = new ReadObjectDoublingUDF(3L) // deserialized factor = 6
+    val udfB = new ReadObjectDoublingUDF(7L) // deserialized factor = 14
+    val expr = Add(
+      ScalaUDF(udfA, LongType, Seq(Literal(2L))),
+      ScalaUDF(udfB, LongType, Seq(Literal(5L))))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+    val strippedAdd = stripped.asInstanceOf[Add]
+    val reordered = Add(strippedAdd.right, strippedAdd.left)
+
+    val projection = BridgeHostColumnProjection.create(Seq(reordered), udfBytes)
+    val resultType = GpuColumnVector.convertFrom(LongType, true)
+    withResource(new RapidsHostColumnBuilder(resultType, 1)) { builder =>
+      projection.apply(Iterator(InternalRow.empty), Array(builder))
+      withResource(builder.build()) { result =>
+        // udfB(5) + udfA(2) = (5 * 14) + (2 * 6) = 82 (swapped binding would give 58)
+        assert(result.getLong(0) == 82L)
+      }
+    }
+  }
+
+  test("projection rejects mismatched or invalid serialized ScalaUDF slots") {
+    val expr = ScalaUDF(new ReadObjectDoublingUDF(5L), LongType, Seq(Literal(1L)))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.extractAndSerializeScalaUdfs(stripped)
+    }
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(stripped))
+    }
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(ScalaUDF(null, LongType, Seq(Literal(1L)))))
+    }
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(Literal(1L)), udfBytes)
+    }
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(Add(stripped, stripped)), udfBytes)
+    }
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(expr), udfBytes)
+    }
+
+    val twoUdfExpr = Add(
+      ScalaUDF(new ReadObjectDoublingUDF(3L), LongType, Seq(Literal(2L))),
+      ScalaUDF(new ReadObjectDoublingUDF(7L), LongType, Seq(Literal(5L))))
+    val (twoStripped, twoUdfBytes) =
+      BridgeHostColumnProjection.extractAndSerializeScalaUdfs(twoUdfExpr)
+    val leftOnly = twoStripped.asInstanceOf[Add].left
+    intercept[IllegalStateException] {
+      BridgeHostColumnProjection.create(Seq(Add(leftOnly, leftOnly)), twoUdfBytes)
+    }
+  }
+
+  test("projection binds and restores the task context classloader during UDF deserialization") {
+    val expr = ScalaUDF(new ContextClassLoaderTrackingUDF(), LongType, Seq(Literal(1L)))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+    val thread = Thread.currentThread()
+    val originalClassLoader = thread.getContextClassLoader
+    val taskClassLoader = getClass.getClassLoader
+    val staleWorkerClassLoader = new ClassLoader(null) {}
+
+    ScalaUDFClassLoaderTracker.clear()
+    try {
+      thread.setContextClassLoader(staleWorkerClassLoader)
+      val projection =
+        BridgeHostColumnProjection.create(Seq(stripped), udfBytes, taskClassLoader)
+      assert(projection != null)
+      assert(ScalaUDFClassLoaderTracker.seenClassLoader eq taskClassLoader)
+      assert(thread.getContextClassLoader eq staleWorkerClassLoader)
+    } finally {
+      ScalaUDFClassLoaderTracker.clear()
+      thread.setContextClassLoader(originalClassLoader)
+    }
+  }
+
+  test("projection restores context classloader when UDF readObject mutates it") {
+    val expr = ScalaUDF(new ContextClassLoaderTrackingUDF(), LongType, Seq(Literal(1L)))
+    val (stripped, udfBytes) = BridgeHostColumnProjection.extractAndSerializeScalaUdfs(expr)
+    val failingExpr = ScalaUDF(
+      new ContextClassLoaderTrackingUDF(shouldThrowInReadObject = true),
+      LongType,
+      Seq(Literal(1L)))
+    val (failingStripped, failingUdfBytes) =
+      BridgeHostColumnProjection.extractAndSerializeScalaUdfs(failingExpr)
+
+    val thread = Thread.currentThread()
+    val originalClassLoader = thread.getContextClassLoader
+    val taskClassLoader = getClass.getClassLoader
+    val staleWorkerClassLoader = new ClassLoader(null) {}
+    val mutatedClassLoader = new ClassLoader(originalClassLoader) {}
+    val resultType = GpuColumnVector.convertFrom(LongType, true)
+
+    try {
+      // Case 1: previousClassLoader eq taskClassLoader (task thread / already-bound worker).
+      ScalaUDFClassLoaderTracker.clear()
+      ScalaUDFClassLoaderTracker.mutateInReadObject = mutatedClassLoader
+      thread.setContextClassLoader(taskClassLoader)
+      val projection =
+        BridgeHostColumnProjection.create(Seq(stripped), udfBytes, taskClassLoader)
+      assert(ScalaUDFClassLoaderTracker.seenClassLoader eq taskClassLoader)
+      assert(thread.getContextClassLoader eq taskClassLoader)
+      withResource(new RapidsHostColumnBuilder(resultType, 1)) { builder =>
+        projection.apply(Iterator(InternalRow.empty), Array(builder))
+        withResource(builder.build()) { result =>
+          assert(result.getLong(0) == 1L)
+        }
+      }
+      assert(ScalaUDFClassLoaderTracker.seenApplyClassLoader eq taskClassLoader)
+
+      // Case 2: previousClassLoader ne taskClassLoader.
+      ScalaUDFClassLoaderTracker.clear()
+      ScalaUDFClassLoaderTracker.mutateInReadObject = mutatedClassLoader
+      thread.setContextClassLoader(staleWorkerClassLoader)
+      BridgeHostColumnProjection.create(Seq(stripped), udfBytes, taskClassLoader)
+      assert(ScalaUDFClassLoaderTracker.seenClassLoader eq taskClassLoader)
+      assert(thread.getContextClassLoader eq staleWorkerClassLoader)
+
+      // Case 3: null target classLoader.
+      ScalaUDFClassLoaderTracker.clear()
+      ScalaUDFClassLoaderTracker.mutateInReadObject = mutatedClassLoader
+      thread.setContextClassLoader(taskClassLoader)
+      BridgeHostColumnProjection.create(Seq(stripped), udfBytes, null)
+      assert(ScalaUDFClassLoaderTracker.seenClassLoader eq taskClassLoader)
+      assert(thread.getContextClassLoader eq taskClassLoader)
+
+      // Case 4: readObject mutates TCCL and throws while previousClassLoader eq taskClassLoader.
+      ScalaUDFClassLoaderTracker.clear()
+      ScalaUDFClassLoaderTracker.mutateInReadObject = mutatedClassLoader
+      thread.setContextClassLoader(taskClassLoader)
+      val error = intercept[IllegalStateException] {
+        BridgeHostColumnProjection.create(Seq(failingStripped), failingUdfBytes, taskClassLoader)
+      }
+      assert(error.getMessage == "expected readObject failure")
+      assert(thread.getContextClassLoader eq taskClassLoader)
+    } finally {
+      ScalaUDFClassLoaderTracker.clear()
+      thread.setContextClassLoader(originalClassLoader)
+    }
   }
 
   /**
