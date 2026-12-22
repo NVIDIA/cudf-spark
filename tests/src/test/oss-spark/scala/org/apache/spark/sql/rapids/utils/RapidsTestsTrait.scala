@@ -14,15 +14,12 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["330","420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.utils
 
 import java.io.File
 import java.util.TimeZone
 
-import com.nvidia.spark.rapids.{ ExprChecksImpl, GpuOverrides, GpuProjectExec, ProjectExprContext, TestStats, TypeEnum, TypeSig}
+import com.nvidia.spark.rapids.{ExprChecksImpl, GpuCpuBridgeExpression, GpuOverrides, GpuProjectExec, ProjectExprContext, TestStats, TypeEnum, TypeSig}
 import org.apache.commons.io.{FileUtils => fu}
 import org.apache.commons.math3.util.Precision
 import org.scalactic.TripleEqualsSupport.Spread
@@ -88,6 +85,8 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
       "Test suite: " + this.getClass.getSimpleName +
         "; Suite test number: " + TestStats.suiteTestNumber +
         "; OffloadRapids number: " + TestStats.offloadRapidsTestNumber + "\n")
+    info(s"${getClass.getSimpleName} GpuProjectExec evaluations: " +
+      s"${TestStats.offloadRapidsUnitNumber}/${TestStats.testUnitNumber}")
     TestStats.printMarkdown(this.getClass.getSimpleName)
     TestStats.reset()
   }
@@ -365,15 +364,29 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
         case p: GpuProjectExec => p
       }
       if (projectTransformer.size == 1) {
-        TestStats.offloadRapidsUnitNumber += 1
-        logInfo("Offload to native backend in the test.\n")
+        val bridgedExprs = projectTransformer.head.expressions.flatMap(_.collect {
+          case bridge: GpuCpuBridgeExpression => bridge.cpuExpression
+        })
+        if (bridgedExprs.isEmpty) {
+          TestStats.offloadRapidsUnitNumber += 1
+          logInfo("Offload to native backend in the test.\n")
+        } else {
+          logInfo("Partially bridged to CPU in the test.\n")
+          shouldNotFallback(
+            s"GpuCpuBridgeExpression for $expression (${bridgedExprs.mkString(", ")})")
+        }
       } else {
         logInfo("Not supported in native backend, fall back to vanilla spark in the test.\n")
-        shouldNotFallback()
+        shouldNotFallback(s"missing GpuProjectExec for $expression")
       }
     } else {
       logInfo("Has unsupported data type, fall back to vanilla spark.\n")
-      shouldNotFallback()
+      val unsupportedTypes = (expression +: expression.children)
+        .filterNot(checkDataTypeSupported)
+        .map(e => s"$e (${e.dataType})")
+        .distinct
+        .mkString(", ")
+      shouldNotFallback(s"unsupported data type for $expression: $unsupportedTypes")
     }
     if (isComparedByString) {
       val actualStr = result.head.get(0)
@@ -429,8 +442,14 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
     false
   }
 
-  def shouldNotFallback(): Unit = {
+  final def shouldNotFallback(): Unit = shouldNotFallback("")
+
+  def shouldNotFallback(reason: String): Unit = {
     TestStats.offloadRapids = false
+    if (suiteSettings.strictGpuValidation) {
+      val detail = if (reason.nonEmpty) s": $reason" else ""
+      fail(s"Expression evaluation fell back to CPU in ${getClass.getSimpleName}$detail")
+    }
   }
 
   def canConvertToDataFrame(inputRow: InternalRow): Boolean = {

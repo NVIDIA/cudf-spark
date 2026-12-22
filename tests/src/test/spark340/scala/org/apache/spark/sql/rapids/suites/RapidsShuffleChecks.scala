@@ -15,17 +15,13 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"none"}
+{"spark":["340","350","400","420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
-import org.apache.spark.sql.catalyst.expressions.ConditionalExpressionSuite
-import org.apache.spark.sql.rapids.utils.RapidsTestsTrait
+import org.apache.spark.sql.catalyst.expressions.Literal
 
-class RapidsConditionalExpressionSuite extends ConditionalExpressionSuite with RapidsTestsTrait {
-  // The inherited checkEvaluation calls must exercise the GPU adapter. Direct Catalyst
-  // type, nullability and code-generation assertions remain auxiliary CPU checks.
-  override def shouldNotFallback(): Unit = {
-    fail("Spark 4.2 conditional expression evaluation fell back to the CPU")
-  }
+private[suites] object RapidsShuffleChecks {
+  // Spark 3.4 removed Shuffle.freshCopy and the corresponding fastEquals assertions.
+  def checkFastEquals(input: Literal, seed1: Option[Long], seed2: Option[Long]): Unit = ()
 }

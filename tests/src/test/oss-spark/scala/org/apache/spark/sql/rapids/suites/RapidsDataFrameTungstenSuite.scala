@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"none"}
-spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import com.nvidia.spark.rapids.{GpuExec, ShimLoaderTemp}
@@ -25,9 +22,12 @@ import org.scalatest.Tag
 
 import org.apache.spark.sql.DataFrameTungstenSuite
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
+import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, SharedSuite, SuiteTestSettings}
 
-class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQLTestsTrait {
+class RapidsDataFrameTungstenSuite
+    extends DataFrameTungstenSuite with RapidsSQLTestsTrait with SharedSuite {
+  override protected def suiteSettings = RapidsDataFrameTungstenSuite
+
   override protected def test(testName: String, testTags: Tag*)(testFun: => Any)(implicit
       pos: Position): Unit = {
     super.test(testName, testTags: _*) {
@@ -35,11 +35,14 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
       try {
         if (testName == "access only some column of the all of columns") {
           // Dataset.map builds the cache input using a CPU Scala closure. The result
-          // query must still use the GPU filter asserted below.
+          // query must read the cached column and filter it on the GPU.
           val key = "spark.rapids.sql.test.allowedNonGpu"
           withSQLConf(key -> s"${spark.conf.get(key)},MapElementsExec") {
-            testFun
+            withGpuCacheScan(testFun)
           }
+        } else if (testName == "primitive data type accesses in persist data" ||
+            testName == "access cache multiple times") {
+          withGpuCacheScan(testFun)
         } else {
           testFun
         }
@@ -48,8 +51,10 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
         val planHelper = ShimLoaderTemp.newAdaptiveSparkPlanHelperShim()
         val gpuNodes = planHelper.collect(plan) { case gpu: GpuExec => gpu }
         assert(gpuNodes.nonEmpty, s"No GPU execution in $testName:\n$plan")
-        if (testName == "access only some column of the all of columns") {
-          // The last query asserts the filtered count; the earlier count only warms the cache.
+        if (testName == "access only some column of the all of columns" ||
+            testName == "access cache multiple times") {
+          // The last query filters rows read back from the warmed cache.
+          ExecutionPlanCaptureCallback.assertContains(plan, "GpuInMemoryTableScanExec")
           ExecutionPlanCaptureCallback.assertContains(plan, "GpuFilterExec")
         }
         info(s"GPU execution verified for $testName: " +
@@ -60,3 +65,6 @@ class RapidsDataFrameTungstenSuite extends DataFrameTungstenSuite with RapidsSQL
     }
   }
 }
+
+object RapidsDataFrameTungstenSuite
+    extends SuiteTestSettings[RapidsDataFrameTungstenSuite](strictGpuValidation = true)
