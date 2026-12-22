@@ -462,8 +462,10 @@ object GpuOrcScan {
         GpuCast.doCast(col, fromDataType, targetType)
 
       case (DType.STRING, DType.STRING) if originalFromDt.isInstanceOf[CharType] =>
-        // Trim trailing whitespace off of output strings, to match CPU output.
-        col.rstrip()
+        // ORC CHAR padding is ASCII space. The default rstrip also removes tabs and newlines.
+        withResource(Scalar.fromString(" ")) { space =>
+          col.rstrip(space)
+        }
 
       // TODO more types, tracked in https://github.com/NVIDIA/spark-rapids/issues/5895
       case (f, t) =>
