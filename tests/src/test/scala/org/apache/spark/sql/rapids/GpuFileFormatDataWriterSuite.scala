@@ -1539,6 +1539,32 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     assert(sharedConf.get("mapreduce.task.ismap") == null)
     assert(sharedConf.get("mapreduce.task.partition") == null)
   }
+
+  test("task completion listener closes FileIO when writer construction fails") {
+    resetMocks()
+    val fileIO = mock[RapidsFileIO]
+    when(mockJobDescription.dataColumns).thenReturn(Seq.empty)
+    when(mockJobDescription.newFileIO(mockTaskAttemptContext)).thenReturn(fileIO)
+    val failure = new RuntimeException("writer construction failed")
+    when(mockOutputWriterFactory.newInstance(any(), any(), any(), any(), any(), any()))
+      .thenThrow(failure)
+
+    val tc = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
+    TrampolineUtil.setTaskContext(tc)
+    try {
+      val thrown = intercept[RuntimeException] {
+        new GpuSingleDirectoryDataWriter(
+          mockJobDescription, mockTaskAttemptContext, mockCommitter, None)
+      }
+      assert(thrown eq failure)
+      verify(mockJobDescription, times(1)).newFileIO(mockTaskAttemptContext)
+      verify(fileIO, never()).close()
+      tc.markTaskComplete()
+      verify(fileIO, times(1)).close()
+    } finally {
+      TrampolineUtil.unsetTaskContext()
+    }
+  }
 }
 
 /** A file system whose files are all the stream a test set, to see how a writer closes it. */
