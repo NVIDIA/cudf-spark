@@ -55,8 +55,8 @@ class RapidsCollectionExpressionsSuite
   with RapidsTestsTrait with SharedSuite {
   override protected def suiteSettings = RapidsCollectionExpressionsSuite
 
-  // Keep the valid lookups from CollectionExpressionsSuite.elementAt until the original
-  // tests can run again (#16903, #17402). Spark 3.3 already runs the inherited test.
+  // Verify GPU execution explicitly, including valid lookups from the Spark 4.2 map
+  // tests that are still excluded due to #17402.
   if (VersionUtils.cmpSparkVersion(3, 4, 0) >= 0) {
     testRapids("elementAt") {
       def checkLookup(expr: ElementAt, expected: Any): Unit = {
@@ -78,6 +78,11 @@ class RapidsCollectionExpressionsSuite
       checkLookup(ElementAt(a0, Literal(-3)), 1)
       checkLookup(ElementAt(a0, Literal(-2)), 2)
       checkLookup(ElementAt(a0, Literal(-1)), 3)
+
+      val nullable = Literal.create(Seq[Integer](1, null), ArrayType(IntegerType))
+      val default = Some(Literal(42))
+      checkLookup(ElementAt(nullable, Literal(2), default, failOnError = false), null)
+      checkLookup(ElementAt(nullable, Literal(-3), default, failOnError = false), 42)
 
       val m0 = Literal.create(Map("a" -> "1", "b" -> "2", "c" -> null),
         MapType(StringType, StringType))
@@ -307,14 +312,7 @@ object RapidsCollectionExpressionsSuite
       "Replaced by testRapids version that adjusts the expected results to match the " +
         "running by --master local[2]."))
 
-  // Spark 4.2 split the out-of-bounds checks from the two map lookup tests.
-  private val splitElementAt = VersionUtils.cmpSparkVersion(4, 2, 0) >= 0
-  suite.exclude(if (splitElementAt) "defaultValueOutOfBound" else "elementAt",
-    KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16903 - " +
-      "Spark 3.4+ ElementAt.defaultValueOutOfBound is ignored by GpuElementAt."),
-    condition = VersionUtils.cmpSparkVersion(3, 4, 0) >= 0)
-
-  if (splitElementAt) {
+  if (VersionUtils.cmpSparkVersion(4, 2, 0) >= 0) {
     val duplicateKey = KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/17402 - " +
       "GpuElementAt returns the last value instead of the first for duplicate map keys.")
     suite.exclude("elementAt - Linear Lookup", duplicateKey)

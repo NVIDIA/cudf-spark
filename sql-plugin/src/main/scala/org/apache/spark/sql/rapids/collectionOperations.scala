@@ -492,13 +492,18 @@ object GpuElementAtMeta {
           } else {
             in.failOnError
           }
-          GpuElementAt(lhs, rhs, failOnError)(in.origin)
+          val default = in.defaultValueOutOfBound.map(lit => GpuLiteral(lit.value, lit.dataType))
+          GpuElementAt(lhs, rhs, failOnError, default)(in.origin)
         }
       })
   }
 }
 
-case class GpuElementAt(left: Expression, right: Expression, failOnError: Boolean)(
+case class GpuElementAt(
+    left: Expression,
+    right: Expression,
+    failOnError: Boolean,
+    defaultValueOutOfBound: Option[GpuLiteral])(
     override val origin: Origin = CurrentOrigin.get)
   extends GpuBinaryExpression with ExpectsInputTypes {
 
@@ -551,6 +556,26 @@ case class GpuElementAt(left: Expression, right: Expression, failOnError: Boolea
   // GetArrayItemUtil.computeNullabilityFromArray
   override def nullable: Boolean = true
 
+  // split_part supplies an empty string for out-of-bounds indices. The extracted value alone
+  // cannot distinguish those rows from null inputs or null elements within the array.
+  private def extractWithDefault(
+      array: ColumnView,
+      absIndex: => cudf.BinaryOperable with AutoCloseable)(
+      extract: => ColumnVector): ColumnVector = defaultValueOutOfBound match {
+    case None => extract
+    case Some(default) =>
+      val outOfBounds = withResource(array.countElements()) { sizes =>
+        withResource(absIndex) { index => sizes.lessThan(index) }
+      }
+      withResource(outOfBounds) { mask =>
+        withResource(extract) { elements =>
+          withResource(GpuScalar.from(default.value, default.dataType)) { value =>
+            mask.ifElse(value, elements)
+          }
+        }
+      }
+  }
+
   @transient
   private lazy val doElementAtV: (ColumnVector, ColumnVector) => cudf.ColumnVector =
     left.dataType match {
@@ -596,7 +621,11 @@ case class GpuElementAt(left: Expression, right: Expression, failOnError: Boolea
             }
           }
           withResource(indicesCol) { _ =>
-            array.extractListElement(indicesCol)
+            // Widen before taking the absolute value so Int.MinValue is out of bounds.
+            def absIndices = withResource(indices.castTo(DType.INT64))(_.abs())
+            extractWithDefault(array, absIndices) {
+              array.extractListElement(indicesCol)
+            }
           }
         }
       case _: MapType =>
@@ -651,7 +680,9 @@ case class GpuElementAt(left: Expression, right: Expression, failOnError: Boolea
             } else {
               index
             }
-            array.extractListElement(idx)
+            extractWithDefault(array, Scalar.fromLong(math.abs(index.toLong))) {
+              array.extractListElement(idx)
+            }
           }
         }
       case MapType(keyType, _, _) =>

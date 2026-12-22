@@ -152,6 +152,15 @@ def test_split_positive_limit():
             'split(a, "_", 999)'))
 
 
+@allow_non_gpu('StringSplitSQL')
+def test_split_part_out_of_bounds():
+    rows = [('a,b,c,d,e', -5), ('a,b,c', 3), ('x', 2), ('', -2), ('a,b', None), (None, 5)]
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.createDataFrame(rows, 's STRING, n INT').coalesce(1).selectExpr(
+            "split_part(s, ',', 5)", "split_part(s, ',', -4)", "split_part(s, ',', n)"),
+        exist_classes='GpuElementAt')
+
+
 @pytest.mark.parametrize('data_gen,delim', [(mk_str_gen('([ABC]{0,3}_?){0,7}'), '_'),
     (mk_str_gen('([MNP_]{0,3}\\.?){0,5}'), '.'),
     (mk_str_gen('([123]{0,3}\\^?){0,5}'), '^'),
