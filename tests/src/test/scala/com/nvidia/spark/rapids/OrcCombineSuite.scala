@@ -24,7 +24,10 @@ import org.apache.spark.sql.types.StructType
 
 class OrcCombineSuite extends AnyFunSuite {
 
-  private def newReader(ignoreCorruptFiles: Boolean): MultiFileCloudOrcPartitionReader = {
+  private def newReader(
+      ignoreCorruptFiles: Boolean = false,
+      queryUsesInputFile: Boolean = false,
+      combineThresholdSize: Long = 1L << 20): MultiFileCloudOrcPartitionReader = {
     val emptySchema = new StructType()
     new MultiFileCloudOrcPartitionReader(
       conf = new Configuration(false),
@@ -49,16 +52,22 @@ class OrcCombineSuite extends AnyFunSuite {
       execMetrics = Map.empty,
       ignoreMissingFiles = false,
       ignoreCorruptFiles = ignoreCorruptFiles,
-      queryUsesInputFile = false,
+      queryUsesInputFile = queryUsesInputFile,
       keepReadsInOrder = true,
-      combineConf = CombineConf(1L << 20, 0))
+      combineConf = CombineConf(combineThresholdSize, 0))
   }
 
-  test("combining is disabled when corrupt files are ignored") {
-    withResource(newReader(ignoreCorruptFiles = false)) { reader =>
+  test("canUseCombine honors ignoreCorruptFiles, queryUsesInputFile, and threshold") {
+    withResource(newReader()) { reader =>
       assert(reader.canUseCombine)
     }
     withResource(newReader(ignoreCorruptFiles = true)) { reader =>
+      assert(!reader.canUseCombine)
+    }
+    withResource(newReader(queryUsesInputFile = true)) { reader =>
+      assert(!reader.canUseCombine)
+    }
+    withResource(newReader(combineThresholdSize = 0L)) { reader =>
       assert(!reader.canUseCombine)
     }
   }
