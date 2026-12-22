@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids
 
 import java.io.ObjectInputStream
-import java.util.concurrent.{ConcurrentLinkedQueue, TimeUnit}
+import java.util.concurrent.{Callable, ConcurrentLinkedQueue, CyclicBarrier, TimeUnit}
 
 import ai.rapids.cudf.{ColumnVector, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -543,18 +543,6 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  private def snapshotBridgeWorkerClassLoaders(): Map[Thread, ClassLoader] = {
-    val result = scala.collection.mutable.Map[Thread, ClassLoader]()
-    val iter = Thread.getAllStackTraces.keySet().iterator()
-    while (iter.hasNext) {
-      val thread = iter.next()
-      if (thread.getName.startsWith("gpu-cpu-bridge-worker-")) {
-        result(thread) = thread.getContextClassLoader
-      }
-    }
-    result.toMap
-  }
-
   private def drainQueue[T](queue: ConcurrentLinkedQueue[T]): Seq[T] = {
     val items = scala.collection.mutable.ArrayBuffer[T]()
     var next = queue.poll()
@@ -578,8 +566,29 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
       // worker thread's prior TCCL is known and distinct from taskClassLoader.
       val pool = GpuCpuBridgeThreadPool.getThreadPool
       pool.prestartAllCoreThreads()
-      val initialWorkerClassLoaders = snapshotBridgeWorkerClassLoaders()
-      assert(initialWorkerClassLoaders.nonEmpty)
+
+      // Non-prioritized barrier tasks sort behind prioritized bridge tasks in
+      // CpuBridgeTaskComparator, so waiting on a pool-sized CyclicBarrier guarantees every worker
+      // has finished any prior sub-batch call()/finally block before snapshotting its TCCL.
+      def snapshotWorkersAfterBarrier(): Map[Thread, ClassLoader] = {
+        val poolSize = pool.getCorePoolSize
+        val barrier = new CyclicBarrier(poolSize)
+        val futures = (0 until poolSize).map { _ =>
+          pool.submit(new Callable[(Thread, ClassLoader)] {
+            override def call(): (Thread, ClassLoader) = {
+              barrier.await(10, TimeUnit.SECONDS)
+              val thread = Thread.currentThread()
+              (thread, thread.getContextClassLoader)
+            }
+          })
+        }
+        futures.map(_.get(10, TimeUnit.SECONDS)).toMap
+      }
+
+      val initialWorkerClassLoaders = snapshotWorkersAfterBarrier()
+      assert(initialWorkerClassLoaders.size == pool.getCorePoolSize)
+      assert(initialWorkerClassLoaders.keys.forall(
+        _.getName.startsWith("gpu-cpu-bridge-worker-")))
 
       val taskClassLoader = new ClassLoader(originalClassLoader) {}
       val mutatedInReadObjectClassLoader = new ClassLoader(originalClassLoader) {}
@@ -599,24 +608,10 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
         serializer.deserialize[GpuCpuBridgeExpression](serializer.serialize(bridge))
       }
 
-      def awaitPoolIdle(): Unit = {
-        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while ((pool.getActiveCount > 0 || pool.getCompletedTaskCount < pool.getTaskCount) &&
-            System.nanoTime() < deadlineNs) {
-          Thread.sleep(5)
-        }
-        assert(pool.getActiveCount == 0 && pool.getCompletedTaskCount == pool.getTaskCount,
-          s"CPU bridge thread pool did not become idle (active=${pool.getActiveCount}, " +
-            s"completed=${pool.getCompletedTaskCount}, total=${pool.getTaskCount})")
-      }
-
       def assertWorkerObservations(
           expectedSeenLoader: ClassLoader,
           expectAllSubBatches: Boolean): Seq[Thread] = {
-        // On multi-sub-batch failure, cleanupFuturesOnFailure calls Future.cancel(false), which
-        // can return before a sibling worker exits its call()/finally block. Wait for all workers
-        // to become idle before checking their restored TCCLs.
-        awaitPoolIdle()
+        val currentWorkerClassLoaders = snapshotWorkersAfterBarrier()
         val readObs = drainQueue(ParallelWorkerClassLoaderTracker.readObjectObservations)
         val applyObs = drainQueue(ParallelWorkerClassLoaderTracker.applyObservations)
         if (expectAllSubBatches) {
@@ -634,8 +629,9 @@ class GpuCpuBridgeSuite extends SparkQueryCompareTestSuite {
             s"Unexpected worker thread ${workerThread.getName}")
           workerThread
         }
+        assert(currentWorkerClassLoaders.keySet == initialWorkerClassLoaders.keySet)
         initialWorkerClassLoaders.foreach { case (workerThread, expectedRestored) =>
-          assert(workerThread.getContextClassLoader eq expectedRestored)
+          assert(currentWorkerClassLoaders(workerThread) eq expectedRestored)
         }
         observedThreads
       }
