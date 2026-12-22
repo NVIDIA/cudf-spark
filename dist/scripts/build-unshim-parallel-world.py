@@ -35,6 +35,7 @@ import zipfile
 BUILD_HELPERS_DIR = Path(__file__).resolve().parents[1] / "build"
 sys.path.insert(0, str(BUILD_HELPERS_DIR))
 from build_info import read_build_info
+from buildver import buildver_sort_key
 
 
 ARTIFACTS = ("sql-plugin-api", "aggregator")
@@ -118,7 +119,7 @@ def jar_signature(jar_path):
 
 def dedupe_cache_key(base_dir, scala_binary_version, project_version, buildvers):
     parts = []
-    for buildver in sorted(buildvers, reverse=True):
+    for buildver in sorted(buildvers, key=buildver_sort_key, reverse=True):
         for artifact in ARTIFACTS:
             jar_path = artifact_jar(
                 base_dir, artifact, scala_binary_version, project_version, buildver)
@@ -236,7 +237,7 @@ def copy_and_extract_jars(
         root_safe_modules):
     parallel_world = target_dir / "parallel-world"
     cache_root = target_dir / "unshim-parallel-world-cache"
-    sorted_buildvers = sorted(buildvers, reverse=True)
+    sorted_buildvers = sorted(buildvers, key=buildver_sort_key, reverse=True)
     root_buildver = sorted_buildvers[0]
     # Classifiers are processed newest-first. Let older classifiers contribute
     # conditional root-safe classes that are absent from newer classifiers,

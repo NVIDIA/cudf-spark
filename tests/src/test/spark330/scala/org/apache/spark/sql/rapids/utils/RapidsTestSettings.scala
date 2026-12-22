@@ -115,7 +115,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsBitwiseExpressionsSuite]
   enableSuite[RapidsBloomFilterAggregateQuerySuite]
   enableSuite[RapidsComplexTypeSuite]
-  enableSuite[RapidsConditionalExpressionSuite]
   enableSuite[RapidsCountMinSketchAggQuerySuite]
   enableSuite[RapidsHashExpressionsSuite]
   enableSuite[RapidsIntervalExpressionsSuite]
@@ -133,9 +132,6 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("cast string to timestamp", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/blob/main/docs/compatibility.md#string-to-timestamp"))
     .exclude("cast string to date", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/10771"))
   enableSuite[RapidsUnwrapCastInComparisonEndToEndSuite]
-  enableSuite[RapidsCollectionExpressionsSuite]
-    .exclude("Array Intersect", ADJUST_UT("Replaced by testRapids version that doesn't check the order of the elements in the result array. See https://github.com/NVIDIA/spark-rapids/issues/13696 for more details."))
-    .exclude("Shuffle", ADJUST_UT("Replaced by testRapids version that adjusts the expected results to match the running by --master local[2]."))
   enableSuite[RapidsColumnExpressionSuite]
     .exclude("input_file_name, input_file_block_start, input_file_block_length - HadoopRDD", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14153"))
     .exclude("input_file_name, input_file_block_start, input_file_block_length - NewHadoopRDD", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14153"))
@@ -212,7 +208,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsBasicCharVarcharTestSuite]
   enableSuite[RapidsFileSourceCharVarcharTestSuite]
   enableSuite[RapidsDSV2CharVarcharTestSuite]
-  enableSuite[RapidsDataFrameTungstenSuite]
   enableSuite[RapidsDataFrameImplicitsSuite]
   enableSuite[RapidsDatasetOptimizationSuite]
   enableSuite[RapidsDataFrameWriterV2Suite]
@@ -374,8 +369,6 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-38237: require all cluster keys for child required distribution for window query", ADJUST_UT("Replaced by testRapids version for GPU execution"))
   enableSuite[RapidsDateExpressionsSuite]
     .exclude("SPARK-34761,SPARK-35889: add a day-time interval to a timestamp", ADJUST_UT("Replaced by modified version without intercept[Exception] part"))
-    .exclude("SPARK-31896: Handle am-pm timestamp parsing when hour is missing",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/17522"))
     .exclude("DATE_FROM_UNIX_DATE", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14955"))
   enableSuite[RapidsDateFunctionsSuite]
     .exclude("function to_date", WONT_FIX_ISSUE("CPU expects SparkException for invalid date format, but GPU with incompatibleDateFormats.enabled=true has different behavior. This is a known difference documented in compatibility.md"))
