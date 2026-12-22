@@ -374,8 +374,6 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-38237: require all cluster keys for child required distribution for window query", ADJUST_UT("Replaced by testRapids version for GPU execution"))
   enableSuite[RapidsDateExpressionsSuite]
     .exclude("SPARK-34761,SPARK-35889: add a day-time interval to a timestamp", ADJUST_UT("Replaced by modified version without intercept[Exception] part"))
-    .exclude("SPARK-31896: Handle am-pm timestamp parsing when hour is missing",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/17522"))
     .exclude("DATE_FROM_UNIX_DATE", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/14955"))
   enableSuite[RapidsDateFunctionsSuite]
     .exclude("function to_date", WONT_FIX_ISSUE("CPU expects SparkException for invalid date format, but GPU with incompatibleDateFormats.enabled=true has different behavior. This is a known difference documented in compatibility.md"))
