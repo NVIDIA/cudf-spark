@@ -36,7 +36,9 @@ pytestmark = [
 ]
 
 _SPLIT_BYTES = 8192
+_ROW_TRACKING_READ_ENABLED = "spark.cudf.sql.delta.rowTracking.read.enabled"
 _CONF = {
+    _ROW_TRACKING_READ_ENABLED: "true",
     "spark.rapids.sql.format.parquet.reader.type": "PERFILE",
     "spark.rapids.sql.reader.chunked": "false",
     "spark.rapids.sql.reader.batchSizeRows": "100",
@@ -133,6 +135,16 @@ def _get_gpu_file_scan(plan):
              if node.getClass().getSimpleName() == "GpuFileSourceScanExec"]
     assert len(scans) == 1, plan
     return scans[0]
+
+
+def test_delta_row_tracking_read_disabled_by_default(row_tracking_table):
+    conf = dict(_CONF)
+    del conf[_ROW_TRACKING_READ_ENABLED]
+
+    assert_gpu_fallback_collect(
+        lambda spark: _read(spark, row_tracking_table).select(
+            "id", "_metadata.row_id", "_metadata.row_commit_version"),
+        "FileSourceScanExec", conf=conf)
 
 
 @pytest.mark.parametrize("dv_pushdown", ["true", "false"])

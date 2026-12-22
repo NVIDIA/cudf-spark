@@ -160,6 +160,7 @@ private[delta43x] object GpuDelta43xRowTrackingRead {
     val conf = meta.conf
     scan.relation.fileFormat match {
       case format: DeltaParquetFileFormat if
+          conf.isDeltaRowTrackingReadEnabled &&
           conf.isParquetPerFileReadEnabled && !conf.chunkedReaderEnabled &&
           scan.tableIdentifier.isEmpty && !format.isCDCRead && !format.hasTablePath &&
           format.nullableRowTrackingGeneratedFields && !format.nullableRowTrackingConstantFields &&

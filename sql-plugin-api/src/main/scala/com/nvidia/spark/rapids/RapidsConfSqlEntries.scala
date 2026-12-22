@@ -1005,6 +1005,11 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .checkValue(v => v > 0, MAX_NUM_FILES_POSITIVE_ERROR)
       .createWithDefault(Integer.MAX_VALUE)
 
+  val ENABLE_DELTA_ROW_TRACKING_READ = conf("spark.cudf.sql.delta.rowTracking.read.enabled")
+    .doc("Enables GPU reads of row-tracking metadata on supported open-source Delta Lake tables.")
+    .booleanConf
+    .createWithDefault(false)
+
   val ENABLE_DELTA_WRITE = conf("spark.cudf.sql.format.delta.write.enabled")
       .doc("When set to false disables Delta Lake output acceleration.")
       .booleanConf
