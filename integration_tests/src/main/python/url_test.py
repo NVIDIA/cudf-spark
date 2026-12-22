@@ -29,6 +29,10 @@ url_pattern_with_key = r'((http|https|ftp|file)://)(([a-z]{1,3}\.){0,3}([a-z]{1,
             r'(:[0-9]{1,3}){0,1}(/[a-z]{1,3}){0,3}(\?[a-c]{1,3}=[a-z]{1,3}(&[a-c]{1,3}=[a-z]{1,3}){0,3}){0,1}(#([a-z]{1,3})){0,1}'
 
 edge_cases = [
+    'http://h/p?q="1"',
+    "http://[::1]:x/p",
+    "http://[::G]/p",
+    "http://",
     "userinfo@spark.apache.org/path?query=1#Ref",
     "http://foo.com/blah_blah",
     "http://foo.com/blah_blah/",
@@ -175,6 +179,26 @@ def test_parse_url_supported(data_gen, part):
         lambda spark: unary_op_df(spark, data_gen).selectExpr("a", "parse_url(a, '" + part + "')"),
         ansi_disabled_conf  # ANSI mode failures are tested in test_parse_url_query_ansi_mode.
     )
+
+@pytest.mark.parametrize('conf', [ansi_disabled_conf, ansi_enabled_conf], ids=['non_ansi', 'ansi'])
+def test_parse_url_valid_edge_cases(conf):
+    urls = ["http://user@[::1]:8080/p?q=1", "http://@host/p", "http://host:abc/p",
+            "http://host:2147483648/p", "p?a=b:c", "http://h/p?q=%221%22"]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([(u,) for u in urls], "u string").selectExpr(
+            "u", "parse_url(u, 'PROTOCOL')", "parse_url(u, 'HOST')", "parse_url(u, 'PATH')",
+            "parse_url(u, 'QUERY')", "parse_url(u, 'QUERY', 'a')"),
+        conf=conf)
+
+
+@pytest.mark.parametrize('url', ['http://h/p?q="1"', 'http://[::1]:x/p', 'http://[::G]/p', 'http://'])
+def test_parse_url_invalid_edge_cases_ansi(url):
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([(url,)], "u string")
+            .selectExpr("parse_url(u, 'HOST')").collect(),
+        conf=ansi_enabled_conf,
+        error_message=f" {url}")
+
 
 @allow_non_gpu('ProjectExec', 'ParseUrl')
 @pytest.mark.parametrize('part', unsupported_parts, ids=idfn)
