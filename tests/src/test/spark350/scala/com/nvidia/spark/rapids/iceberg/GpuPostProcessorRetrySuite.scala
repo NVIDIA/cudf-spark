@@ -49,11 +49,7 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColu
  * snapshot/restore the rerun would see already-advanced counters and emit wrong positions or IDs.
  */
 class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
-
-  private lazy val supportsRowLineageInheritance: Boolean = {
-    val majorMinor = IcebergProvider.detectedVersion.split("\\.").take(2).mkString(".")
-    Set("1.10", "1.11").contains(majorMinor)
-  }
+  import GpuPostProcessorSuite.supportsRowLineageInheritance
 
   private def createBlockMetaData(rowCount: Long): BlockMetaData = {
     val block = new BlockMetaData()

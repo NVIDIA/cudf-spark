@@ -23,6 +23,7 @@ package com.nvidia.spark.rapids.iceberg
 import java.util.{HashMap => JHashMap}
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 import ai.rapids.cudf.{ColumnVector => CudfColumnVector}
 import com.nvidia.spark.rapids.{GpuColumnVector, RapidsConf}
@@ -56,12 +57,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * ColumnAction tree is built based on schema comparison.
  */
 class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
+  import GpuPostProcessorSuite.supportsRowLineageInheritance
   import IcebergDefaultTestUtils.fieldWithDefaults
-
-  private lazy val supportsRowLineageInheritance = {
-    val majorMinor = IcebergProvider.detectedVersion.split("\\.").take(2).mkString(".")
-    Set("1.10", "1.11").contains(majorMinor)
-  }
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -2216,4 +2213,16 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(metric.value == 0)
   }
 
+}
+
+object GpuPostProcessorSuite {
+  lazy val supportsRowLineageInheritance: Boolean = {
+    IcebergProvider.detectedVersion.split("\\.") match {
+      case Array(major, minor, _*) =>
+        Try((major.toInt, minor.toInt)).toOption.exists {
+          case (maj, min) => maj > 1 || (maj == 1 && min >= 10)
+        }
+      case _ => false
+    }
+  }
 }
