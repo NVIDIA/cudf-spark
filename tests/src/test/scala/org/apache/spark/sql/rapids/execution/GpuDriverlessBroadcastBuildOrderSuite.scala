@@ -159,6 +159,8 @@ class GpuDriverlessBroadcastBuildOrderSuite extends AnyFunSuite with BeforeAndAf
         val build = spark.range(0, 32, 1, 1).selectExpr("id AS bk")
         val join = driverless(stream.join(broadcast(build), col("pk") === col("bk")))
         val scan = join.left.collectFirst { case s: GpuFileSourceScanExec => s }.get
+        // EXPLAIN and the SQL UI can materialize this lazy metadata before execution.
+        assert(scan.metadata("Eager_IO_Prefetch") == (!bounded).toString)
         val submitted = scan.metrics("numPartedFiles")
         val decoded = scan.metrics(GpuMetric.NUM_OUTPUT_BATCHES)
         // GDS is requested, not required: even a device-capable reader must defer device reads.

@@ -16,20 +16,24 @@
 package org.apache.spark.sql.rapids.execution
 
 import java.io.FileNotFoundException
-import java.util.concurrent.ExecutionException
+import java.util.concurrent.{ConcurrentLinkedQueue, ExecutionException, Future, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 
+import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.GpuFileNotFoundException
-import com.nvidia.spark.rapids.shims.GpuDataSourceRDD
+import com.nvidia.spark.rapids.io.async.AsyncRunner
+import com.nvidia.spark.rapids.shims.{GpuDataSourceRDD, PartitionedFileUtilsShim}
+import org.apache.hadoop.conf.Configuration
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar
 
-import org.apache.spark.SparkContext
+import org.apache.spark.{SparkContext, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
+import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuDriverlessBroadcastPrefetchSuite extends AnyFunSuite with MockitoSugar {
@@ -104,6 +108,85 @@ class GpuDriverlessBroadcastPrefetchSuite extends AnyFunSuite with MockitoSugar 
     assert(error.getMessage == "build failed")
     assert(readers.advances == 0)
     assert(readers.released.toList == List(2))
+  }
+
+  private val missingPath = "file:///missing.parquet"
+
+  private def withFailedPrefetch(onRelease: () => Unit)(body: Iterator[InternalRow] => Unit): Unit =
+    withTask { context =>
+      val files = Array(missingPath, "file:///ready.parquet").map { path =>
+        PartitionedFileUtilsShim.newPartitionedFile(InternalRow.empty, path, 0, 1)
+      }
+      val reader = new MultiFileCloudPartitionReaderBase(
+          new Configuration(false), files, DefaultThreadPoolConf(2, false),
+          2, Array.empty, Map.empty, 1000, 1L << 20) {
+        override def getFileFormatShortName: String = "test"
+        override def readBatches(meta: BufferInfo): Iterator[ColumnarBatch] =
+          fail("unexpected decode")
+        override def getBatchRunner(tc: TaskContext, file: PartitionedFile,
+            conf: Configuration, filters: Array[Filter]): AsyncRunner[BufferInfo] =
+          AsyncRunner.newUnboundedTask(() => {
+            if (file == files.head) throw new FileNotFoundException(missingPath)
+            val result = new HostMemoryBuffersWithMetaDataBase {
+              override def partitionedFile: PartitionedFile = file
+              override def memBuffersAndSizes: Array[SingleHMBAndMeta] = Array.empty
+              override def bytesRead: Long = 0
+            }
+            result.addReleaseResourceCallback(onRelease)
+            result
+          })
+      }
+      val factory = new Readers {
+        override def createColumnarReader(p: InputPartition): PartitionReader[ColumnarBatch] = {
+          reader.eagerPrefetchInit()
+          reader
+        }
+      }
+      val rdd = GpuDataSourceRDD(mock[SparkContext], Seq(Input(2)), factory,
+        includeRefreshHint = true, prefetch = Some(_ => true))
+      val stream = rdd.compute(rdd.partitions.head, context)
+      // Wait for publication without consuming either result or racing cancel(false).
+      val field = classOf[MultiFileCloudPartitionReaderBase].getDeclaredField("tasks")
+      field.setAccessible(true)
+      val tasks = field.get(reader).asInstanceOf[ConcurrentLinkedQueue[Future[_]]].iterator()
+      val error = intercept[ExecutionException](tasks.next().get(10, TimeUnit.SECONDS))
+      assert(error.getCause.isInstanceOf[FileNotFoundException])
+      tasks.next().get(10, TimeUnit.SECONDS)
+      body(stream)
+    }
+
+  test("unconsumed prefetch discards a read failure but releases the completed sibling") {
+    var released = 0
+    withFailedPrefetch(() => released += 1)(_ => ())
+    assert(released == 1)
+  }
+
+  test("a failed prefetch does not replace the build failure at task completion") {
+    val build = new IllegalStateException("build failed")
+    var released = 0
+    val error = intercept[IllegalStateException] {
+      withFailedPrefetch(() => released += 1)(_ => throw build)
+    }
+    assert(error eq build)
+    assert(released == 1)
+  }
+
+  test("unconsumed prefetch does not hide a cleanup failure") {
+    val cleanup = new ExecutionException(new IllegalStateException("release failed"))
+    val error = intercept[ExecutionException] {
+      withFailedPrefetch(() => throw cleanup)(_ => ())
+    }
+    assert(error eq cleanup)
+  }
+
+  test("consuming a failed prefetch preserves Spark missing-file diagnostics") {
+    var released = 0
+    withFailedPrefetch(() => released += 1) { stream =>
+      val error = intercept[Exception](stream.hasNext)
+      assert(!error.isInstanceOf[ExecutionException])
+      assert(error.getMessage.contains("missing.parquet"))
+    }
+    assert(released == 1)
   }
 
   test("ineligible and unmarked inputs stay lazy") {

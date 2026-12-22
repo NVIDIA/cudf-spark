@@ -74,6 +74,7 @@ case class GpuDriverlessBroadcastHashJoinExec(
     }
     // Both upstreams belong to this RDD graph. The scheduler can submit independent map
     // stages together; constructing this plan must not wait for the build map stage.
+    // A copy of the join can have a different streamed subtree from the planned join.
     GpuDriverlessBroadcastHashJoinExec.prefetchStreamScan(streamedPlan)
     val stream = streamedPlan.executeColumnar()
     val schema = buildPlan.schema
@@ -163,8 +164,12 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
                   case GpuBuildRight => (join.left, gpuBuild)
                 }
                 logInfo(s"Driverless broadcast planned for join ${join.id}")
-                GpuDriverlessBroadcastHashJoinExec(join.leftKeys, join.rightKeys, join.joinType,
+                val driverless = GpuDriverlessBroadcastHashJoinExec(
+                  join.leftKeys, join.rightKeys, join.joinType,
                   join.buildSide, join.condition, left, right, exchange)
+                // Mark the scan before EXPLAIN or the SQL UI caches its metadata.
+                prefetchStreamScan(driverless.streamedPlan)
+                driverless
             }
         }
         if (!sawBroadcastJoin) {

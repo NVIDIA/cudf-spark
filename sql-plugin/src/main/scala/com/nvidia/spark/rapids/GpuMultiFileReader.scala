@@ -17,13 +17,14 @@
 package com.nvidia.spark.rapids
 
 import java.io.{FileNotFoundException, IOException}
-import java.util.concurrent.{CompletionService, ConcurrentLinkedQueue, ExecutorCompletionService, Future, FutureTask, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{CompletionService, ConcurrentLinkedQueue, ExecutionException, ExecutorCompletionService, Future, FutureTask, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.annotation.tailrec
 import scala.collection.JavaConverters._
 import scala.collection.mutable.{ArrayBuffer, LinkedHashMap, Queue}
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import ai.rapids.cudf.{HostMemoryBuffer, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -485,6 +486,7 @@ abstract class MultiFileCloudPartitionReaderBase(
   protected var currentFileHostBuffers: Option[BufferInfo] = None
   protected var combineLeftOverFiles: Option[Array[BufferInfo]] = None
   private val isInit: AtomicBoolean = new AtomicBoolean(false)
+  private var unconsumedPrefetch = false
   private val tasks = new ConcurrentLinkedQueue[Future[RunnerResult]]()
   private val tasksToRun = new Queue[AsyncRunner[BufferInfo]]()
   private[this] val inputMetrics = Option(TaskContext.get).map(_.taskMetrics().inputMetrics)
@@ -497,6 +499,7 @@ abstract class MultiFileCloudPartitionReaderBase(
 
   // cancel(false) can win after a worker's last isDone check. FutureTask then discards
   // the result, so the worker must release it rather than handing it to the reader.
+  // TODO: Use the shared cancellation handling from #16863 for initial and follow-on reads.
   private class PrefetchTask(runner: AsyncRunner[BufferInfo])
       extends FutureTask[RunnerResult](runner) {
     override protected def set(result: RunnerResult): Unit = {
@@ -521,6 +524,9 @@ abstract class MultiFileCloudPartitionReaderBase(
     require(ctx != null, "MultiFileCloudPartitionReader should work as a part of Spark task")
     // The factory has not handed this reader to its task completion listener yet.
     val numTasks = closeOnExcept(this)(_ => initAndStartReaders(eager = true))
+    if (numTasks > 0) {
+      unconsumedPrefetch = true
+    }
     logInfo(s"[${ctx.taskAttemptId()}] submit $numTasks async tasks eagerly for prefetch")
   }
 
@@ -837,6 +843,7 @@ abstract class MultiFileCloudPartitionReaderBase(
   }
 
   override def next(): Boolean = {
+    unconsumedPrefetch = false
     NvtxRegistry.FILE_FORMAT_READ_BATCH {
       // submit async tasks if it is not done
       initAndStartReaders()
@@ -960,6 +967,22 @@ abstract class MultiFileCloudPartitionReaderBase(
     currentFileHostBuffers = None
   }
 
+  private def collectForClose(
+      task: Future[RunnerResult], buffers: ArrayBuffer[BufferInfo]): Unit = {
+    // Do not interrupt file system operations. If completion wins, we still own the result.
+    if ((!task.isDone && task.cancel(false)) || task.isCancelled) return
+    val result = try {
+      task.get()
+    } catch {
+      // A build failure or short circuit can leave the stream entirely unused. Only
+      // discard speculative read failures, never errors converting or releasing results.
+      case e: ExecutionException if unconsumedPrefetch && NonFatal(e.getCause) =>
+        logDebug("Discarding failed read from an unconsumed prefetch", e)
+        return
+    }
+    buffers += convertAsyncResult(result)
+  }
+
   override def close(): Unit = {
     // this is more complicated because threads might still be processing files
     // in cases close got called early for like limit() calls
@@ -977,17 +1000,7 @@ abstract class MultiFileCloudPartitionReaderBase(
       var task = tasks.poll()
       while (task != null) {
         try {
-          task match {
-            case t if t.isCancelled => // Do nothing if already cancelled
-            case t if t.isDone => // Close all produced hmbs
-              needToClose += convertAsyncResult(t.get())
-            case t =>
-              // Let running reads observe isDone without interrupting file system operations.
-              // If completion wins the cancellation race, we still own the result.
-              if (!t.cancel(false) && !t.isCancelled) {
-                needToClose += convertAsyncResult(t.get())
-              }
-          }
+          collectForClose(task, needToClose)
         } catch {
           case t: Throwable =>
             if (firstError == null) {
