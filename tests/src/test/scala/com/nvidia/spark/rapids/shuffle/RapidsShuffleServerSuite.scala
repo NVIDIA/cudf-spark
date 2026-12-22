@@ -27,6 +27,7 @@ import ai.rapids.cudf.{Cuda, CudaFatalException, DeviceMemoryBuffer, HostMemoryB
 import com.nvidia.spark.rapids.{LogCaptureUtils, MetaUtils, RapidsShuffleHandle,
   ShuffleBufferCatalog, ShuffleMetadata}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.TestUtils.{mockSparkEnv, withSparkEnv}
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.shuffle.ucx.{UCX, UCXActiveMessage, UCXServerConnection,
   UCXShuffleTransport}
@@ -41,7 +42,8 @@ import org.openucx.jucx.UcxCallback
 import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.shuffle.rapids.{RapidsShuffleSendPrepareException,
   ShuffleOutputGoneException}
-import org.apache.spark.sql.rapids.RapidsShuffleInternalManagerBase
+import org.apache.spark.sql.rapids.{ProxyRapidsShuffleInternalManagerBase,
+  RapidsShuffleInternalManagerBase}
 import org.apache.spark.storage.ShuffleBlockBatchId
 
 class MockRapidsShuffleRequestHandler(mockBuffers: Seq[RapidsShuffleHandle])
@@ -1871,10 +1873,11 @@ class RapidsShuffleServerSuite extends RapidsShuffleTestHelper {
   /**
    * Runs `body` on an executor's shuffle manager in UCX mode, whose SparkEnv and catalog are
    * mocks. The manager builds the configured transport class by reflection, and a constructor
-   * mock makes that transport serve `server`. `body` gets the transport once `stop` built it.
+   * mock makes that transport serve `server` and lets `body` observe any construction.
    */
   private def withExecutorManager(server: RapidsShuffleServer)(
-      body: (RapidsShuffleInternalManagerBase, () => UCXShuffleTransport) => Unit): Unit = {
+      body: (RapidsShuffleInternalManagerBase, MockedConstruction[UCXShuffleTransport]) => Unit
+  ): Unit = {
     val conf = new SparkConf(loadDefaults = false).set("spark.rapids.shuffle.mode", "UCX")
     withResource(mockConstruction(classOf[UCXShuffleTransport],
         (transport: UCXShuffleTransport, _: MockedConstruction.Context) =>
@@ -1884,16 +1887,15 @@ class RapidsShuffleServerSuite extends RapidsShuffleTestHelper {
         override protected def getCatalogOrThrow: ShuffleBufferCatalog =
           mock[ShuffleBufferCatalog]
       }
-      body(manager, () => {
-        assert(transports.constructed().size() == 1)
-        transports.constructed().get(0)
-      })
+      body(manager, transports)
     }
   }
 
   private def assertClosedOnceInOrder(
       server: RapidsShuffleServer,
-      transport: UCXShuffleTransport): Unit = {
+      transports: MockedConstruction[UCXShuffleTransport]): Unit = {
+    assert(transports.constructed().size() == 1)
+    val transport = transports.constructed().get(0)
     verify(server, times(1)).close()
     verify(transport, times(1)).close()
     // the transport's close stops UCX, so it comes after the server's
@@ -1907,18 +1909,53 @@ class RapidsShuffleServerSuite extends RapidsShuffleTestHelper {
     val interrupted = new InterruptedException("stop interrupted in test")
     // doThrow refuses a checked exception that the Scala method does not declare
     doAnswer(_ => throw interrupted).when(server).close()
-    withExecutorManager(server) { (manager, transport) =>
-      val thrown = intercept[InterruptedException](manager.stop())
-      assert(thrown eq interrupted)
-      assertClosedOnceInOrder(server, transport())
+    withSparkEnv(null) {
+      withExecutorManager(server) { (manager, transports) =>
+        val thrown = intercept[InterruptedException](manager.stop())
+        assert(thrown eq interrupted)
+        assertClosedOnceInOrder(server, transports)
+      }
     }
   }
 
-  test("the shuffle manager's stop closes the server, then the transport") {
+  test("the shuffle manager closes server then transport with a driver or missing SparkEnv") {
+    Seq(mockSparkEnv("driver"), null).foreach { env =>
+      val server = mock[RapidsShuffleServer]
+      withSparkEnv(env) {
+        withExecutorManager(server) { (manager, transports) =>
+          manager.stop()
+          assertClosedOnceInOrder(server, transports)
+        }
+      }
+    }
+  }
+
+  test("a cluster executor stops its shuffle manager without starting UCX") {
     val server = mock[RapidsShuffleServer]
-    withExecutorManager(server) { (manager, transport) =>
-      manager.stop()
-      assertClosedOnceInOrder(server, transport())
+    withSparkEnv(null) {
+      // Spark can construct the shuffle manager before publishing the executor environment.
+      withExecutorManager(server) { (manager, transports) =>
+        withSparkEnv(mockSparkEnv("1")) {
+          manager.stop()
+        }
+        manager.stop()
+        assert(transports.constructed().isEmpty)
+        verifyNoInteractions(server)
+      }
+    }
+  }
+
+  test("the proxy stops the shuffle manager only if the manager was initialized") {
+    val conf = new SparkConf(loadDefaults = false).set("spark.rapids.shuffle.mode", "UCX")
+    withResource(mockConstruction(classOf[RapidsShuffleInternalManagerBase])) { managers =>
+      val proxy = new ProxyRapidsShuffleInternalManagerBase(conf, isDriver = false)
+      proxy.stop()
+      assert(managers.constructed().isEmpty)
+
+      proxy.initialize
+      proxy.stop()
+      assert(managers.constructed().size() == 1)
+      verify(managers.constructed().get(0)).stop()
     }
   }
 

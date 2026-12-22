@@ -18,6 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.util.concurrent.Callable
 
+import com.nvidia.spark.rapids.TestUtils.{mockSparkEnv, withSparkEnv}
 import org.scalatest.funsuite.AnyFunSuite
 
 class GpuCpuBridgeThreadPoolSuite extends AnyFunSuite {
@@ -56,6 +57,17 @@ class GpuCpuBridgeThreadPoolSuite extends AnyFunSuite {
     val future = new ComparableFutureTask(task)
     assert(future.priority === Long.MaxValue)
     assert(future.submitTime === 123L)
+  }
+
+  test("the CPU bridge JVM hook stops the pool only outside a cluster executor") {
+    Seq((mockSparkEnv("1"), false), (mockSparkEnv("driver"), true), (null, true)).foreach {
+      case (env, expected) =>
+        var stopped = false
+        withSparkEnv(env) {
+          GpuCpuBridgeThreadPool.runShutdownHook { stopped = true }
+        }
+        assert(stopped == expected)
+    }
   }
 
   test("CPU bridge keeps a below-threshold batch sequential") {
