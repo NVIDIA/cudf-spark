@@ -973,8 +973,14 @@ on the GPU without requiring any additional settings.
 - `MM-dd-yyyy`
 - `MMyyyy`
 
-With `CORRECTED`, timestamp parsing also supports `yyyy-MM-dd` followed by a space or
-the quoted literal `'T'`, then `HH:mm:ss`, optionally followed by `.SSS` and an offset
+With `CORRECTED`, timestamp parsing also supports the hourless AM/PM formats `a`
+and `mm:ss a`. The `a` format parses AM as midnight and PM as noon. The
+`mm:ss a` format preserves the parsed minute and second while applying the same
+missing-hour default. Under `LEGACY` and `EXCEPTION`, both formats fall back to
+CPU even when incompatible date formats are enabled.
+
+`CORRECTED` timestamp parsing also supports `yyyy-MM-dd` followed by a space or the
+quoted literal `'T'`, then `HH:mm:ss`, optionally followed by `.SSS` and an offset
 pattern `X`, `XX`, or `XXX`. For example, `yyyy-MM-dd HH:mm:ss.SSS` and
 `yyyy-MM-dd'T'HH:mm:ss.SSSXXX` run on the GPU without enabling incompatible formats.
 `SSS` accepts one to three fractional digits. `X` accepts `+08` or `+0830`, `XX`
@@ -987,9 +993,9 @@ parsing formats fall back to CPU under `LEGACY` and `EXCEPTION`, including when
 incompatible formats are enabled.
 
 Under `CORRECTED` and `EXCEPTION`, `date_format` and `from_unixtime` also support
-`yyyy-MM-dd HH:mm:ss.SSS`, `yyyy-MM-dd'T'HH:mm:ss`, and
-`yyyy-MM-dd'T'HH:mm:ss.SSS` without enabling incompatible formats. Formatting
-with `X`, `XX`, or `XXX` still falls back to CPU.
+`a`, `mm:ss a`, `yyyy-MM-dd HH:mm:ss.SSS`, `yyyy-MM-dd'T'HH:mm:ss`, and
+`yyyy-MM-dd'T'HH:mm:ss.SSS` without enabling incompatible formats. Formatting with
+`X`, `XX`, or `XXX` still falls back to CPU.
 
 Valid Spark date/time formats that do not appear in the list above may also be supported but have not been
 extensively tested and may produce different results compared to the CPU. Known issues include:
