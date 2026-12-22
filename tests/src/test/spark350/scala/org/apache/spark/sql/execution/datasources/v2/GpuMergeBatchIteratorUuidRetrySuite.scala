@@ -29,6 +29,7 @@ import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.spill.SpillFramework
 
 import org.apache.spark.SparkConf
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, ExprId}
 import org.apache.spark.sql.execution.datasources.v2.GpuMergeRowsExec._
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType}
@@ -166,7 +167,7 @@ class GpuMergeBatchIteratorUuidRetrySuite extends RmmSparkRetrySuiteBase {
 class GpuMergeRowsExecUuidSuite extends SparkQueryCompareTestSuite {
 
   private def collectIdUuid(
-      rdd: org.apache.spark.rdd.RDD[ColumnarBatch]): Array[(Long, String)] = {
+      rdd: RDD[ColumnarBatch]): Array[(Long, String)] = {
     rdd.mapPartitions { iter =>
       iter.flatMap { cb =>
         withResource(cb) { batch =>

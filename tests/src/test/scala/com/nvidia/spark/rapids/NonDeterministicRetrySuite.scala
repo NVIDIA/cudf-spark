@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids
 
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 
 import ai.rapids.cudf.{ColumnVector, Table}
@@ -407,7 +408,7 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
   test("mixed projection restores retryables on retry OOM during non-retryable readback") {
     val outputs = Seq(true, false).map { injectFailure =>
       val trigger = GpuSpillAndInjectOnReadback(
-        batchAttrs.head, new java.util.concurrent.atomic.AtomicBoolean(injectFailure))
+        batchAttrs.head, new AtomicBoolean(injectFailure))
       val exprs = GpuBindReferences.bindGpuReferences(
         Seq(
           GpuAlias(newGpuUuid(), "uuid")(),
@@ -553,7 +554,7 @@ case class GpuCountingRetryableCondition(
 
 private case class GpuSpillAndInjectOnReadback(
     child: Expression,
-    injectOnce: java.util.concurrent.atomic.AtomicBoolean)
+    injectOnce: AtomicBoolean)
   extends ShimUnaryExpression with GpuExpression {
   override def dataType: DataType = child.dataType
   override def nullable: Boolean = child.nullable
