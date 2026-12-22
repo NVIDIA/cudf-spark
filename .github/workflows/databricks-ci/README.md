@@ -83,6 +83,7 @@ selected cancelled cell, its missing result still blocks the gate.
   bastion credentials are needed.
 
 While a phase runs, the Actions console names it: `Databricks build still running`
-or `Databricks test still running`. After each phase it shows stdout and stderr tails. Failed
-phases also show bounded diagnostic excerpts. No cloud credentials are passed
-to the source under test.
+or `Databricks test still running`. After each phase it shows stdout and stderr tails in
+collapsed groups. Failed phases also show ungrouped diagnostic excerpts, including
+per-case JUnit failure context for Scala unit tests and pytest integration tests. No cloud
+credentials are passed to the source under test.

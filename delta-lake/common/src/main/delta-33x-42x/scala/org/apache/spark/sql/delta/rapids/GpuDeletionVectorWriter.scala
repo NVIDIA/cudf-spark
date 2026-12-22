@@ -85,8 +85,8 @@ private[rapids] object GpuDeletionVectorWriter extends Logging {
     // the packing target, so a task buffers up to this many times that, and an executor up to that
     // times its concurrently running tasks. The default comes from S3 measurements, where more
     // files in flight kept helping but cost memory in proportion.
-    val maxFilesInFlight =
-      new RapidsConf(spark.sessionState.conf).deltaDvWriteMaxFilesInFlightPerTask
+    val maxFilesInFlight: Int =
+      RapidsConf.DELTA_DV_WRITE_MAX_FILES_IN_FLIGHT_PER_TASK.get(spark.sessionState.conf)
 
     rows => {
       val dvStore = DeletionVectorStore.createInstance(broadcastHadoopConf.value.value)

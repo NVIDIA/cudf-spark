@@ -76,7 +76,7 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       "causes a planning error for an otherwise eligible driverless join. " +
       "Uses UCX GPU shuffle; the build decoder accepts uncompressed and compressed batches. " +
       "Hash-table reuse must be disabled. Null-aware anti joins, skew-optimized joins, " +
-      "and joins containing subqueries retain the standard path. Eligible GPU joins can " +
+      "and joins with non-scalar subqueries retain standard broadcast. Eligible GPU joins can " +
       "share a build shuffle with or without AQE. Builds shared with standard broadcast " +
       "consumers retain standard broadcast before materialization. Deterministic flat schemas " +
       "are eligible. Opaque RDD sources retain standard broadcast. " +
@@ -392,6 +392,14 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .internal()
       .booleanConf
       .createWithDefault(true)
+
+  val ENABLE_NATIVE_EXPRESSIONS = conf("spark.cudf.sql.expression.native.enabled")
+      .doc("Enable native expression validation. DecimalMultiplyNativeOp and RoundNativeOp " +
+        "exercise cudf_spark_lib kernels. MultiplyNativeOp delegates to GpuMultiply's " +
+        "existing Arithmetic.multiply path.")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
 
   // FILE FORMATS
   val FILE_IO_IMPL = conf(FileIOConfig.IMPL_KEY)
@@ -1015,6 +1023,16 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .integerConf
       .checkValue(v => v > 0, "The number of files in flight must be greater than 0.")
       .createWithDefault(8)
+
+  val DELTA_MERGE_DISCOVERY_DELETION_VECTORS =
+    conf("spark.cudf.sql.delta.merge.discoveryDeletionVectors.enabled")
+      .doc("Databricks 17.3+ only; OSS Delta Lake ignores it. When a MERGE with WHEN MATCHED " +
+        "clauses and no NOT MATCHED BY SOURCE clauses writes persistent deletion vectors, " +
+        "build them in the join that finds the touched files instead of joining the source " +
+        "with the touched files again after writing the changed rows.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
 
   val ENABLE_ICEBERG = conf("spark.cudf.sql.format.iceberg.enabled")
     .doc("When set to false disables all Iceberg acceleration")
