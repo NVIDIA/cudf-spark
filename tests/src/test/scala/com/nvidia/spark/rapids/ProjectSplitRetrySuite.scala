@@ -282,21 +282,6 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     }
   }
 
-  private case class GpuInjectOomSequence(
-      child: Expression,
-      failures: mutable.Queue[Option[Throwable]])
-    extends ShimUnaryExpression with GpuExpression {
-    override def dataType: DataType = child.dataType
-    override def nullable: Boolean = child.nullable
-    override lazy val retryable: Boolean = true
-    override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-      if (failures.nonEmpty) {
-        failures.dequeue().foreach(throw _)
-      }
-      child.asInstanceOf[GpuExpression].columnarEval(batch)
-    }
-  }
-
   test("flat and tiered GpuUuid split-retry restores non-zero rowOffset on second-half retry") {
     Seq(false, true).foreach { useTiered =>
       val outputs = Seq(true, false).map { injectFailures =>
@@ -566,5 +551,20 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
       assertResult(1)(pieces.size)
       assertResult(NUM_ROWS)(pieces.head.numRows())
     }
+  }
+}
+
+private case class GpuInjectOomSequence(
+    child: Expression,
+    failures: mutable.Queue[Option[Throwable]])
+  extends ShimUnaryExpression with GpuExpression {
+  override def dataType: DataType = child.dataType
+  override def nullable: Boolean = child.nullable
+  override lazy val retryable: Boolean = true
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    if (failures.nonEmpty) {
+      failures.dequeue().foreach(throw _)
+    }
+    child.asInstanceOf[GpuExpression].columnarEval(batch)
   }
 }
