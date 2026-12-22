@@ -330,10 +330,11 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
       .next().column(0).asInstanceOf[KudoSerializedTableColumn].spillableKudoTable
     val skt = withResource(origSkt) { _ =>
       withResource(origSkt.makeKudoTable) { kt =>
-        val buf = HostMemoryBuffer.allocate(kt.getBuffer.getLength, false)
-        buf.copyFromHostBuffer(0L, kt.getBuffer, 0L, kt.getBuffer.getLength)
-        val shb = SpillableHostBuffer(buf, buf.getLength, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
-        new SpillableKudoTable(origSkt.header, buf.getLength, shb) {
+        val len = kt.getBuffer.getLength
+        val buf = HostMemoryBuffer.allocate(len, false)
+        closeOnExcept(buf)(_.copyFromHostBuffer(0L, kt.getBuffer, 0L, len))
+        val shb = SpillableHostBuffer(buf, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        new SpillableKudoTable(origSkt.header, len, shb) {
           override def makeKudoTable: KudoTable = { onMake(); super.makeKudoTable }
           override def materializeInto(d: HostMemoryBuffer, o: Long): Unit = {
             onMat(); super.materializeInto(d, o)
@@ -424,8 +425,12 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
           Iterator.single(new ColumnarBatch(Array.empty, 1))
         }
         withResource(new HostShuffleCoalesceIterator(input, 0L, useAsync = true)) { it =>
-          if (interrupt) intercept[InterruptedException](it.next())
-          else intercept[EOFException](it.next())
+          if (interrupt) {
+            try intercept[InterruptedException](it.next())
+            finally Thread.interrupted()
+          } else {
+            intercept[EOFException](it.next())
+          }
         }
         assertResult(1)(closes)
         assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
