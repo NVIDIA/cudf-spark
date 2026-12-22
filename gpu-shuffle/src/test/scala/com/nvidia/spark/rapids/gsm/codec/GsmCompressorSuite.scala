@@ -187,14 +187,24 @@ class GsmCompressorSuite extends AnyFunSuite {
     } finally c.close()
   }
 
-  test("closing a Scratch frees its transient buffer") {
+  test("a transient buffer stays open until its Scratch is closed") {
     val alloc = new RecordingAllocator
     val c = new GsmCompressor(new GsmNoneCodec, 100L, alloc)
     try {
-      roundTrip(c, 1000)
-      assert(alloc.allocated.size === 1)
+      val src = direct(1000)
+      val s = c.compressToScratch(src, 0, 1000)
+      try {
+        assert(alloc.allocated.size === 1)
+        assert(alloc.closed.isEmpty)
+        assert(c.retainedScratchBytes() === 0L)
+        assert(s.view.duplicate().equals(src.duplicate()))
+      } finally {
+        s.close()
+      }
       assert(alloc.allClosed)
-    } finally c.close()
+    } finally {
+      c.close()
+    }
   }
 
   test("close frees every thread's retained scratch and closes the codec") {
