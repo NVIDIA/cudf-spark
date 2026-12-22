@@ -664,8 +664,9 @@ def test_get_json_object_malformed_utf8_outgrows_input_row():
 def test_multi_get_json_object_malformed_utf8_matches_cpu():
     """Several calls on malformed UTF-8 documents let the plugin fold them into one combined
     multi-path request, so the batched multi-path evaluator replaces the bytes consistently
-    across the requested paths. The padded rows and four named paths also exceed the row floor
-    and meet the path count the merged trie route plans against."""
+    across the requested paths. The padded rows are put in one partition and combine with the four
+    named paths to exceed the row floor and meet the path count the merged trie route plans
+    against."""
     schema = StructType([StructField("jsonBin", BinaryType())])
     # Keep the {"a":"<malformed>"} documents (object form) and append a long pad member so the
     # rows are tall enough for the request scan; the root-keyword documents are excluded.
@@ -674,7 +675,8 @@ def test_multi_get_json_object_malformed_utf8_matches_cpu():
     docs = [h[:-4] + pad for h in object_docs] * 2
     data = [[bytearray.fromhex(h)] for h in docs]
     assert_cpu_and_gpu_are_equal_collect_with_capture(
-        lambda spark: spark.createDataFrame(data, schema=schema).selectExpr(
+        lambda spark: spark.createDataFrame(
+            spark.sparkContext.parallelize(data, 1), schema=schema).selectExpr(
             "jsonBin", "CAST(jsonBin AS STRING) AS jsonStr").select(
             f.hex('jsonBin'),
             f.hex(f.get_json_object('jsonStr', '$.a')),
