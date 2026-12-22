@@ -82,9 +82,9 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
       Types.NestedField.optional(fillFieldId, "fill", Types.LongType.get())
     )
 
-    // Two blocks of 500 + 400 rows starting at file-global row 500 — same shape as the
-    // non-retry multi-block test in GpuPostProcessorSuite.
-    val blockRowCounts = Seq(500L, 400L)
+    // Two blocks of 200 + 400 rows starting at file-global row 500 so the 300-row retry batch
+    // crosses the block boundary and advances curBlockIndex and processedBlockRowCounts before OOM.
+    val blockRowCounts = Seq(200L, 400L)
     val blocks = blockRowCounts.map(createBlockMetaData)
     val firstRowIndices = blockRowCounts.scanLeft(500L)(_ + _).dropRight(1)
     val parquetInfo = ParquetFileInfoWithBlockMeta(
@@ -168,29 +168,8 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
     val rowPosId = MetadataColumns.ROW_POSITION.fieldId()
     val firstRowId = 1000L
     val parquetSchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
-    val expectedSchema = new Schema(
-      Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get()),
-      Types.NestedField.optional(rowPosId, "_pos", Types.LongType.get())
-    )
-
-    val blockRowCounts = Seq(500L, 400L)
-    val blocks = blockRowCounts.map(createBlockMetaData)
-    val firstRowIndices = blockRowCounts.scanLeft(500L)(_ + _).dropRight(1)
-    val parquetInfo = ParquetFileInfoWithBlockMeta(
-      filePath = new Path("/test/file.parquet"),
-      blocks = blocks,
-      partValues = InternalRow.empty,
-      schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
-      readSchema = StructType(Seq.empty),
-      dateRebaseMode = null,
-      timestampRebaseMode = null,
-      hasInt96Timestamps = false,
-      blocksFirstRowIndices = firstRowIndices
-    )
-    val constants = new JHashMap[Integer, Any]()
-    constants.put(rowIdFieldId, firstRowId)
-    val processor = new GpuParquetReaderPostProcessor(
-      parquetInfo, constants, expectedSchema, parquetSchema, Map.empty)
+    val rowIdField = Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get())
+    val rowPosField = Types.NestedField.optional(rowPosId, "_pos", Types.LongType.get())
 
     def emptyBatch(rows: Int): ColumnarBatch =
       new ColumnarBatch(Array.empty[SparkColumnVector], rows)
@@ -207,24 +186,50 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
       }
     }
 
-    // Skip 1 GPU allocation (getRowPositions' RangeSequence output, which caches
-    // currentRowPositions and commits counters), then OOM on the next GPU allocation while
-    // computing _row_id.
-    RmmSpark.getAndResetNumRetryThrow(1)
-    RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
-      RmmSpark.OomInjectionType.GPU.ordinal, 1)
-    withResource(processor.process(emptyBatch(300))) { batch =>
-      assert(RmmSpark.getAndResetNumRetryThrow(1) == 1)
-      assert(batch.numRows() == 300)
-      assertColumnRange(batch, 0, firstRowId + 500L)
-      assertColumnRange(batch, 1, 500L)
-    }
+    val schemas = Seq(
+      (new Schema(rowIdField, rowPosField), 0, 1),
+      (new Schema(rowPosField, rowIdField), 1, 0))
+    schemas.foreach { case (expectedSchema, rowIdColIdx, posColIdx) =>
+      // 200 + 400 rows so the 300-row retry batch crosses the block boundary before OOM.
+      val blockRowCounts = Seq(200L, 400L)
+      val blocks = blockRowCounts.map(createBlockMetaData)
+      val firstRowIndices = blockRowCounts.scanLeft(500L)(_ + _).dropRight(1)
+      val parquetInfo = ParquetFileInfoWithBlockMeta(
+        filePath = new Path("/test/file.parquet"),
+        blocks = blocks,
+        partValues = InternalRow.empty,
+        schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
+        readSchema = StructType(Seq.empty),
+        dateRebaseMode = null,
+        timestampRebaseMode = null,
+        hasInt96Timestamps = false,
+        blocksFirstRowIndices = firstRowIndices
+      )
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, firstRowId)
+      val processor = new GpuParquetReaderPostProcessor(
+        parquetInfo, constants, expectedSchema, parquetSchema, Map.empty)
 
-    withResource(processor.process(emptyBatch(200))) { batch =>
-      assert(RmmSpark.getAndResetNumRetryThrow(1) == 0)
-      assert(batch.numRows() == 200)
-      assertColumnRange(batch, 0, firstRowId + 800L)
-      assertColumnRange(batch, 1, 800L)
+      // Skip 1 GPU allocation (getRowPositions' RangeSequence output, which caches
+      // currentRowPositions and commits counters), then OOM on the next GPU allocation while
+      // computing _row_id. Running both projection orders also exercises safeMap cleanup of an
+      // already-emitted `_pos` column.
+      RmmSpark.getAndResetNumRetryThrow(1)
+      RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+        RmmSpark.OomInjectionType.GPU.ordinal, 1)
+      withResource(processor.process(emptyBatch(300))) { batch =>
+        assert(RmmSpark.getAndResetNumRetryThrow(1) == 1)
+        assert(batch.numRows() == 300)
+        assertColumnRange(batch, rowIdColIdx, firstRowId + 500L)
+        assertColumnRange(batch, posColIdx, 500L)
+      }
+
+      withResource(processor.process(emptyBatch(200))) { batch =>
+        assert(RmmSpark.getAndResetNumRetryThrow(1) == 0)
+        assert(batch.numRows() == 200)
+        assertColumnRange(batch, rowIdColIdx, firstRowId + 800L)
+        assertColumnRange(batch, posColIdx, 800L)
+      }
     }
   }
 
@@ -375,6 +380,93 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
     withResource(retryProcessor.process(
       physicalRowIdBatch(Seq[java.lang.Long](null, null)))) { batch =>
       assert(RmmSpark.getAndResetNumRetryThrow(1) == 0)
+      assertRowIds(batch, Seq(firstRowId + 503L, firstRowId + 504L))
+    }
+  }
+
+  test("Physical _row_id with nulls survives OOM in replaceNulls and all-null skips it") {
+    assume(supportsRowLineageInheritance,
+      "The selected Iceberg runtime does not support row lineage inheritance")
+    val rowIdFieldId = ShimUtils.rowIdFieldId()
+    val firstRowId = 1000L
+    val rowIdType = ShadedTypes
+      .primitive(ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL)
+      .id(rowIdFieldId).named("_row_id")
+    val parquetSchema = new ShadedMessageType("test", Seq[ShadedType](rowIdType).asJava)
+    val expectedSchema = new Schema(
+      Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get()))
+
+    def physicalRowIdBatch(values: Seq[java.lang.Long]): ColumnarBatch = {
+      val col = closeOnExcept(CudfColumnVector.fromBoxedLongs(values: _*)) { cudf =>
+        GpuColumnVector.from(cudf, LongType)
+      }
+      new ColumnarBatch(Array(col), values.length)
+    }
+
+    def assertRowIds(batch: ColumnarBatch, expected: Seq[Long]): Unit = {
+      assert(batch.numRows() == expected.length)
+      val col = batch.column(0).asInstanceOf[GpuColumnVector]
+      withResource(col.copyToHost()) { hostCol =>
+        val actual = expected.indices.map(i => hostCol.getBase.getLong(i))
+        assert(actual == expected)
+      }
+    }
+
+    def newProcessor(): GpuParquetReaderPostProcessor = {
+      // 2 + 3 contiguous rows so the 3-row batch crosses the block boundary in a single range.
+      val blocks = Seq(2L, 3L).map(createBlockMetaData)
+      val parquetInfo = ParquetFileInfoWithBlockMeta(
+        filePath = new Path("/test/file.parquet"),
+        blocks = blocks,
+        partValues = InternalRow.empty,
+        schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
+        readSchema = StructType(Seq.empty),
+        dateRebaseMode = null,
+        timestampRebaseMode = null,
+        hasInt96Timestamps = false,
+        blocksFirstRowIndices = Seq(500L, 502L)
+      )
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, firstRowId)
+      new GpuParquetReaderPostProcessor(
+        parquetInfo, constants, expectedSchema, parquetSchema, Map.empty)
+    }
+
+    // Mixed-null physical `_row_id`: skip 1 GPU allocation (RangeSequence output, which commits
+    // counters across the block boundary), then OOM in col.replaceNulls(inherited).
+    val mixedNullProcessor = newProcessor()
+    val mixedNullBatch = physicalRowIdBatch(Seq[java.lang.Long](null, 11L, null))
+    RmmSpark.getAndResetNumRetryThrow(1)
+    RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 1)
+    withResource(mixedNullProcessor.process(mixedNullBatch)) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 1)
+      assertRowIds(batch, Seq(firstRowId + 500L, 11L, firstRowId + 502L))
+    }
+    withResource(mixedNullProcessor.process(
+      physicalRowIdBatch(Seq[java.lang.Long](null, null)))) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 0)
+      assertRowIds(batch, Seq(firstRowId + 503L, firstRowId + 504L))
+    }
+
+    // All-null physical `_row_id`: skips replaceNulls, so only RangeSequence allocates GPU memory
+    // and skipCount = 1 triggers zero retries.
+    val allNullProcessor = newProcessor()
+    val allNullBatch = physicalRowIdBatch(Seq[java.lang.Long](null, null, null))
+    RmmSpark.getAndResetNumRetryThrow(1)
+    RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 1)
+    val processedAllNull = try {
+      allNullProcessor.process(allNullBatch)
+    } finally {
+      RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 0)
+    }
+    withResource(processedAllNull) { batch =>
+      assert(RmmSpark.getAndResetNumRetryThrow(1) == 0)
+      assertRowIds(batch, Seq(firstRowId + 500L, firstRowId + 501L, firstRowId + 502L))
+    }
+    withResource(allNullProcessor.process(
+      physicalRowIdBatch(Seq[java.lang.Long](null, null)))) { batch =>
       assertRowIds(batch, Seq(firstRowId + 503L, firstRowId + 504L))
     }
   }
