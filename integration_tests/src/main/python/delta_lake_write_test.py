@@ -240,16 +240,23 @@ def test_delta_write_explicit_stats_columns(
 @ignore_order(local=True)
 @pytest.mark.skipif(
     not (is_oss_delta_lake_33_to_43() or is_databricks173_or_later()),
-    reason="Explicit statistics-column coverage requires OSS Delta 3.3+ or DBR 17.3+")
-@pytest.mark.parametrize("stats_property", [
+    reason="Missing struct statistics coverage requires OSS Delta 3.3+ or DBR 17.3+")
+@pytest.mark.parametrize("stats_property,include_first", [
     pytest.param(
-        "'delta.dataSkippingNumIndexedCols' = '3'",
+        "'delta.dataSkippingNumIndexedCols' = '4'",
+        True,
         id="indexed_columns"),
     pytest.param(
-        "'delta.dataSkippingStatsColumns' = 'a,nested'",
-        id="explicit_columns"),
+        "'delta.dataSkippingStatsColumns' = 'a,nested', "
+        "'delta.dataSkippingNumIndexedCols' = '1'",
+        False,
+        id="explicit_columns",
+        marks=pytest.mark.skipif(
+            not is_oss_delta_lake_33_to_43(),
+            reason="Explicit statistics columns on path writes are not yet supported on DBR "
+                   "(https://github.com/NVIDIA/cudf-spark/issues/17651)")),
 ])
-def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property):
+def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property, include_first):
     data_path = spark_tmp_path + "/MISSING_STRUCT_COLUMN_STATISTICS"
     conf = copy_and_update(_delta_confs, {
         "spark.databricks.delta.stats.collect.using.tableSchema": "true",
@@ -260,10 +267,10 @@ def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property)
     def write(spark, path):
         spark.sql(
             f"CREATE TABLE delta.`{path}` ("
-            "a BIGINT, nested STRUCT<low: BIGINT, high: BIGINT>) "
+            "first BIGINT, a BIGINT, nested STRUCT<low: BIGINT, high: BIGINT>) "
             f"USING DELTA TBLPROPERTIES ({stats_property})").collect()
-        (spark.range(5).selectExpr("id AS a").coalesce(1).write.format("delta")
-         .mode("append").save(path))
+        (spark.range(5).selectExpr("id + 100L AS first", "id AS a").coalesce(1)
+         .write.format("delta").mode("append").save(path))
 
     assert_gpu_and_cpu_writes_are_equal_collect(
         write, read_delta_path, data_path, conf=conf)
@@ -279,12 +286,19 @@ def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property)
         ]
         assert len(stats) == 1
         assert stats[0]["numRecords"] == 5
-        assert stats[0]["minValues"] == {"a": 0}
-        assert stats[0]["maxValues"] == {"a": 4}
-        assert stats[0]["nullCount"] == {
+        expected_min_values = {"a": 0}
+        expected_max_values = {"a": 4}
+        expected_null_count = {
             "a": 0,
             "nested": {"low": 5, "high": 5},
         }
+        if include_first:
+            expected_min_values["first"] = 100
+            expected_max_values["first"] = 104
+            expected_null_count["first"] = 0
+        assert stats[0]["minValues"] == expected_min_values
+        assert stats[0]["maxValues"] == expected_max_values
+        assert stats[0]["nullCount"] == expected_null_count
 
     with_cpu_session(check, conf=conf)
 
