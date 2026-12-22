@@ -16,10 +16,10 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet
 
-import java.util.{List => JList, Map => JMap, Objects, Optional}
+import java.util.{Arrays, List => JList, Map => JMap, Objects, Optional}
 
 import scala.collection.JavaConverters._
-import scala.collection.mutable.{ArrayBuffer, Stack}
+import scala.collection.mutable.Stack
 
 import ai.rapids.cudf.{BinaryOp, ColumnVector => CudfColumnVector, ColumnView, DType}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -206,8 +206,12 @@ private[iceberg] case object InheritRowId extends ColumnAction {
       case Some(base) =>
         ctx.column match {
           case Some(col) if col.getNullCount == 0 =>
+            // Unlike InheritLastUpdatedSequenceNumber, still advance file-global row offsets for
+            // later batches with nulls and preserve overflow and shared-`_pos` semantics.
             ctx.processor.advanceRowIdPositions(ctx.numRows, base)
             col.incRefCount()
+          case Some(col) if col.getNullCount == col.getRowCount =>
+            ctx.processor.getInheritedRowIds(ctx.numRows, base)
           case Some(col) =>
             withResource(ctx.processor.getInheritedRowIds(ctx.numRows, base)) { inherited =>
               col.replaceNulls(inherited)
@@ -691,23 +695,33 @@ class GpuParquetReaderPostProcessor(
   private var currentRowPositions: CudfColumnVector = _
   private var currentMaxRowPosition = -1L
 
-  private case class RowPositionPlan(
-      ranges: Array[(Long, Int)],
+  private[iceberg] case class RowPositionPlan(
+      starts: Array[Long],
+      sizes: Array[Int],
       nextBlockIndex: Int,
       nextProcessedRowCount: Long,
       nextProcessedBlockRowCounts: Long) {
-    def maxPosition: Long = ranges.lastOption
-      .map { case (start, length) => start + length - 1 }
-      .getOrElse(-1L)
+    def maxPosition: Long = if (starts.isEmpty) {
+      -1L
+    } else {
+      val last = starts.length - 1
+      starts(last) + sizes(last) - 1L
+    }
   }
 
-  private def planRowPositions(numRows: Int): RowPositionPlan = {
+  private[iceberg] def planRowPositions(numRows: Int): RowPositionPlan = {
     if (numRows == 0) {
       RowPositionPlan(
-        Array.empty, curBlockIndex, processedRowCount, processedBlockRowCounts)
+        Array.empty[Long],
+        Array.empty[Int],
+        curBlockIndex,
+        processedRowCount,
+        processedBlockRowCounts)
     } else {
       // Predicate filtering can remove row groups, so ranges use file-global positions.
-      val positionRanges = new ArrayBuffer[(Long, Int)]
+      var starts = new Array[Long](4)
+      var sizes = new Array[Int](4)
+      var rangeCount = 0
 
       // Advance state in locals and commit only after position materialization succeeds.
       // process() restores the matching snapshot when withRetryNoSplit retries a later allocation.
@@ -733,20 +747,37 @@ class GpuParquetReaderPostProcessor(
         }
 
         val rangeLength = Math.min(remainingRows.toLong, curBlockRowEnd - curRowPos).toInt
-        if (positionRanges.nonEmpty &&
-            positionRanges.last._1 + positionRanges.last._2 == curRowPos) {
-          val (start, length) = positionRanges.last
-          positionRanges(positionRanges.length - 1) = (start, length + rangeLength)
+        if (rangeCount > 0 &&
+            starts(rangeCount - 1) + sizes(rangeCount - 1) == curRowPos) {
+          sizes(rangeCount - 1) += rangeLength
         } else {
-          positionRanges += ((curRowPos, rangeLength))
+          if (rangeCount == starts.length) {
+            val newCapacity = starts.length * 2
+            starts = Arrays.copyOf(starts, newCapacity)
+            sizes = Arrays.copyOf(sizes, newCapacity)
+          }
+          starts(rangeCount) = curRowPos
+          sizes(rangeCount) = rangeLength
+          rangeCount += 1
         }
         curRowPos += rangeLength
         localProcessedRowCount += rangeLength
         remainingRows -= rangeLength
       }
 
+      val finalStarts = if (rangeCount == starts.length) {
+        starts
+      } else {
+        Arrays.copyOf(starts, rangeCount)
+      }
+      val finalSizes = if (rangeCount == sizes.length) {
+        sizes
+      } else {
+        Arrays.copyOf(sizes, rangeCount)
+      }
       RowPositionPlan(
-        positionRanges.toArray,
+        finalStarts,
+        finalSizes,
         localBlockIndex,
         localProcessedRowCount,
         localProcessedBlockRowCounts)
@@ -756,16 +787,17 @@ class GpuParquetReaderPostProcessor(
   private def materializePositionPlan(
       plan: RowPositionPlan,
       offset: Long): CudfColumnVector = {
-    val starts = new Array[Long](plan.ranges.length)
-    val sizes = new Array[Int](plan.ranges.length)
-    var i = 0
-    while (i < plan.ranges.length) {
-      val (start, length) = plan.ranges(i)
-      starts(i) = Math.addExact(offset, start)
-      sizes(i) = length
-      i += 1
+    if (offset == 0L) {
+      RangeSequence.generate(plan.starts, plan.sizes)
+    } else {
+      val starts = new Array[Long](plan.starts.length)
+      var i = 0
+      while (i < plan.starts.length) {
+        starts(i) = Math.addExact(offset, plan.starts(i))
+        i += 1
+      }
+      RangeSequence.generate(starts, plan.sizes)
     }
-    RangeSequence.generate(starts, sizes)
   }
 
   private def commitPositionPlan(plan: RowPositionPlan): Unit = {
@@ -799,59 +831,68 @@ class GpuParquetReaderPostProcessor(
   }
 
   private def checkRowIdRange(firstRowId: Long): Unit = {
-    if (currentMaxRowPosition < 0 && currentRowPositions != null &&
-        currentRowPositions.getRowCount > 0) {
-      // Native row indices are emitted in file order, so the last retained row has the maximum
-      // position even when deletion vectors introduce gaps.
-      currentMaxRowPosition = withResource(
-        currentRowPositions.getScalarElement(currentRowPositions.getRowCount.toInt - 1)) {
-        _.getLong
+    if (firstRowId != 0L) {
+      if (currentMaxRowPosition < 0 && currentRowPositions != null &&
+          currentRowPositions.getRowCount > 0) {
+        // Native row indices are emitted in file order, so the last retained row has the maximum
+        // position even when deletion vectors introduce gaps.
+        currentMaxRowPosition = withResource(
+          currentRowPositions.getScalarElement(currentRowPositions.getRowCount.toInt - 1)) {
+          _.getLong
+        }
       }
+      checkRowIdRange(firstRowId, currentMaxRowPosition)
     }
-    checkRowIdRange(firstRowId, currentMaxRowPosition)
   }
 
   private lazy val projectsRowPosition: Boolean =
     expectedSchema.idToName().containsKey(MetadataColumns.ROW_POSITION.fieldId())
 
-  private[iceberg] def advanceRowIdPositions(
+  private def resolveRowIdPositions[T](
       numRows: Int,
-      firstRowId: Long): Unit = {
-    // If `_pos` is also projected or a native deletion-vector position column is already cached,
-    // populate/reuse the shared cache so position counters advance once and overflow validation
-    // matches the materialized path.
-    if (projectsRowPosition || currentRowPositions != null) {
-      withResource(getRowPositions(numRows)) { _ =>
-        checkRowIdRange(firstRowId)
-      }
-    } else {
-      val plan = planRowPositions(numRows)
-      checkRowIdRange(firstRowId, plan.maxPosition)
-      commitPositionPlan(plan)
-    }
-  }
-
-  private[iceberg] def getInheritedRowIds(
-      numRows: Int,
-      firstRowId: Long): CudfColumnVector = {
+      firstRowId: Long)(
+      onShared: CudfColumnVector => T,
+      onDirect: RowPositionPlan => T): T = {
     // If `_pos` is also projected, cache and share its vector. A native deletion-vector row
     // index must also be reused because deleted rows make generated positions incorrect.
     if (projectsRowPosition || currentRowPositions != null) {
       withResource(getRowPositions(numRows)) { positions =>
         checkRowIdRange(firstRowId)
-        withResource(GpuScalar.from(firstRowId, LongType)) { scalar =>
-          positions.binaryOp(BinaryOp.ADD, scalar, DType.INT64)
-        }
+        onShared(positions)
       }
     } else {
-      // The common `_row_id`-only path can generate inherited IDs directly. This avoids a
-      // CPU position array, its host-to-device copy, and a separate GPU addition.
+      // The common `_row_id`-only path generates inherited IDs directly, avoiding an
+      // intermediate GPU `_pos` column and a separate GPU addition.
       val plan = planRowPositions(numRows)
       checkRowIdRange(firstRowId, plan.maxPosition)
-      val rowIds = materializePositionPlan(plan, offset = firstRowId)
+      val result = onDirect(plan)
       commitPositionPlan(plan)
-      rowIds
+      result
     }
+  }
+
+  private[iceberg] def advanceRowIdPositions(
+      numRows: Int,
+      firstRowId: Long): Unit = {
+    resolveRowIdPositions(numRows, firstRowId)(
+      onShared = _ => (),
+      onDirect = _ => ())
+  }
+
+  private[iceberg] def getInheritedRowIds(
+      numRows: Int,
+      firstRowId: Long): CudfColumnVector = {
+    resolveRowIdPositions(numRows, firstRowId)(
+      onShared = positions => {
+        if (firstRowId == 0L) {
+          positions.incRefCount()
+        } else {
+          withResource(GpuScalar.from(firstRowId, LongType)) { scalar =>
+            positions.binaryOp(BinaryOp.ADD, scalar, DType.INT64)
+          }
+        }
+      },
+      onDirect = plan => materializePositionPlan(plan, offset = firstRowId))
   }
 
   // Convert shaded parquet schema to Iceberg schema for comparison
