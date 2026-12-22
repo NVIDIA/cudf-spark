@@ -20,7 +20,10 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims.spark353
 
 import com.nvidia.spark.rapids._
+import com.nvidia.spark.rapids.shims.SparkShimImpl
 import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.catalyst.expressions.{Acosh, Asinh, Literal}
 
 class SparkShimsSuite extends AnyFunSuite with FQSuiteName {
   test("spark shims version") {
@@ -32,4 +35,11 @@ class SparkShimsSuite extends AnyFunSuite with FQSuiteName {
       classOf[com.nvidia.spark.rapids.spark353.RapidsShuffleManager].getCanonicalName)
   }
 
+  test("override only the hyperbolic functions with stable large-input results") {
+    val rules = SparkShimImpl.getExprs
+    val acosh = Acosh(Literal(Double.MaxValue)).eval().asInstanceOf[Double]
+    val asinh = Asinh(Literal(-1e12)).eval().asInstanceOf[Double]
+    assert(rules.contains(classOf[Acosh]) == java.lang.Double.isFinite(acosh))
+    assert(rules.contains(classOf[Asinh]) == java.lang.Double.isFinite(asinh))
+  }
 }
