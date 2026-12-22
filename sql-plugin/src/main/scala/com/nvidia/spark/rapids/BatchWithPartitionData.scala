@@ -254,8 +254,9 @@ object BatchWithPartitionDataUtils {
    *                              single output batch.
    * @return An array of batches, containing (row counts, partition values) pairs,
    *         such that each batch's size is less than column size limit.
-   * @throws IllegalArgumentException if any single non-null variable-width partition value (or
-   *                                  nested struct child) exceeds `maxGpuColumnSizeBytes`.
+   * @throws java.lang.IllegalArgumentException if any single non-null variable-width partition
+   *                                            value (or nested struct child) exceeds
+   *                                            `maxGpuColumnSizeBytes`.
    */
   def splitPartitionDataIntoGroups(
       partitionRowData: Array[PartitionRowData],

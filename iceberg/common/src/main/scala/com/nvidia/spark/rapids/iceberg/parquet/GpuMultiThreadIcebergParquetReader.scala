@@ -246,23 +246,22 @@ class GpuMultiThreadIcebergParquetReader(
     val deletionVector = deletionVectorProvider(icebergFile)
     closeOnExcept(deletionVector) { _ =>
       val requiredSchema = deleteFilter.map(_.requiredSchema).getOrElse(conf.expectedSchema)
+      require(partProjection.isEmpty || deletionVector.isEmpty,
+        "Combining and partition projection must be disabled when deletion vectors are present")
       val constants = constantsProvider(icebergFile)
-      // Deletion-vector batches are decoded without the base reader's partition columns.
-      val projection =
-        if (deletionVector.isEmpty) partProjection else IcebergPartitionProjection.empty
 
       val (filteredParquet, shadedFileReadSchema) =
         super.filterParquetBlocks(
           icebergFile,
           requiredSchema,
           deletionVector.isDefined,
-          Some(projection.parquetRequiredSchema(requiredSchema, constants)))
+          Some(partProjection.parquetRequiredSchema(requiredSchema, constants)))
 
       val postProcessor = new GpuParquetReaderPostProcessor(
         filteredParquet,
-        projection.postProcessorConstants(constants),
+        partProjection.postProcessorConstants(constants),
         requiredSchema,
-        projection.postProcessorFileSchema(shadedFileReadSchema, constants),
+        partProjection.postProcessorFileSchema(shadedFileReadSchema, constants),
         conf.metrics)
 
       require(!postProcessors.containsKey(icebergFile),

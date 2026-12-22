@@ -54,7 +54,7 @@ import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 import org.apache.spark.sql.execution.datasources.PartitionedFile
 import org.apache.spark.sql.execution.datasources.parquet.ParquetToSparkSchemaConverter
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 case class IcebergPartitionedFile(
@@ -206,7 +206,8 @@ final class IcebergPartitionProjection private (
    * @param constants Per-file map from Iceberg field ID to Spark-internal constant value.
    * @return `InternalRow.empty` when `isEmpty` is `true`; otherwise a `GenericInternalRow`
    *         containing each pushed field's constant value, or `null` when absent from `constants`.
-   * @throws NullPointerException if `constants` is `null` and this projection is non-empty.
+   * @throws java.lang.NullPointerException if `constants` is `null` and this projection is
+   *                                        non-empty.
    */
   def partitionValues(constants: JMap[Integer, _]): InternalRow = if (isEmpty) {
     InternalRow.empty
@@ -223,9 +224,9 @@ final class IcebergPartitionProjection private (
    * @param constants      Per-file map from Iceberg field ID to Spark-internal constant value.
    * @return `requiredSchema` without the pushed fields present in `constants`, or `requiredSchema`
    *         unchanged if no pushed field is active for this file.
-   * @throws NullPointerException if `constants` is `null` when this projection is non-empty, or if
-   *                              `requiredSchema` is `null` when at least one pushed field is
-   *                              active.
+   * @throws java.lang.NullPointerException if `constants` is `null` when this projection is
+   *                                        non-empty, or if `requiredSchema` is `null` when at
+   *                                        least one pushed field is active.
    */
   def parquetRequiredSchema(requiredSchema: Schema, constants: JMap[Integer, _]): Schema = {
     val active = activeFieldIds(constants)
@@ -248,10 +249,11 @@ final class IcebergPartitionProjection private (
    * @return `fileReadSchema` unchanged when `isEmpty` is `true`; otherwise a new
    *         `ShadedMessageType` with the partition columns (or unused placeholders) appended in
    *         `partitionSchema` order.
-   * @throws NullPointerException          if `fileReadSchema` or `constants` is `null` and this
-   *                                       projection is non-empty.
-   * @throws UnsupportedOperationException if `ParquetSchemaUtil.convert` encounters a pushed
-   *                                       Iceberg type that cannot be converted to Parquet.
+   * @throws java.lang.NullPointerException          if `fileReadSchema` or `constants` is `null`
+   *                                                 and this projection is non-empty.
+   * @throws java.lang.UnsupportedOperationException if `ParquetSchemaUtil.convert` encounters a
+   *                                                 pushed Iceberg type that cannot be converted
+   *                                                 to Parquet.
    */
   def postProcessorFileSchema(fileReadSchema: ShadedMessageType,
       constants: JMap[Integer, _]): ShadedMessageType = if (isEmpty) {
@@ -285,12 +287,16 @@ final class IcebergPartitionProjection private (
   /**
    * Removes pushed field IDs that are active for this file from `constants` so
    * [[GpuParquetReaderPostProcessor]] reads those columns from the batch instead of synthesizing
-   * them from constants.
+   * them from constants. In particular, `BaseActionBuildingVisitor.struct` checks `idToConstant`
+   * before checking the file partner schema, so leaving `_partition` in `constants` would emit
+   * `FetchConstant` using only one representative file's value instead of passing through the
+   * per-file column appended by the base Parquet reader.
    *
    * @param constants Per-file map from Iceberg field ID to Spark-internal constant value.
    * @return A copy of `constants` with active pushed field IDs removed, or `constants` unchanged
    *         if no pushed field is active for this file.
-   * @throws NullPointerException if `constants` is `null` and this projection is non-empty.
+   * @throws java.lang.NullPointerException if `constants` is `null` and this projection is
+   *                                        non-empty.
    */
   def postProcessorConstants(constants: JMap[Integer, _]): JMap[Integer, _] = {
     val active = activeFieldIds(constants)
@@ -318,7 +324,7 @@ object IcebergPartitionProjection {
    * @param table          Iceberg table providing all partition spec versions (`table.specs()`).
    * @return [[empty]] if no required top-level field can be supplied from partition constants;
    *         otherwise a projection covering all matching fields in `expectedSchema` order.
-   * @throws NullPointerException if `expectedSchema` or `table` is `null`.
+   * @throws java.lang.NullPointerException if `expectedSchema` or `table` is `null`.
    */
   def create(
       expectedSchema: Schema,
@@ -329,9 +335,9 @@ object IcebergPartitionProjection {
   /**
    * Creates an [[IcebergPartitionProjection]] for all required top-level fields in
    * `expectedSchema` that can be supplied from Iceberg's per-file partition or metadata constants:
-   *  - Top-level columns whose field ID is the source ID of an identity `PartitionField` in any
-   *    spec in `partitionSpecs` (files whose spec omits that field receive `null` in the partition
-   *    slot and resolve the column from Parquet).
+   *  - Top-level columns whose field ID is in `PartitionSpec.identitySourceIds()` of any spec in
+   *    `partitionSpecs` (files whose spec omits that field receive `null` in the partition slot
+   *    and resolve the column from Parquet).
    *  - `MetadataColumns.SPEC_ID` (`_spec_id`), which is constant per file.
    *  - `MetadataColumns.PARTITION_COLUMN_ID` (`_partition`) whenever its struct type is non-empty
    *    (Parquet cannot represent an empty struct). Iceberg's `SparkScanBuilder` already populates
@@ -345,16 +351,13 @@ object IcebergPartitionProjection {
    * @param partitionSpecs All partition spec versions applicable to the table.
    * @return [[empty]] if no required top-level field can be supplied from partition constants;
    *         otherwise a projection covering all matching fields in `expectedSchema` order.
-   * @throws NullPointerException if `expectedSchema` or `partitionSpecs` is `null`.
+   * @throws java.lang.NullPointerException if `expectedSchema` or `partitionSpecs` is `null`.
    */
   def create(
       expectedSchema: Schema,
       partitionSpecs: Iterable[PartitionSpec]): IcebergPartitionProjection = {
-    val identitySourceIds: Set[Int] = partitionSpecs.iterator.flatMap { spec =>
-      spec.fields().asScala.iterator
-        .filter(_.transform().isIdentity())
-        .map(_.sourceId())
-    }.toSet
+    val identitySourceIds: Set[Int] =
+      partitionSpecs.iterator.flatMap(_.identitySourceIds().asScala).map(_.intValue()).toSet
     val fields = expectedSchema.columns().asScala.filter { field =>
       val id = field.fieldId()
       id == MetadataColumns.SPEC_ID.fieldId() ||
@@ -365,10 +368,8 @@ object IcebergPartitionProjection {
     if (fields.isEmpty) {
       empty
     } else {
-      new IcebergPartitionProjection(fields,
-        StructType(fields.map { field =>
-          StructField(field.name(), SparkSchemaUtil.convert(field.`type`()), nullable = true)
-        }))
+      val partitionSchema = SparkSchemaUtil.convert(new Schema(fields.map(_.asOptional()).asJava))
+      new IcebergPartitionProjection(fields, partitionSchema)
     }
   }
 }
@@ -580,11 +581,11 @@ trait GpuIcebergParquetReader extends Iterator[ColumnarBatch] with AutoCloseable
    * @return A pair `(ParquetFileInfoWithBlockMeta, ShadedMessageType)` containing the clipped
    *         block metadata for the base Parquet reader and the shaded Parquet file read schema
    *         for [[GpuParquetReaderPostProcessor]].
-   * @throws IllegalStateException if a filtered row group's offset cannot be matched in the full
-   *                               Parquet footer while computing file-global row indices for a
-   *                               split file.
-   * @throws java.io.IOException   if opening or reading the Parquet footer or filter metadata
-   *                               fails.
+   * @throws java.lang.IllegalStateException if a filtered row group's offset cannot be matched in
+   *                                         the full Parquet footer while computing file-global
+   *                                         row indices for a split file.
+   * @throws java.io.IOException             if opening or reading the Parquet footer or filter
+   *                                         metadata fails.
    */
   def filterParquetBlocks(file: IcebergPartitionedFile,
       requiredSchema: Schema,
