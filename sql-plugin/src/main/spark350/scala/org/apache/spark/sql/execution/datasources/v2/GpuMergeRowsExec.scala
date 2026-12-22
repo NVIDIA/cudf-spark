@@ -490,7 +490,8 @@ class GpuMergeBatchIterator(
   protected[v2] def concatAndMaterializeOutputs(
       outputs: Seq[SpillableColumnarBatch]): ColumnarBatch = {
     withResource(GpuBatchUtils.concatSpillBatchesAndClose(outputs)) { spillable =>
-      spillable.get.getColumnarBatch()
+      spillable.map(_.getColumnarBatch())
+        .getOrElse(GpuColumnVector.emptyBatchFromTypes(outputDataTypes))
     }
   }
 
