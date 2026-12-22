@@ -74,10 +74,11 @@ class GpuCoalescingIcebergParquetReader(
           Some(partProjection.parquetRequiredSchema(conf.expectedSchema, constants)))
       val postProcessor = new GpuParquetReaderPostProcessor(
         info,
-        partProjection.postProcessorConstants(constants),
+        constants,
         conf.expectedSchema,
-        partProjection.postProcessorFileSchema(shadedFileReadSchema, constants),
-        conf.metrics)
+        shadedFileReadSchema,
+        conf.metrics,
+        partProjection.partitionIcebergSchema)
 
       info.blocks.map { block =>
         ParquetSingleDataBlockMeta(

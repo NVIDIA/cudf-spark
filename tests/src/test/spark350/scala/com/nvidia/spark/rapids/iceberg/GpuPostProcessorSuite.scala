@@ -1937,8 +1937,8 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     def processor(fileSchema: ShadedMessageType,
         consts: JHashMap[Integer, Any]): GpuParquetReaderPostProcessor = {
       val (info, shaded) = createParquetInfo(fileSchema)
-      new GpuParquetReaderPostProcessor(info, projection.postProcessorConstants(consts), expected,
-        projection.postProcessorFileSchema(shaded, consts), Map.empty)
+      new GpuParquetReaderPostProcessor(
+        info, consts, expected, shaded, Map.empty, projection.partitionIcebergSchema)
     }
 
     val p1 = processor(parquetSchema(withPart = false), day1)
@@ -2001,10 +2001,11 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     val (emptyInfo, _) = createParquetInfo(emptyFile)
     val partProc = new GpuParquetReaderPostProcessor(
       emptyInfo,
-      partProj.postProcessorConstants(partConst),
+      partConst,
       partExpected,
-      partProj.postProcessorFileSchema(emptyFile, partConst),
-      Map.empty)
+      emptyFile,
+      Map.empty,
+      partProj.partitionIcebergSchema)
     assert(partProc.displayActionPlan() == "PassThrough")
   }
 

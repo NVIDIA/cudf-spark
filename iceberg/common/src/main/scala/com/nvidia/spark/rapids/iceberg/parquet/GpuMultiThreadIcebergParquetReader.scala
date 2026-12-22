@@ -259,10 +259,11 @@ class GpuMultiThreadIcebergParquetReader(
 
       val postProcessor = new GpuParquetReaderPostProcessor(
         filteredParquet,
-        partProjection.postProcessorConstants(constants),
+        constants,
         requiredSchema,
-        partProjection.postProcessorFileSchema(shadedFileReadSchema, constants),
-        conf.metrics)
+        shadedFileReadSchema,
+        conf.metrics,
+        partProjection.partitionIcebergSchema)
 
       require(!postProcessors.containsKey(icebergFile),
         "Iceberg parquet partition file post processor already exists!")
