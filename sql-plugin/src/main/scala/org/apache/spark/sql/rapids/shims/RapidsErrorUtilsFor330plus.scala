@@ -19,6 +19,7 @@ package org.apache.spark.sql.rapids.shims
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.types.DataType
 
 trait RapidsErrorUtilsFor330plus {
 
@@ -48,5 +49,13 @@ trait RapidsErrorUtilsFor330plus {
 
   def tableIdentifierExistsError(tableIdentifier: TableIdentifier): Throwable = {
     QueryCompilationErrors.tableIdentifierExistsError(tableIdentifier)
+  }
+
+  def timestampConstructorOverflowError(
+      value: Any,
+      dataType: DataType,
+      unit: String,
+      fallbackMessage: String = "Overflow"): ArithmeticException = {
+    new ArithmeticException(fallbackMessage)
   }
 }

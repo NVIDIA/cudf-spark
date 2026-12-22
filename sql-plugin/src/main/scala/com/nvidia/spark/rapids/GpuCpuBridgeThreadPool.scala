@@ -21,7 +21,7 @@ import java.util.concurrent.{Callable, FutureTask, PriorityBlockingQueue, Runnab
 
 import com.nvidia.spark.rapids.jni.{RmmSpark, TaskPriority}
 
-import org.apache.spark.{SparkEnv, TaskContext}
+import org.apache.spark.{SparkConf, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
@@ -113,9 +113,9 @@ object GpuCpuBridgeThreadPool extends Logging {
   /**
    * Get the thread pool size, either from config override or calculated from task slots.
    */
-  private def getThreadPoolSize: Int = {
-    val sparkConf = SparkEnv.get.conf
+  private def getThreadPoolSize: Int = getThreadPoolSize(SparkEnv.get.conf)
 
+  private[rapids] def getThreadPoolSize(sparkConf: SparkConf): Int = {
     // Check for explicit override first
     RapidsConf.CPU_BRIDGE_THREAD_POOL_SIZE.get(sparkConf) match {
       case Some(overrideSize) =>
@@ -134,9 +134,9 @@ object GpuCpuBridgeThreadPool extends Logging {
             s"estimated cores and $taskCpus CPUs per task; using 1 thread")
         }
 
-        // Ensure we have at least 1 thread. The upper bound is naturally limited by
-        // maxTasks, which is derived from the estimated cores divided by the CPUs per task.
-        Math.max(1, maxTasks)
+        // Ensure we have at least 1 thread, and cap at estimatedCores so fractional
+        // spark.task.cpus cannot create an oversized core thread pool.
+        Math.max(1, Math.min(maxTasks, estimatedCores))
     }
   }
   

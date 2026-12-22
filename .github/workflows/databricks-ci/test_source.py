@@ -1814,10 +1814,11 @@ def test_impact_zero():
         self.assertTrue({"spark340", "spark420"} <= shim_dirs, sorted(shim_dirs))
         expected_shims = {
             ("spark340", "Rapids" + "FileMetadataStructRowIndex" + "Suite"): [
-                ["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"],
+                ["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"],
+                ["2.13", "420"], ["2.13", "430"],
             ],
             ("spark420", "Rapids" + "SimpleMetricView" + "Suite"): [
-                ["2.13", "420"],
+                ["2.13", "420"], ["2.13", "430"],
             ],
         }
         self.assertTrue(
@@ -1876,8 +1877,9 @@ def test_impact_zero():
         edit = {p: s.replace("old case", "new case") for p, s in files.items()}
         for p, shims in (
             (shared, []),
-            (metric, [["2.13", "420"]]),
-            (alias, [["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"]]),
+            (metric, [["2.13", "420"], ["2.13", "430"]]),
+            (alias, [["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"],
+                     ["2.13", "420"], ["2.13", "430"]]),
         ):
             with self.subTest(path=p):
                 expected = {"unit": [f"{package}.{Path(p).stem}"], "integration": {}}
@@ -1920,7 +1922,8 @@ def test_impact_zero():
         # Versioned SharedSuite wrappers need their own SuiteTestSettings companion too:
         # dropping it (or adding a companion-less wrapper) fails safe to full UT on that shim.
         new_metric = path.format("spark420", "NewMetricFooSuite")
-        versioned_full_ut = {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]}
+        versioned_full_ut = {"unit": None, "integration": {},
+                             "unit_shims": [["2.13", "420"], ["2.13", "430"]]}
         for label, changes in (
             ("versioned missing companion",
              {metric: files[metric].split("object MetricFooSuite")[0]}),

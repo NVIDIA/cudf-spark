@@ -22,8 +22,8 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.shims
 
 import org.apache.spark.sql.catalyst.trees.SQLQueryContext
-import org.apache.spark.sql.errors.DataTypeErrors
-import org.apache.spark.sql.types.{Decimal, DecimalType}
+import org.apache.spark.sql.errors.{DataTypeErrors, QueryExecutionErrors}
+import org.apache.spark.sql.types.{DataType, Decimal, DecimalType}
 
 object RapidsErrorUtils extends RapidsErrorUtils340PlusBase
   with SequenceSizeExceededLimitErrorBuilder with ArrayInvalidArgumentErrorUtils {
@@ -34,5 +34,13 @@ object RapidsErrorUtils extends RapidsErrorUtils340PlusBase
       context: SQLQueryContext = null): ArithmeticException = {
     DataTypeErrors.cannotChangeDecimalPrecisionError(
       value, toType.precision, toType.scale, context)
+  }
+
+  override def timestampConstructorOverflowError(
+      value: Any,
+      dataType: DataType,
+      unit: String,
+      fallbackMessage: String = "Overflow"): ArithmeticException = {
+    QueryExecutionErrors.timestampConstructorOverflowError(value, dataType, unit)
   }
 }

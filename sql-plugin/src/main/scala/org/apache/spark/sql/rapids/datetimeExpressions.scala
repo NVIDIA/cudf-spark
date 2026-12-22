@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.{BinaryExpression, ExpectsInput
 import org.apache.spark.sql.catalyst.util.DateTimeConstants
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.shims.RapidsErrorUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -432,17 +433,24 @@ trait GpuNumberToTimestampUnaryExpression extends GpuUnaryExpression {
    * Test whether if input * multiplier will cause Long-overflow. In Math.multiplyExact,
    * if there is an integer-overflow, then it will throw an ArithmeticException "long overflow"
    */
-  def checkLongMultiplicationOverflow(input: ColumnVector, multiplier: Long): Unit = {
-    withResource(input.max()) { maxValue =>
-      if (maxValue.isValid) {
-        Math.multiplyExact(maxValue.getLong, multiplier)
+  def checkLongMultiplicationOverflow(
+      input: ColumnVector,
+      multiplier: Long,
+      unit: String): Unit = {
+    def checkBound(bound: Scalar): Unit = {
+      if (bound.isValid) {
+        val value = bound.getLong
+        try {
+          Math.multiplyExact(value, multiplier)
+        } catch {
+          case e: ArithmeticException =>
+            throw RapidsErrorUtils.timestampConstructorOverflowError(
+              value, LongType, unit, e.getMessage)
+        }
       }
     }
-    withResource(input.min()) { minValue =>
-      if (minValue.isValid) {
-        Math.multiplyExact(minValue.getLong, multiplier)
-      }
-    }
+    withResource(input.max())(checkBound)
+    withResource(input.min())(checkBound)
   }
 
   protected val convertTo : GpuColumnVector => ColumnVector
@@ -498,7 +506,8 @@ case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestamp
   protected lazy val convertTo: GpuColumnVector => ColumnVector = child.dataType match {
     case LongType =>
       (input: GpuColumnVector) => {
-        checkLongMultiplicationOverflow(input.getBase, DateTimeConstants.MICROS_PER_SECOND)
+        checkLongMultiplicationOverflow(
+          input.getBase, DateTimeConstants.MICROS_PER_SECOND, "seconds")
         val mul = withResource(Scalar.fromLong(DateTimeConstants.MICROS_PER_SECOND)) { scalar =>
           input.getBase.mul(scalar)
         }
@@ -520,9 +529,13 @@ case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestamp
           val maxSeconds = java.math.BigDecimal.valueOf(Long.MaxValue, 6)
           withResource(input.getBase.min()) { minInput =>
             withResource(input.getBase.max()) { maxInput =>
-              if ((minInput.isValid && minInput.getBigDecimal.compareTo(minSeconds) < 0) ||
-                  (maxInput.isValid && maxInput.getBigDecimal.compareTo(maxSeconds) > 0)) {
-                throw new ArithmeticException("Overflow")
+              if (minInput.isValid && minInput.getBigDecimal.compareTo(minSeconds) < 0) {
+                throw RapidsErrorUtils.timestampConstructorOverflowError(
+                  Decimal(minInput.getBigDecimal), dt, "seconds")
+              }
+              if (maxInput.isValid && maxInput.getBigDecimal.compareTo(maxSeconds) > 0) {
+                throw RapidsErrorUtils.timestampConstructorOverflowError(
+                  Decimal(maxInput.getBigDecimal), dt, "seconds")
               }
             }
           }
@@ -556,7 +569,11 @@ case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestamp
             }
           }
           if (largerThanLongMax || smallerThanLongMin) {
-            throw new java.lang.ArithmeticException("Overflow")
+            val offending = withResource(
+                if (largerThanLongMax) input.getBase.max() else input.getBase.min()) { bound =>
+              Decimal(bound.getBigDecimal)
+            }
+            throw RapidsErrorUtils.timestampConstructorOverflowError(offending, dt, "seconds")
           }
         }
         val longs = withResource(mul) { _ =>
@@ -585,7 +602,8 @@ case class GpuMillisToTimestamp(child: Expression) extends GpuNumberToTimestampU
   protected lazy val convertTo: GpuColumnVector => ColumnVector = child.dataType match {
     case LongType =>
       (input: GpuColumnVector) => {
-        checkLongMultiplicationOverflow(input.getBase, DateTimeConstants.MICROS_PER_MILLIS)
+        checkLongMultiplicationOverflow(
+          input.getBase, DateTimeConstants.MICROS_PER_MILLIS, "milliseconds")
         input.getBase.asTimestampMilliseconds()
       }
     case IntegerType | ShortType | ByteType =>

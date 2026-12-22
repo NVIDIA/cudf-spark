@@ -19,7 +19,7 @@ from contextlib import closing
 
 import pytest
 
-from asserts import assert_gpu_fallback_collect
+from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_collect
 from marks import allow_non_gpu, ignore_order
 from spark_session import is_spark_430_or_later, with_cpu_session
 
@@ -72,3 +72,16 @@ def test_archive_reader_fallback(spark_tmp_path, file_format, ignore_corrupt):
     rows = with_cpu_session(lambda spark: read(spark).collect(), conf=conf)
     assert sorted(tuple(row) for row in rows) == [(i, f'row_{i}') for i in range(3)]
     assert_gpu_fallback_collect(read, cpu_fallback_class_name='FileSourceScanExec', conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="Archive file readers require Spark 4.3+")
+@ignore_order(local=True)
+def test_archive_reader_config_whitespace_false(spark_tmp_path):
+    source_path = spark_tmp_path + '/parquet_source'
+    with_cpu_session(lambda spark: spark.range(3).write.parquet(source_path))
+    conf = {
+        'spark.sql.sources.useV1SourceList': 'parquet',
+        'spark.sql.files.archive.reader.enabled': ' false '}
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(source_path),
+        conf=conf)

@@ -107,8 +107,7 @@ object SparkShimImpl extends Spark420PlusShims {
         override def tagPlanForGpu(): Unit = {
           super.tagPlanForGpu()
           // Archive entry iteration belongs to Spark's V1 readers, not the GPU file readers.
-          if (SQLConf.get.getConfString(
-              "spark.sql.files.archive.reader.enabled", "false").toBoolean) {
+          if (SQLConf.get.getConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED)) {
             willNotWorkOnGpu("Archive file reads are not supported on the GPU")
           }
         }

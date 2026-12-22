@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
 import pytest
 from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_collect, assert_gpu_and_cpu_error, assert_gpu_and_cpu_are_equal_sql
 from conftest import is_utc, get_test_tz, is_databricks_runtime
@@ -32,7 +31,7 @@ non_utc_tz_allow = ['TruncTimestamp', 'MonthsBetween'] if not is_utc() else []
 
 def timestamp_overflow_error_message(expected):
     if is_spark_430_or_later():
-        return re.compile('overflow', re.IGNORECASE)
+        return 'DATETIME_OVERFLOW'
     return expected
 
 # the last time that is configured to be supported by the GPU transition rules
@@ -1166,6 +1165,21 @@ def test_timestamp_seconds_decimal_rounding_overflow_priority(value, overflows):
         lambda spark: spark.createDataFrame([(Decimal(value),)], 'a decimal(20,7)')
             .selectExpr("timestamp_seconds(a)").collect(),
         conf={}, error_message=message)
+
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="DATETIME_OVERFLOW SQLSTATE 22008 for timestamp_seconds requires Spark 4.3+")
+@allow_non_gpu(*non_utc_allow)
+def test_timestamp_seconds_decimal_overflow_sqlstate():
+    script = """
+        BEGIN
+          DECLARE EXIT HANDLER FOR SQLSTATE '22008'
+            SELECT 42 AS caught;
+          SELECT timestamp_seconds(
+            CAST(9223372036854.7758071BD + id AS DECIMAL(20,7)))
+          FROM range(1);
+        END
+    """
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: spark.sql(script))
 
 @allow_non_gpu(*non_utc_allow)
 def test_timestamp_seconds_decimal_exact_long_boundaries():
