@@ -36,6 +36,18 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuMergeBatchIteratorUuidRetrySuite extends RmmSparkRetrySuiteBase {
 
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    RmmSpark.getAndResetNumRetryThrow(/* taskId = */ 1)
+    RmmSpark.getAndResetNumSplitRetryThrow(/* taskId = */ 1)
+  }
+
+  override def afterEach(): Unit = {
+    RmmSpark.getAndResetNumRetryThrow(/* taskId = */ 1)
+    RmmSpark.getAndResetNumSplitRetryThrow(/* taskId = */ 1)
+    super.afterEach()
+  }
+
   /**
    * Leaf expression evaluated right after GpuUuid inside GpuKeep.output so the injected
    * retry OOM is guaranteed to trigger after GpuUuid has already advanced rowOffset.

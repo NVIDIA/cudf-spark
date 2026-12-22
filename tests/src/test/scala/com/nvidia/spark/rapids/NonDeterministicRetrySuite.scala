@@ -49,6 +49,18 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
   private def newGpuUuid() =
     GpuUuid(UUID_SEED, doContextCheck = true)
 
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    RmmSpark.getAndResetNumRetryThrow(/*taskId*/ 1)
+    RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1)
+  }
+
+  override def afterEach(): Unit = {
+    RmmSpark.getAndResetNumRetryThrow(/*taskId*/ 1)
+    RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1)
+    super.afterEach()
+  }
+
   test("GPU rand outputs the same sequence with checkpoint and restore") {
     val gpuRand = newGpuRand()
     withResource(buildBatch()) { inputCB =>
@@ -369,10 +381,12 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
           Seq(GpuGreaterThan(newGpuUuid(), GpuLiteral.create("2", StringType))),
           batchAttrs, conf, Map.empty)
         assert(cond.areAllRetryable)
-        val cb = buildBatch()
-        if (forceSplit) {
-          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
-            RmmSpark.OomInjectionType.GPU.ordinal, 2)
+        val cb = closeOnExcept(buildBatch()) { batch =>
+          if (forceSplit) {
+            RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+              RmmSpark.OomInjectionType.GPU.ordinal, 2)
+          }
+          batch
         }
         withResource(GpuFilter.filterAndClose(
             cb, cond, NoopMetric, NoopMetric, NoopMetric).toVector) { batches =>
@@ -545,12 +559,13 @@ private case class GpuSpillAndInjectOnReadback(
   override def nullable: Boolean = child.nullable
   override lazy val retryable: Boolean = true
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    val res = child.asInstanceOf[GpuExpression].columnarEval(batch)
-    if (injectOnce.compareAndSet(true, false)) {
-      assert(SpillFramework.stores.deviceStore.spill(Long.MaxValue) > 0)
-      RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
-        RmmSpark.OomInjectionType.GPU.ordinal, 0)
+    closeOnExcept(child.asInstanceOf[GpuExpression].columnarEval(batch)) { res =>
+      if (injectOnce.compareAndSet(true, false)) {
+        assert(SpillFramework.stores.deviceStore.spill(Long.MaxValue) > 0)
+        RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+          RmmSpark.OomInjectionType.GPU.ordinal, 0)
+      }
+      res
     }
-    res
   }
 }
