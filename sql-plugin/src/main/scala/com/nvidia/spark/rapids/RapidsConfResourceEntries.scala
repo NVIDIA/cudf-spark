@@ -336,7 +336,8 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
         "A smaller initial size reduces upfront memory allocation but may require more " +
         "expansions. When used with " +
         "RapidsLocalDiskShuffleMapOutputWriter, the buffer expansion uses predictive " +
-        "sizing based on partition write statistics to minimize expansion operations.")
+        "sizing based on partition write statistics to minimize expansion operations. " +
+        "Buffering requires spark.cudf.memory.host.offHeapLimit.enabled=true and a finite limit.")
     .startupOnly()
     .internal()
     .bytesConf(ByteUnit.BYTE)
@@ -348,7 +349,8 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
         "SpillablePartialFileHandle during shuffle write. When a buffer needs to " +
         "expand beyond this limit, it will be spilled to disk instead. This prevents " +
         "excessive memory usage for large shuffle partitions. Note: Due to ByteBuffer " +
-        "constraints, the effective maximum is Int.MaxValue (~2GB).")
+        "constraints, the effective maximum is Int.MaxValue (~2GB). Buffering requires " +
+        "spark.cudf.memory.host.offHeapLimit.enabled=true and a finite limit.")
     .startupOnly()
     .internal()
     .bytesConf(ByteUnit.BYTE)
@@ -356,11 +358,11 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
 
   val PARTIAL_FILE_BUFFER_MEMORY_THRESHOLD =
     conf("spark.cudf.memory.host.partialFileBufferMemoryThreshold")
-    .doc("The host memory usage threshold (as a fraction from 0.0 to 1.0) for deciding " +
-        "whether to use memory-based buffering for partial files during shuffle write. " +
-        "When host memory usage exceeds this threshold, file-based storage will be used " +
-        "directly. This threshold also applies when expanding buffers dynamically. " +
-        "Setting this too high may cause threads holding the GPU semaphore to block on " +
+    .doc("The host memory usage threshold for partial shuffle buffering. Buffering requires " +
+        "spark.cudf.memory.host.offHeapLimit.enabled=true and a finite limit. Current usage " +
+        "plus the full candidate buffer must stay below the threshold, including while old and " +
+        "new buffers coexist during growth. Otherwise file-based storage is used. " +
+        "Setting this too high may cause other threads holding the GPU semaphore to block on " +
         "spilling, which wastes valuable GPU resources. Setting it too low reduces the " +
         "shuffle write optimization benefit. A value around 0.5-0.6 typically provides " +
         "optimal performance. As a guideline, ensure that (1 - threshold) * total_host_mem " +
