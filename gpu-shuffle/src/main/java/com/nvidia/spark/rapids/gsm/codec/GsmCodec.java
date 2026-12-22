@@ -25,8 +25,10 @@ import java.nio.ByteBuffer;
  * Compresses one partition in the stream format of Spark's compression codec of the same name.
  * Blocks of one partition from different
  * batches are concatenated on the wire and must decode as one stream. Thread-safe.
+ *
+ * <p>A codec may hold native state (zstd contexts). Its owner closes it once no thread uses it.
  */
-public interface GsmCodec {
+public interface GsmCodec extends AutoCloseable {
 
     /** Spark codec short name: {@code lz4}, {@code zstd}, or {@code none}. */
     String name();
@@ -51,6 +53,14 @@ public interface GsmCodec {
      */
     void decompress(ByteBuffer src, int srcOff, int srcLen, ByteBuffer dst, int dstOff,
                     int rawLen) throws IOException;
+
+    /**
+     * Free the codec's native state. Call once no thread is in {@code #compress} or
+     * {@code #decompress}; the codec must not be used afterwards. Idempotent. The default frees
+     * nothing: lz4 and none hold no per-codec native state.
+     */
+    @Override
+    default void close() {}
 
     /** The codec named by {@code GsmConf#compressAlgo()}. */
     static GsmCodec fromConf(GsmConf conf) {

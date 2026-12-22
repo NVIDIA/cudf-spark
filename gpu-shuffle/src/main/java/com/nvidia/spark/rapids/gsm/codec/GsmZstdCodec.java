@@ -22,20 +22,27 @@ import com.github.luben.zstd.ZstdDecompressCtx;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * One standard zstd frame per partition. Spark's {@code ZstdInputStreamNoFinalizer} decodes
  * concatenated standard frames.
+ *
+ * <p>Each thread that compresses or decompresses gets its own {@code ZstdCompressCtx} /
+ * {@code ZstdDecompressCtx} (neither is thread-safe). zstd-jni frees a context's native memory
+ * only in {@code close()} (no finalizer), so the codec records every context it creates and
+ * {@code #close} closes them all.
  */
 public final class GsmZstdCodec implements GsmCodec {
 
     private final int level;
-    /** ZstdCompressCtx is not thread-safe: one per compressor thread. */
-    private final ThreadLocal<ZstdCompressCtx> ctx;
+    private final ThreadLocal<ZstdCompressCtx> cctx;
+    private final ThreadLocal<ZstdDecompressCtx> dctx;
 
-    /** ZstdDecompressCtx is not thread-safe: one per decompressing thread. */
-    private static final ThreadLocal<ZstdDecompressCtx> DCTX =
-        ThreadLocal.withInitial(ZstdDecompressCtx::new);
+    /** Every context created by this codec; closed by {@code #close}. Guarded by {@code this}. */
+    private final List<AutoCloseable> contexts = new ArrayList<>();
+    private volatile boolean closed;
 
     /** Fastest level accepted: zstd's negative "fast" levels (zstd --fast=N is level -N). */
     static final int MIN_FAST_LEVEL = -100;
@@ -44,12 +51,65 @@ public final class GsmZstdCodec implements GsmCodec {
      *  -1..-100 (zstd --fast=N). 0 (zstd's "default") is rejected so the level is explicit. */
     public GsmZstdCodec(String level) {
         this.level = parseLevel(level);
-        final int l = this.level;
-        this.ctx = ThreadLocal.withInitial(() -> {
-            ZstdCompressCtx c = new ZstdCompressCtx();
-            c.setLevel(l);
+        this.cctx = ThreadLocal.withInitial(() -> {
+            ZstdCompressCtx c = register(new ZstdCompressCtx());
+            c.setLevel(this.level);
             return c;
         });
+        this.dctx = ThreadLocal.withInitial(() -> register(new ZstdDecompressCtx()));
+    }
+
+    /** Record {@code c} for {@code #close}; closes it and throws if the codec is closed. */
+    private synchronized <T extends AutoCloseable> T register(T c) {
+        if (closed) {
+            closeRejected(c);
+            throw new IllegalStateException(this + " is closed");
+        }
+        contexts.add(c);
+        return c;
+    }
+
+    private static void closeRejected(AutoCloseable c) {
+        try {
+            c.close();
+        } catch (Exception e) {
+            throw new IllegalStateException("closing a zstd context failed", e);
+        }
+    }
+
+    private void checkOpen() {
+        if (closed) {
+            throw new IllegalStateException(this + " is closed");
+        }
+    }
+
+    /**
+     * Close every context this codec created. A context still in use makes zstd-jni throw
+     * {@code IllegalStateException}; the remaining contexts are still closed and the first
+     * failure is thrown with the others suppressed.
+     */
+    @Override
+    public synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        RuntimeException failure = null;
+        for (AutoCloseable c : contexts) {
+            try {
+                c.close();
+            } catch (Exception e) {
+                if (failure == null) {
+                    failure = new IllegalStateException("closing " + this + " failed", e);
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        contexts.clear();
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     int level() { return level; }
@@ -86,7 +146,8 @@ public final class GsmZstdCodec implements GsmCodec {
         if (!src.isDirect() || !dst.isDirect()) {
             throw new IllegalArgumentException("zstd buffers must be direct");
         }
-        return ctx.get().compressDirectByteBuffer(dst, dstOff, dstCap, src, srcOff, srcLen);
+        checkOpen();
+        return cctx.get().compressDirectByteBuffer(dst, dstOff, dstCap, src, srcOff, srcLen);
     }
 
     /** Decodes the block's zstd frames (concatenated frames decode as one stream). */
@@ -96,9 +157,11 @@ public final class GsmZstdCodec implements GsmCodec {
         if (!src.isDirect() || !dst.isDirect()) {
             throw new IllegalArgumentException("zstd buffers must be direct");
         }
+        checkOpen();
+        ZstdDecompressCtx d = dctx.get();
         int produced;
         try {
-            produced = DCTX.get().decompressDirectByteBuffer(dst, dstOff, rawLen, src, srcOff,
+            produced = d.decompressDirectByteBuffer(dst, dstOff, rawLen, src, srcOff,
                 srcLen);
         } catch (RuntimeException e) {
             throw new IOException("zstd: block of " + srcLen + " bytes does not decode", e);
