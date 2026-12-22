@@ -17,7 +17,7 @@
 package org.apache.spark.sql.rapids.aggregate
 
 import ai.rapids.cudf
-import ai.rapids.cudf.{DType, GroupByAggregation, NullPolicy, ReductionAggregation}
+import ai.rapids.cudf.{DType, GroupByAggregation, NullPolicy, ReductionAggregation, Scalar}
 
 import org.apache.spark.sql.types._
 
@@ -66,15 +66,53 @@ object CudfAll {
 class CudfCollectList(override val dataType: DataType, nullPolicy: NullPolicy)
     extends CudfAggregate {
   override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.reduce(ReductionAggregation.collectList(nullPolicy), DType.LIST)
+    (col: cudf.ColumnVector) => {
+      // cuDF reductions return an invalid (null) list scalar when the column has no data
+      // (empty or, for EXCLUDE, all-null); produce a valid empty list instead so downstream
+      // merges never see a null collect buffer.
+      if (col.getRowCount == 0 ||
+          (nullPolicy == NullPolicy.EXCLUDE && col.getNullCount == col.getRowCount)) {
+        CudfCollectList.emptyListScalar(col)
+      } else if (nullPolicy == NullPolicy.INCLUDE && col.getNullCount == col.getRowCount) {
+        Scalar.listFromColumnView(col)
+      } else {
+        col.reduce(ReductionAggregation.collectList(nullPolicy), DType.LIST)
+      }
+    }
   override lazy val groupByAggregate: GroupByAggregation =
     GroupByAggregation.collectList(nullPolicy)
   override val name: String = "CudfCollectList"
 }
 
+object CudfCollectList {
+  private[aggregate] def emptyListScalar(col: cudf.ColumnView): cudf.Scalar = {
+    if (col.getRowCount == 0) {
+      Scalar.listFromColumnView(col)
+    } else {
+      val slices = col.slice(0, 0)
+      try {
+        Scalar.listFromColumnView(slices(0))
+      } finally {
+        slices.foreach(_.close())
+      }
+    }
+  }
+}
+
 class CudfMergeLists(override val dataType: DataType) extends CudfAggregate {
   override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (col: cudf.ColumnVector) => col.reduce(ReductionAggregation.mergeLists(), DType.LIST)
+    (col: cudf.ColumnVector) => {
+      if (col.getRowCount == 0) {
+        val child = col.getChildColumnView(0)
+        try {
+          CudfCollectList.emptyListScalar(child)
+        } finally {
+          child.close()
+        }
+      } else {
+        col.reduce(ReductionAggregation.mergeLists(), DType.LIST)
+      }
+    }
   override lazy val groupByAggregate: GroupByAggregation =
     GroupByAggregation.mergeLists()
   override val name: String = "CudfMergeLists"
