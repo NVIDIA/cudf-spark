@@ -141,10 +141,8 @@ object CoalesceReadOption extends Logging {
 object GpuShuffleCoalesceUtils {
   /**
    * Creates a split policy that divides a sequence of tables based on target byte size.
-   * splitTargetSizeInHalfGpu uses dataSize/2 when dataSize is known and smaller than
-   * targetSize/2, ensuring the byte-size loop always finds a valid split point for 2+
-   * tables. Throws GpuSplitAndRetryOOM if the sequence cannot be split further (single
-   * table, or newTarget < minSize).
+   * Split at the first table that would exceed the halved target, keeping at least
+   * one table on each side. Use the midpoint if all tables fit (e.g. zero columns).
    */
   def createSplitPolicyByTargetSize[T <: AutoCloseable](
       tableOperator: SerializedTableOperator[T, _],
@@ -167,21 +165,15 @@ object GpuShuffleCoalesceUtils {
       val newTargetSize = splitTargetSizeInHalfGpu(effectiveTarget).head
       val targetByteSize = newTargetSize.targetSize
 
-      var currentSize = 0L
-      var splitIndex = 0
-      var firstHalfSize = 0L
-      for (i <- tables.indices) {
-        val tableSize = tableOperator.getDataLen(tables(i))
-        if (currentSize + tableSize > targetByteSize && i > 0) {
-          splitIndex = i
-          firstHalfSize = currentSize
-          currentSize = Long.MaxValue  // stop iterating
-        } else {
-          currentSize += tableSize
-        }
+      var splitIndex = 1
+      var firstHalfSize = tableOperator.getDataLen(tables.head)
+      while (splitIndex < tables.length &&
+          firstHalfSize + tableOperator.getDataLen(tables(splitIndex)) <= targetByteSize) {
+        firstHalfSize += tableOperator.getDataLen(tables(splitIndex))
+        splitIndex += 1
       }
 
-      if (splitIndex == 0) {
+      if (splitIndex == tables.length) {
         splitIndex = tables.length / 2
         firstHalfSize = tables.take(splitIndex).map(tableOperator.getDataLen).sum
       }

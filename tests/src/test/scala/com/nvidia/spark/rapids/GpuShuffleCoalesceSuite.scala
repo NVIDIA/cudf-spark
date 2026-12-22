@@ -505,24 +505,37 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
         }
         assertResult(baselineDevice)(Rmm.getTotalBytesAllocated)
         val baselineHost = SpillFramework.stores.hostStore.numHandles
-        def splitSizes(bytes: Array[Byte], count: Int, types: Array[DataType],
-            target: Long, min: Long, data: Long): Seq[(Int, Long)] = {
-          val cols = allSerModes.head.deser(Seq.fill(count)(bytes), types)
-            .map(_.column(0).asInstanceOf[KudoSerializedTableColumn]).toSeq
-          val p = GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(
-            new KudoGpuTableOperator(types), min)
-          withResource(p(CloseableTableSeqWithTargetSize(
-            cols, AutoCloseableTargetSize(target, min, data))))(
-              _.map(h => (h.length, h.targetSize.targetSize)))
+        val op = new KudoGpuTableOperator(testTypes)
+        def split(bytes: Seq[Array[Byte]], target: Long, min: Long) = {
+          val cols = allSerModes.head.deser(bytes)
+            .map(_.column(0).asInstanceOf[KudoSerializedTableColumn]).toVector
+          val sizes = AutoCloseableTargetSize(target, min, cols.map(op.getDataLen).sum)
+          GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(op, min)(
+            CloseableTableSeqWithTargetSize(cols, sizes))
         }
         val perLen = withResource(allSerModes.head.deser(Seq(kudoBytes)).next())(
           GpuShuffleCoalesceUtils.getSerializedBufferSize)
-        val halves = splitSizes(kudoBytes, 4, testTypes, perLen * 2L + 1L, perLen * 2L, perLen * 4L)
-        assertResult((Seq(2, 2), true))((halves.map(_._1), halves.forall(_._2 >= perLen * 2L)))
-        val emptyTypes = Array.empty[DataType]
+        withResource(split(Seq.fill(4)(kudoBytes), 2 * perLen + 1, 2 * perLen)) { halves =>
+          assertResult(Seq(2, 2))(halves.map(_.length))
+          assert(halves.forall(_.targetSize.targetSize == 2 * perLen))
+        }
+        val Seq(first, second) = split(Seq.fill(3)(kudoBytes), 3 * perLen, perLen)
+        withResource(Seq(first)) { _ =>
+          withResource(GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(op, perLen)(second)) {
+            parts =>
+              assertResult(2 * perLen)(second.targetSize.targetSize)
+              assertResult(Seq(1, 1, 1))((first +: parts).map(_.length))
+          }
+        }
         val zeroBytes = withResource(new ColumnarBatch(Array.empty, 5))(
-          allSerModes.head.ser(_, emptyTypes))
-        assertResult(Seq(1, 2))(splitSizes(zeroBytes, 3, emptyTypes, 64L, 0L, 0L).map(_._1))
+          allSerModes.head.ser(_, Array.empty))
+        withResource(split(Seq.fill(3)(zeroBytes), 64L, 1L)) { halves =>
+          assertResult(Seq(1, 2))(halves.map(_.length))
+        }
+        withResource(split(Seq(kudoBytes, kudoBytes, zeroBytes), 3 * perLen, 1L)) { halves =>
+          assertResult(Seq(1, 2))(halves.map(_.length))
+          assertResult(Seq(perLen, perLen))(halves.map(_.targetSize.dataSize))
+        }
         assertResult(baselineHost)(SpillFramework.stores.hostStore.numHandles)
       }
     }
