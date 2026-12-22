@@ -166,8 +166,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
       GpuMetric.NUM_OUTPUT_ROWS -> com.nvidia.spark.rapids.NoopMetric,
       GpuMetric.OP_TIME_LEGACY -> com.nvidia.spark.rapids.NoopMetric,
       GpuMetric.READ_THROTTLING_TIME -> com.nvidia.spark.rapids.NoopMetric,
-      GpuMetric.SYNC_READ_TIME -> com.nvidia.spark.rapids.NoopMetric,
-      GpuMetric.ASYNC_READ_TIME -> com.nvidia.spark.rapids.NoopMetric
+      GpuMetric.SYNC_READ_TIME -> com.nvidia.spark.rapids.NoopMetric
     )
   }
 
@@ -302,7 +301,6 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
     SerMode("JCudf", kudoEnabled = false, RapidsConf.ShuffleKudoMode.CPU))
 
   private def withKudoSession(f: => Unit): Unit = {
-    TrampolineUtil.cleanupAnyExistingSession()
     val conf = createSparkConf()
     TestUtils.withGpuSparkSession(conf) { _ => GpuShuffleEnv.init(new RapidsConf(conf)); f }
   }
@@ -310,7 +308,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
   private def runCoalesce(it: Iterator[ColumnarBatch], mode: SerMode,
       target: Long = 1024L * 1024L, types: Array[DataType] = testTypes): Array[ColumnarBatch] =
     GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
-      it, target, types, mode.readOpt, createMetricsMap()).toArray
+      it, target, types, mode.readOpt, noopMetrics).toArray
 
   private def makeZeroRowBatch(mode: SerMode): ColumnarBatch = if (mode.kudoEnabled) {
     val c = classOf[KudoTableHeader].getDeclaredConstructor(classOf[Int], classOf[Int],
@@ -467,7 +465,7 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
             cb
           }
           val it = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
-            input, size, testTypes, CoalesceReadOption(conf), createMetricsMap())
+            input, size, testTypes, CoalesceReadOption(conf), noopMetrics)
           withResource(it.asInstanceOf[GpuShuffleAsyncCoalesceIterator]) { reader =>
             implicit val signaler: Signaler = ThreadSignaler
             failAfter(Span(10, Seconds)) {
