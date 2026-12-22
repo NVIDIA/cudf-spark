@@ -509,6 +509,47 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
       }
     }
   }
+
+  test("GpuUuid seed, checkpoint, restore, and re-initialization contracts") {
+    Seq(false, true).foreach { ctxCheck =>
+      val u = GpuUuid(42L, doContextCheck = ctxCheck)
+      assert(u.seedExpression == GpuLiteral(42L, LongType))
+      assert(u.withNewSeed(99L) == GpuUuid(99L, doContextCheck = ctxCheck))
+      assert(u.withShiftedSeed(5L) == GpuUuid(47L, doContextCheck = ctxCheck))
+      val maxUuid = GpuUuid(Long.MaxValue, doContextCheck = ctxCheck)
+      assert(maxUuid.withShiftedSeed(1L) == GpuUuid(Long.MinValue, doContextCheck = ctxCheck))
+    }
+
+    val u = newGpuUuid()
+    assertThrows[AssertionError] {
+      u.restore()
+    }
+
+    u.initialize(0)
+    u.checkpoint()
+    withResource(buildBatch(0 until 8)) { cb =>
+      withResource(u.columnarEval(cb))(_ => ())
+      u.initialize(1)
+      assertThrows[AssertionError] {
+        u.restore()
+      }
+      u.checkpoint()
+      val afterReinit = withResource(u.columnarEval(cb)) { col =>
+        withResource(col.copyToHost()) { h =>
+          (0 until h.getRowCount.toInt).map(i => h.getUTF8String(i).toString)
+        }
+      }
+      val fresh = newGpuUuid()
+      fresh.initialize(1)
+      fresh.checkpoint()
+      val expected = withResource(fresh.columnarEval(cb)) { col =>
+        withResource(col.copyToHost()) { h =>
+          (0 until h.getRowCount.toInt).map(i => h.getUTF8String(i).toString)
+        }
+      }
+      assert(afterReinit === expected)
+    }
+  }
 }
 
 /**

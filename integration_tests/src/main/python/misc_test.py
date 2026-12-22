@@ -51,4 +51,5 @@ def test_uuid_same_df_retry():
         return df.collect(), df.collect(), df.coalesce(1).collect()
 
     first, second, coalesced = with_gpu_session(_run)
-    assert len(first) == 1024 and first == second and sorted(coalesced) == sorted(first)
+    assert (len(first) == 1024 and len({row.uuid for row in first}) == 1024
+            and first == second and sorted(coalesced) == sorted(first))

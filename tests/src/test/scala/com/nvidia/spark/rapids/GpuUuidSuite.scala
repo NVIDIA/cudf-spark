@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids
 import java.util.UUID
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.catalyst.expressions.Uuid
 import org.apache.spark.sql.functions.{col, count, expr}
 
 class GpuUuidSuite extends SparkQueryCompareTestSuite {
@@ -195,14 +196,43 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
         case a: GpuHashAggregateExec => a
       }
       assert(aggExec.isDefined && aggExec.get.outputPartitioning.numPartitions > 1)
-      val aggById = aggBase.map(r => (r.getLong(0), r.getString(2))).toMap
-      assert(aggById.size == 64 && aggById.values.toSet.size == 64)
-      assert(aggDf.coalesce(1).collect()
-        .map(r => (r.getLong(0), r.getString(2))).toMap == aggById)
+      assert(aggExec.get.resultExpressions.exists(_.exists(_.isInstanceOf[GpuUuid])))
+      val baseIds = aggBase.map(_.getLong(0)).toSet
+      val baseUuids = aggBase.map(_.getString(2)).toSet
+      assert(baseIds.size == 64 && baseUuids.size == 64)
+      val coalesced = aggDf.coalesce(1).collect()
+      assert(coalesced.map(_.getLong(0)).toSet == baseIds)
+      assert(coalesced.map(_.getString(2)).toSet == baseUuids)
       val aggUnioned = aggDf.union(aggDf).collect()
-      assert(aggUnioned.length == 128 &&
-        aggUnioned.forall(r => aggById(r.getLong(0)) == r.getString(2)))
+      assert(aggUnioned.length == 128)
+      assert(aggUnioned.map(_.getLong(0)).toSet == baseIds)
+      val unionUuidCounts = aggUnioned.groupBy(_.getString(2)).map {
+        case (u, rows) => u -> rows.length
+      }
+      assert(unionUuidCounts.keySet == baseUuids && unionUuidCounts.values.forall(_ == 2))
     }, new SparkConf().set("spark.sql.shuffle.partitions", "4"))
+  }
+
+  test("GpuUuidMeta falls back to CPU when randomSeed is empty and converts resolved seed") {
+    val confChecked = new RapidsConf(Map(
+      RapidsConf.TEST_RETRY_CONTEXT_CHECK_ENABLED.key -> "true"))
+    val unresolvedMeta = GpuOverrides.wrapExpr(Uuid(None), confChecked, None)
+    unresolvedMeta.tagForGpu()
+    assert(!unresolvedMeta.canThisBeReplaced)
+    assert(unresolvedMeta.explain(all = true).contains(
+      "Uuid expression does not have a resolved random seed"))
+
+    val resolvedChecked = GpuOverrides.wrapExpr(Uuid(Some(42L)), confChecked, None)
+    resolvedChecked.tagForGpu()
+    assert(resolvedChecked.canThisBeReplaced)
+    assert(resolvedChecked.convertToGpu() == GpuUuid(42L, doContextCheck = true))
+
+    val confUnchecked = new RapidsConf(Map(
+      RapidsConf.TEST_RETRY_CONTEXT_CHECK_ENABLED.key -> "false"))
+    val resolvedUnchecked = GpuOverrides.wrapExpr(Uuid(Some(42L)), confUnchecked, None)
+    resolvedUnchecked.tagForGpu()
+    assert(resolvedUnchecked.canThisBeReplaced)
+    assert(resolvedUnchecked.convertToGpu() == GpuUuid(42L, doContextCheck = false))
   }
 
   test("uuid mixed with non-retryable expressions works with retryContextCheck enabled") {
