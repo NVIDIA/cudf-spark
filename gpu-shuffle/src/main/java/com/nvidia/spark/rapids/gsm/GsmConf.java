@@ -114,7 +114,7 @@ public final class GsmConf {
     public int maxCompressedCachedMb() {
         String pageable = resolve(PAGEABLE_POOL_BYTES_KEY, null);
         String def = pageable == null ? "28000"
-            : String.valueOf(GsmUtil.mibOf(JavaUtils.byteStringAsBytes(pageable)));
+            : String.valueOf(GsmUtil.mibOf(byteConf(PAGEABLE_POOL_BYTES_KEY, pageable)));
         return intConf(MAX_COMPRESSED_CACHED_MB_KEY, def);
     }
 
@@ -245,15 +245,36 @@ public final class GsmConf {
     }
 
     private int intConf(String key, String def) {
-        return Integer.parseInt(resolve(key, def).trim());
+        String v = resolve(key, def);
+        try {
+            return Integer.parseInt(v.trim());
+        } catch (NumberFormatException e) {
+            throw invalid(key, v, "an int", e);
+        }
     }
 
     private long longConf(String key, String def) {
-        return Long.parseLong(resolve(key, def).trim());
+        String v = resolve(key, def);
+        try {
+            return Long.parseLong(v.trim());
+        } catch (NumberFormatException e) {
+            throw invalid(key, v, "a long", e);
+        }
     }
 
     private long byteConf(String key, String def) {
-        return JavaUtils.byteStringAsBytes(resolve(key, def));
+        String v = resolve(key, def);
+        try {
+            return JavaUtils.byteStringAsBytes(v);
+        } catch (NumberFormatException e) {
+            throw invalid(key, v, "a byte size such as 512k, 128m or 2g", e);
+        }
+    }
+
+    private static IllegalArgumentException invalid(String key, String value, String expected,
+                                                    NumberFormatException cause) {
+        return new IllegalArgumentException(
+            key + "=" + value + " is not " + expected, cause);
     }
 
     private boolean boolConf(String key, String def) {
