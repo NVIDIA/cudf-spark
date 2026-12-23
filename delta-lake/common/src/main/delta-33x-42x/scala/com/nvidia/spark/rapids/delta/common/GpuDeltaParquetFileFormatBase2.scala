@@ -227,7 +227,7 @@ class GpuDeltaParquetFileFormatBase2(
       options)
   }
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -237,7 +237,7 @@ class GpuDeltaParquetFileFormatBase2(
       hadoopConf: Configuration,
       metrics: Map[String, GpuMetric])
   : PartitionedFile => Iterator[InternalRow] = {
-    super.buildReaderWithPartitionValuesAndMetrics(
+    super.buildReaderWithConstantValuesAndMetrics(
       sparkSession,
       dataSchema,
       partitionSchema,
@@ -814,7 +814,7 @@ class GpuDeltaParquetFileFormatBase2(
               batchIter.flatMap { batch =>
                 // we have to add partition values here for this batch, we already verified that
                 // its not different for all the blocks in this batch
-                BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+                BatchWithConstantDataUtils.addConstantRowToBatch(batch,
                   partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
               }
             }
@@ -1516,23 +1516,23 @@ case class DeltaParquetTableReader(
   override protected def additionalResources: Seq[AutoCloseable] =
     dvInfos.map(_.serializedBitmap)
 
-  private val rowIndexColumn =
+  private val rowIndexColumnIndex =
     GpuDeltaParquetFileFormatBase2.findGpuRowIndexColumn(readDataSchema)
 
   override protected def postProcessChunk(chunk: Table): Table = {
     // Keep the prepended cuDF physical index through schema evolution when Delta requests it.
-    if (rowIndexColumn >= 0) chunk else RapidsDeletionVectors.dropFirstColumn(chunk)
+    if (rowIndexColumnIndex >= 0) chunk else RapidsDeletionVectors.dropFirstColumn(chunk)
   }
 
   override protected def evolveSchemaAndClose(table: Table): Table = {
-    if (rowIndexColumn < 0) {
+    if (rowIndexColumnIndex < 0) {
       super.evolveSchemaAndClose(table)
     } else {
       withResource(MakeParquetTableWithDVProducer.castPhysicalRowIndex(table)) { physicalRowIndex =>
         val dataTable = RapidsDeletionVectors.dropFirstColumn(table)
         val evolvedTable = super.evolveSchemaAndClose(dataTable)
         RapidsDeletionVectors.replaceColumnAndClose(
-          evolvedTable, rowIndexColumn, physicalRowIndex)
+          evolvedTable, rowIndexColumnIndex, physicalRowIndex)
       }
     }
   }
@@ -1605,9 +1605,9 @@ object MakeParquetTableWithDVProducer extends Logging {
         }
       }
       // Preserve cuDF physical row indexes only for Delta internal row-index scans.
-      val rowIndexColumn =
+      val rowIndexColumnIndex =
         GpuDeltaParquetFileFormatBase2.findGpuRowIndexColumn(readDataSchema)
-      val physicalRowIndex = if (rowIndexColumn >= 0) {
+      val physicalRowIndex = if (rowIndexColumnIndex >= 0) {
         Some(castPhysicalRowIndex(table))
       } else {
         None
@@ -1627,7 +1627,8 @@ object MakeParquetTableWithDVProducer extends Logging {
         val evolvedSchemaTable = ParquetSchemaUtils.evolveSchemaIfNeededAndClose(tableWithoutIndex,
           clippedParquetSchema, readDataSchema, isSchemaCaseSensitive, useFieldId)
         val tableWithRowIndex = physicalRowIndex.map { index =>
-          RapidsDeletionVectors.replaceColumnAndClose(evolvedSchemaTable, rowIndexColumn, index)
+          RapidsDeletionVectors.replaceColumnAndClose(
+            evolvedSchemaTable, rowIndexColumnIndex, index)
         }.getOrElse(evolvedSchemaTable)
         val outputTable = GpuParquetScan.rebaseDateTime(tableWithRowIndex, dateRebaseMode,
           timestampRebaseMode)

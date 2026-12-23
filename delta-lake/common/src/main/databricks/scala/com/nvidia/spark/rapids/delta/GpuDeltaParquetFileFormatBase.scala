@@ -86,7 +86,7 @@ abstract class GpuDeltaParquetFileFormatBase extends GpuReadParquetFileFormat {
       fileScan.queryUsesInputFile)
   }
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -96,7 +96,7 @@ abstract class GpuDeltaParquetFileFormatBase extends GpuReadParquetFileFormat {
       hadoopConf: Configuration,
       metrics: Map[String, GpuMetric])
   : PartitionedFile => Iterator[InternalRow] = {
-    super.buildReaderWithPartitionValuesAndMetrics(
+    super.buildReaderWithConstantValuesAndMetrics(
       sparkSession,
       prepareSchema(dataSchema),
       prepareSchema(partitionSchema),

@@ -191,7 +191,7 @@ private[parquet] class HybridScanMultithreadedParquetPartitionReader(
         }
       }
       decoded.iterator.flatMap { batch =>
-        BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+        BatchWithConstantDataUtils.addConstantRowToBatch(batch,
           result.partitionedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
       }
     case _ => throw new RuntimeException("Wrong HostMemoryBuffersWithMetaData")

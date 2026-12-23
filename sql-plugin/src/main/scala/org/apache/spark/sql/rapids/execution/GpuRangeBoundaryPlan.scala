@@ -294,9 +294,9 @@ private[rapids] object GpuRangeBoundaryPlan {
     if (selectedOutput.map(_.exprId).toSet != required) {
       None
     } else {
-      val originalPartitionOutput = scan.originalOutput.drop(dataColumnCount)
+      val originalConstantOutput = scan.originalOutput.drop(dataColumnCount)
       Some(scan.copy(
-        originalOutput = selectedData.map(_._1) ++ originalPartitionOutput,
+        originalOutput = selectedData.map(_._1) ++ originalConstantOutput,
         requiredSchema = StructType(selectedData.map(_._2)),
         requiredPartitionSchema = Some(StructType(selectedPartitions.map(_._2))))(
         scan.rapidsConf, scan.partitionPlanningScan))

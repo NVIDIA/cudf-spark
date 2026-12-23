@@ -30,7 +30,7 @@ object ScanExecShims {
       case FileSourceMetadataAttribute(_) => true
       case _ => false
     }) {
-      if (!DeltaProvider().isDVScan(meta)) {
+      if (!DeltaProvider().supportsRowTrackingRead(meta) && !DeltaProvider().isDVScan(meta)) {
         meta.willNotWorkOnGpu("hidden metadata columns are not supported on GPU")
       }
     }

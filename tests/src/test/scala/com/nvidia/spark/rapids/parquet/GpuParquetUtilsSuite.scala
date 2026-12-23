@@ -22,6 +22,7 @@ import java.util.Collections
 
 import scala.collection.JavaConverters._
 
+import ai.rapids.cudf.DType
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{GpuMetric, HostMemoryOutputStream}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -42,6 +43,25 @@ import org.apache.spark.sql.execution.QueryExecutionException
 import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StructField, StructType}
 
 class GpuParquetUtilsSuite extends AnyFunSuite {
+  private val largeRowIndex = Int.MaxValue.toLong + 1
+  for ((name, ranges, expected) <- Seq(
+      ("empty", Array.empty[(Long, Int)], Seq.empty[Long]),
+      ("single", Array(5L -> 3), Seq(5L, 6L, 7L)),
+      ("zero-length", Array(5L -> 0), Seq.empty[Long]),
+      ("disjoint", Array(5L -> 2, largeRowIndex -> 2),
+        Seq(5L, 6L, largeRowIndex, largeRowIndex + 1)),
+      ("disjoint and zero-length", Array(5L -> 2, 10L -> 0, largeRowIndex -> 2),
+        Seq(5L, 6L, largeRowIndex, largeRowIndex + 1)))) {
+    test(s"build row indexes from $name ranges") {
+      withResource(GpuParquetUtils.buildRowIndexColumn(ranges)) { indexes =>
+        assert(indexes.getType == DType.INT64)
+        withResource(indexes.copyToHost()) { host =>
+          assert((0 until host.getRowCount.toInt).map(index => host.getLong(index)) == expected)
+        }
+      }
+    }
+  }
+
   private object ScanMetadata extends ParquetPartitionReaderBase {
     override def fileIO: RapidsFileIO = throw new UnsupportedOperationException
     override def conf: Configuration = new Configuration(false)

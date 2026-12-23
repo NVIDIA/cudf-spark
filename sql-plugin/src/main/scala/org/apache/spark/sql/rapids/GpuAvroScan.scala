@@ -188,7 +188,7 @@ case class GpuAvroPartitionReaderFactory(
     val reader = new GpuAvroPartitionReader(conf, partFile,
       blockMeta, readDataSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
       maxReadBatchSizeBytes, skipReadEstimate, metrics)
-    ColumnarPartitionReaderWithPartitionValues.newReader(partFile, reader, partitionSchema,
+    ColumnarPartitionReaderWithConstantValues.newReader(partFile, reader, partitionSchema,
       maxGpuColumnSizeBytes)
   }
 }
@@ -692,7 +692,7 @@ class GpuMultiFileCloudAvroPartitionReader(
         // Someone is going to process this data, even if it is just a row count
         GpuSemaphore.acquireIfNecessary(TaskContext.get())
         val emptyBatch = new ColumnarBatch(Array.empty, bufAndSizeInfo.numRows.toInt)
-        BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(emptyBatch,
+        BatchWithConstantDataUtils.addConstantRowToBatch(emptyBatch,
           partitionValues, partitionSchema, maxGpuColumnSizeBytes)
       } else {
         require(bufAndSizeInfo.hmbs.length == 1)
@@ -700,7 +700,7 @@ class GpuMultiFileCloudAvroPartitionReader(
         // we have to add partition values here for this batch, we already verified that
         // it's not different for all the blocks in this batch
         maybeBatch match {
-          case Some(batch) => BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+          case Some(batch) => BatchWithConstantDataUtils.addConstantRowToBatch(batch,
             partitionValues, partitionSchema, maxGpuColumnSizeBytes)
           case None => EmptyGpuColumnarBatchIterator
         }
