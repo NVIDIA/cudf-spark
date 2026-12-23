@@ -35,6 +35,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, Partitioning}
 import org.apache.spark.sql.rapids.aggregate.GpuAggregateExpression
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionRetryable
 import org.apache.spark.sql.rapids.execution.python.shims.{GpuWindowPythonRunnerFactory, PythonArgumentUtils, WindowBoundTypeConfShims}
 import org.apache.spark.sql.rapids.execution.python.shims.WindowInPandasExecTypeShim.WindowInPandasExecType
 import org.apache.spark.sql.rapids.shims.{ArrowUtilsShim, DataTypeUtilsShim}
@@ -92,6 +93,8 @@ class GroupingIterator(
     inputRows: GpuMetric,
     inputBatches: GpuMetric) extends Iterator[ColumnarBatch] {
 
+  private val partitionRetryables = GpuExpressionsUtils.collectRetryables(partitionSpec)
+
   // Currently do it in a somewhat ugly way. In the future cuDF will provide a dedicated API.
   // Current solution assumes one group data exists in only one batch, so just split the
   // batch into multiple batches to make sure one batch contains only one group.
@@ -120,7 +123,10 @@ class GroupingIterator(
         //   b) Restore the original order (Ascending with NullsFirst) defined in the plan,
         //      since cudf.Table.groupBy will break the original order.
         //   c) The 'count' column can be used to calculate the indices for split.
-        val cntTable = withResource(GpuProjectExec.project(batch, partitionSpec)) { projected =>
+        val cntTable = withResource(
+          GpuExpressionRetryable.withNoRetryContext(partitionRetryables) {
+            GpuProjectExec.project(batch, partitionSpec)
+          }) { projected =>
           withResource(GpuColumnVector.from(projected)) { table =>
             table
               .groupBy(partitionIndices:_*)
@@ -500,7 +506,7 @@ trait GpuWindowInPandasExecBase extends ShimUnaryExecNode with GpuPythonExecBase
     val localMetrics = allMetrics
 
     // 8) Start processing.
-    child.executeColumnar().mapPartitions { inputIter =>
+    child.executeColumnar().mapPartitionsWithIndex { (partIndex, inputIter) =>
       val context = TaskContext.get()
 
       val boundDataRefs = GpuBindReferences.bindGpuReferences(udfArgs.flattenedArgs,
@@ -508,11 +514,16 @@ trait GpuWindowInPandasExecBase extends ShimUnaryExecNode with GpuPythonExecBase
       // Re-batching the input data by GroupingIterator
       val boundPartitionRefs = GpuBindReferences.bindGpuReferences(gpuPartitionSpec,
         childOutput, localMetrics)
+      GpuNondeterministic.initializeAll(boundDataRefs, partIndex)
+      GpuNondeterministic.initializeAll(boundPartitionRefs, partIndex)
+      val dataRetryables = GpuExpressionsUtils.collectRetryables(boundDataRefs)
       val batchProducer = new BatchProducer(
         new GroupingIterator(inputIter, boundPartitionRefs, numInputRows, numInputBatches))
       val pyInputIterator = batchProducer.asIterator.map { batch =>
         withResource(batch) { _ =>
-          withResource(GpuProjectExec.project(batch, boundDataRefs)) { projectedCb =>
+          withResource(GpuExpressionRetryable.withNoRetryContext(dataRetryables) {
+            GpuProjectExec.project(batch, boundDataRefs)
+          }) { projectedCb =>
             // Compute the window bounds and insert to the head of each row for one batch
             insertWindowBounds(projectedCb)
           }
@@ -539,6 +550,7 @@ trait GpuWindowInPandasExecBase extends ShimUnaryExecNode with GpuPythonExecBase
           pythonUdfLogMaxEntries,
           pythonUdfLogLevel)
 
+        initializeResultExpressions(partIndex)
         val outputIterator = pyRunner.compute(pyInputIterator, context.partitionId(), context)
         new CombiningIterator(batchProducer.getBatchQueue, outputIterator, pyRunner,
             numOutputRows, numOutputBatches).map(projectResult)
@@ -547,7 +559,9 @@ trait GpuWindowInPandasExecBase extends ShimUnaryExecNode with GpuPythonExecBase
         inputIter
       }
 
-    } // End of mapPartitions
+    } // End of mapPartitionsWithIndex
   } // End of internalDoExecuteColumnar
+
+  protected def initializeResultExpressions(partIndex: Int): Unit = ()
 
 }

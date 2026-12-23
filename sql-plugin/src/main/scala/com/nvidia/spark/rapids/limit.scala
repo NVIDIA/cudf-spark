@@ -431,7 +431,8 @@ case class GpuTopN(
     val localProjectList = projectList
     val childOutput = child.output
 
-    child.executeColumnar().mapPartitions { iter =>
+    child.executeColumnar().mapPartitionsWithIndex { (partIndex, iter) =>
+      GpuNondeterministic.initializeAll(boundProjectExprs, partIndex)
       val topN = GpuTopN(localLimit, sorter, iter, opTime, sortTime, concatTime,
         inputBatches, inputRows, outputBatches, outputRows, offset)
       if (localProjectList != childOutput) {

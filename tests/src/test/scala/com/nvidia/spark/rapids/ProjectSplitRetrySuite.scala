@@ -16,24 +16,27 @@
 
 package com.nvidia.spark.rapids
 
+import scala.collection.mutable
+
 import ai.rapids.cudf.ColumnVector
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
-import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.jni.{GpuRetryOOM, GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.shims.ShimUnaryExpression
 
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, ExprId,
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId,
   NamedExpression}
 import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuAdd
+import org.apache.spark.sql.rapids.{GpuAdd, GpuGreaterThan, GpuLessThan}
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuRand
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
-import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.TaskCompletionListener
 
@@ -246,6 +249,79 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
       assertMixedRandBatchesEqual(retried, ref)
     }
     assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
+  }
+
+  test("flat and tiered mixed deterministic + GpuUuid support split-retry path") {
+    Seq(false, true).foreach { useTiered =>
+      val outputs = Seq(true, false).map { forceSplit =>
+        val exprs = GpuAlias(GpuUuid(RAND_SEED.toLong, true), "uuid")() +: addOneExprs()
+        val tierOpt = if (useTiered) {
+          val tier = GpuBindReferences.bindGpuReferencesTiered(
+            exprs, batchAttrs, new SQLConf(), Map.empty)
+          assert(tier.areAllRetryable)
+          Some(tier)
+        } else {
+          None
+        }
+        val sb = newSpillable()
+        if (forceSplit) {
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+            RmmSpark.OomInjectionType.GPU.ordinal, 2)
+        }
+        val out = tierOpt.map(_.projectAndCloseWithRetrySingleBatch(sb))
+          .getOrElse(GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprs))
+        withResource(out) { cb =>
+          val uuids = withResource(cb.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
+            (0 until cb.numRows()).map(i => h.getUTF8String(i).toString)
+          }
+          (collectInts(cb, 1).toSeq, uuids)
+        }
+      }
+      assert(outputs.head === outputs(1))
+      assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
+    }
+  }
+
+  test("flat and tiered GpuUuid split-retry restores non-zero rowOffset on second-half retry") {
+    Seq(false, true).foreach { useTiered =>
+      val outputs = Seq(true, false).map { injectFailures =>
+        val failures = if (injectFailures) {
+          mutable.Queue[Option[Throwable]](
+            Some(new GpuSplitAndRetryOOM("test: split full batch")),
+            None,
+            Some(new GpuRetryOOM("test: retry second half after first half committed")))
+        } else {
+          mutable.Queue.empty[Option[Throwable]]
+        }
+        val addOne = GpuAdd(
+          GpuBoundReference(0, IntegerType, true)(NamedExpression.newExprId, "int"),
+          GpuLiteral(1, IntegerType),
+          failOnError = false)()
+        val exprs: Seq[GpuExpression] = Seq(
+          GpuAlias(GpuUuid(RAND_SEED.toLong, doContextCheck = true), "uuid")(),
+          GpuAlias(GpuInjectOomSequence(addOne, failures), "plus_one")())
+        val tierOpt = if (useTiered) {
+          val tier = GpuBindReferences.bindGpuReferencesTiered(
+            exprs, batchAttrs, new SQLConf(), Map.empty)
+          assert(tier.areAllRetryable)
+          Some(tier)
+        } else {
+          None
+        }
+        val sb = newSpillable()
+        val out = tierOpt.map(_.projectAndCloseWithRetrySingleBatch(sb))
+          .getOrElse(GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprs))
+        assert(failures.isEmpty)
+        withResource(out) { cb =>
+          val uuids = withResource(cb.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
+            (0 until cb.numRows()).map(i => h.getUTF8String(i).toString)
+          }
+          (collectInts(cb, 1).toSeq, uuids)
+        }
+      }
+      assert(outputs.head === outputs(1))
+      assert(outputs.head._2.toSet.size === NUM_ROWS)
+    }
   }
 
   test("flat mixed retryable + non-retryable stays on no-split path") {
@@ -475,5 +551,210 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
       assertResult(1)(pieces.size)
       assertResult(NUM_ROWS)(pieces.head.numRows())
     }
+  }
+
+  test("GpuCaseWhen with side effects and nondeterministic later WHEN disables split retry") {
+    def build16Batch(): ColumnarBatch = {
+      val ints = 0 until 16
+      new ColumnarBatch(
+        Array(GpuColumnVector.from(ColumnVector.fromInts(ints: _*), IntegerType)),
+        ints.length)
+    }
+    def new16Spillable(): SpillableColumnarBatch =
+      SpillableColumnarBatch(build16Batch(), SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+
+    def makeCaseWhen(failOnError: Boolean): GpuCaseWhen = {
+      val idRef = GpuBoundReference(0, IntegerType, nullable = false)(
+        NamedExpression.newExprId, "int")
+      val uuidExpr = GpuUuid(42L, doContextCheck = true)
+      GpuCaseWhen(
+        Seq(
+          (GpuLessThan(idRef, GpuLiteral(8, IntegerType)),
+            GpuAdd(idRef, GpuLiteral(1, IntegerType), failOnError = failOnError)()),
+          (GpuGreaterThan(uuidExpr, GpuLiteral("8", StringType)),
+            GpuLiteral(-1, IntegerType))),
+        Some(GpuLiteral(-2, IntegerType)))
+    }
+
+    val unsafeCaseWhen = makeCaseWhen(failOnError = true)
+    assert(unsafeCaseWhen.retryable)
+    assert(!unsafeCaseWhen.splitRetryable)
+
+    val refExprs = Seq(GpuAlias(makeCaseWhen(failOnError = true), "res")())
+    GpuNondeterministic.initializeAll(refExprs, 0)
+    val expected = withResource(new16Spillable()) { sb =>
+      withResource(GpuProjectExec.projectWithRetrySingleBatch(sb, refExprs)) { cb =>
+        collectInts(cb, 0)
+      }
+    }
+
+    // Flat project: split OOM must not silently alter results; plain retry OOM still succeeds.
+    val flatSplitExprs = Seq(GpuAlias(makeCaseWhen(failOnError = true), "res")())
+    GpuNondeterministic.initializeAll(flatSplitExprs, 0)
+    withResource(new16Spillable()) { sb =>
+      RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+        RmmSpark.OomInjectionType.GPU.ordinal, 0)
+      intercept[GpuSplitAndRetryOOM] {
+        GpuProjectExec.projectWithRetrySingleBatch(sb, flatSplitExprs)
+      }
+    }
+    assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
+
+    val flatRetryExprs = Seq(GpuAlias(makeCaseWhen(failOnError = true), "res")())
+    GpuNondeterministic.initializeAll(flatRetryExprs, 0)
+    val flatGot = withResource(new16Spillable()) { sb =>
+      RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+        RmmSpark.OomInjectionType.GPU.ordinal, 1)
+      withResource(GpuProjectExec.projectWithRetrySingleBatch(sb, flatRetryExprs)) { cb =>
+        collectInts(cb, 0)
+      }
+    }
+    assert(RmmSpark.getAndResetNumRetryThrow(/*taskId*/ 1) > 0)
+    assertResult(expected.toSeq)(flatGot.toSeq)
+
+    // Tiered and streaming project: same guard on split OOM and clean recovery on plain retry OOM.
+    def makeTier(): GpuTieredProject = {
+      val t = GpuBindReferences.bindGpuReferencesTiered(
+        Seq(GpuAlias(makeCaseWhen(failOnError = true), "res")()),
+        batchAttrs, new SQLConf(), Map.empty)
+      t.initializeNondeterministic(0)
+      t
+    }
+    val tiered = makeTier()
+    assert(tiered.areAllRetryable)
+    assert(!tiered.areAllSplitRetryable)
+
+    val tieredSplitSb = new16Spillable()
+    RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 0)
+    intercept[GpuSplitAndRetryOOM] {
+      tiered.projectAndCloseWithRetrySingleBatch(tieredSplitSb)
+    }
+    assertClosed(tieredSplitSb)
+    assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
+
+    val streamingTier = makeTier()
+    val streamingSplitSb = new16Spillable()
+    RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 0)
+    intercept[GpuSplitAndRetryOOM] {
+      drainPieces(streamingTier.projectAndCloseStreamingWithSplitRetry(streamingSplitSb))
+    }
+    assertClosed(streamingSplitSb)
+    assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
+
+    val tieredRetry = makeTier()
+    val tieredRetrySb = new16Spillable()
+    RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 1)
+    val tieredGot = withResource(tieredRetry.projectAndCloseWithRetrySingleBatch(
+      tieredRetrySb)) { cb =>
+      collectInts(cb, 0)
+    }
+    assert(RmmSpark.getAndResetNumRetryThrow(/*taskId*/ 1) > 0)
+    assertResult(expected.toSeq)(tieredGot.toSeq)
+
+    // GpuFilter: same guard on split OOM and clean recovery on plain retry OOM.
+    def makeFilterTier(): GpuTieredProject = {
+      val idRef = GpuBoundReference(0, IntegerType, nullable = false)(
+        NamedExpression.newExprId, "int")
+      val cond = GpuCaseWhen(
+        Seq(
+          (GpuLessThan(idRef, GpuLiteral(8, IntegerType)),
+            GpuGreaterThan(
+              GpuAdd(idRef, GpuLiteral(1, IntegerType), failOnError = true)(),
+              GpuLiteral(0, IntegerType))),
+          (GpuGreaterThan(GpuUuid(42L, doContextCheck = true), GpuLiteral("8", StringType)),
+            GpuLiteral(true, BooleanType))),
+        Some(GpuLiteral(false, BooleanType)))
+      val t = GpuBindReferences.bindGpuReferencesTiered(
+        Seq(cond), batchAttrs, new SQLConf(), Map.empty)
+      t.initializeNondeterministic(0)
+      t
+    }
+    val filterRefTier = makeFilterTier()
+    assert(filterRefTier.areAllRetryable)
+    assert(!filterRefTier.areAllSplitRetryable)
+    val filterExpected = withResource(drainPieces(
+      GpuFilter.filterAndClose(build16Batch(), filterRefTier,
+        NoopMetric, NoopMetric, NoopMetric))) { pieces =>
+      pieces.flatMap(collectInts(_, 0)).toSeq
+    }
+
+    val filterSplitTier = makeFilterTier()
+    val filterSplitBatch = build16Batch()
+    RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 0)
+    intercept[GpuSplitAndRetryOOM] {
+      drainPieces(GpuFilter.filterAndClose(filterSplitBatch, filterSplitTier,
+        NoopMetric, NoopMetric, NoopMetric))
+    }
+    assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
+
+    val filterRetryTier = makeFilterTier()
+    val filterRetryBatch = build16Batch()
+    RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+      RmmSpark.OomInjectionType.GPU.ordinal, 1)
+    val filterGot = withResource(drainPieces(
+      GpuFilter.filterAndClose(filterRetryBatch, filterRetryTier,
+        NoopMetric, NoopMetric, NoopMetric))) { pieces =>
+      pieces.flatMap(collectInts(_, 0)).toSeq
+    }
+    assert(RmmSpark.getAndResetNumRetryThrow(/*taskId*/ 1) > 0)
+    assertResult(filterExpected)(filterGot)
+
+    // Contrast: without side effects or with GpuUuid only in ELSE, split retry remains
+    // enabled and matches the unsplit result.
+    def makeElseUuidCaseWhen(): GpuCaseWhen = {
+      val idRef = GpuBoundReference(0, IntegerType, nullable = false)(
+        NamedExpression.newExprId, "int")
+      val inner = GpuCaseWhen(
+        Seq((GpuGreaterThan(GpuUuid(42L, doContextCheck = true), GpuLiteral("8", StringType)),
+          GpuLiteral(-1, IntegerType))),
+        Some(GpuLiteral(-2, IntegerType)))
+      GpuCaseWhen(
+        Seq((GpuLessThan(idRef, GpuLiteral(8, IntegerType)),
+          GpuAdd(idRef, GpuLiteral(1, IntegerType), failOnError = true)())),
+        Some(inner))
+    }
+    Seq(
+      () => makeCaseWhen(failOnError = false),
+      () => makeElseUuidCaseWhen()
+    ).foreach { builder =>
+      val ref = Seq(GpuAlias(builder(), "res")())
+      assert(ref.head.splitRetryable)
+      GpuNondeterministic.initializeAll(ref, 0)
+      val unsplit = withResource(new16Spillable()) { sb =>
+        withResource(GpuProjectExec.projectWithRetrySingleBatch(sb, ref)) { cb =>
+          collectInts(cb, 0)
+        }
+      }
+      val splitExprs = Seq(GpuAlias(builder(), "res")())
+      GpuNondeterministic.initializeAll(splitExprs, 0)
+      val splitGot = withResource(new16Spillable()) { sb =>
+        RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,
+          RmmSpark.OomInjectionType.GPU.ordinal, 0)
+        withResource(GpuProjectExec.projectWithRetrySingleBatch(sb, splitExprs)) { cb =>
+          collectInts(cb, 0)
+        }
+      }
+      assert(RmmSpark.getAndResetNumSplitRetryThrow(/*taskId*/ 1) > 0)
+      assertResult(unsplit.toSeq)(splitGot.toSeq)
+    }
+  }
+}
+
+private case class GpuInjectOomSequence(
+    child: Expression,
+    failures: mutable.Queue[Option[Throwable]])
+  extends ShimUnaryExpression with GpuExpression {
+  override def dataType: DataType = child.dataType
+  override def nullable: Boolean = child.nullable
+  override lazy val retryable: Boolean = true
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    if (failures.nonEmpty) {
+      failures.dequeue().foreach(throw _)
+    }
+    child.asInstanceOf[GpuExpression].columnarEval(batch)
   }
 }
