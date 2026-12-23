@@ -41,10 +41,9 @@ class RapidsRandomSuite
     checkEvaluation(Rand(29), 0.2762195585886885)
     checkEvaluation(Randn(29), -1.0451987154313813)
 
-    // null seed = 0, with partitionIndex=1, becomes seed=1
-    // Use seed=-1 to compensate: -1 + 1 = 0
-    checkEvaluation(new Rand(Literal(-1L, LongType)), 0.7604953758285915)
-    checkEvaluation(new Randn(Literal(-1, IntegerType)), 1.6034991609278433)
+    // Spark treats a null seed as zero, so the row in partition 1 uses seed 1.
+    checkEvaluation(new Rand(Literal.create(null, LongType)), 0.6363787615254752)
+    checkEvaluation(new Randn(Literal.create(null, IntegerType)), 1.6845611254444919)
   }
 
   // Override test: SPARK-9127 codegen with long seed
