@@ -18,9 +18,12 @@ package com.nvidia.spark.rapids
 
 import java.util.UUID
 
+import com.nvidia.spark.rapids.Arm.withResource
+
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.Uuid
 import org.apache.spark.sql.functions.{col, count, expr}
+import org.apache.spark.sql.rapids.execution.python.GroupingIterator
 
 class GpuUuidSuite extends SparkQueryCompareTestSuite {
 
@@ -251,5 +254,22 @@ class GpuUuidSuite extends SparkQueryCompareTestSuite {
       assert(filterDf.queryExecution.executedPlan.find(_.isInstanceOf[GpuFilterExec]).isDefined)
       assert(filterRows.nonEmpty)
     }, new SparkConf().set(RapidsConf.TEST_RETRY_CONTEXT_CHECK_ENABLED.key, "true"))
+  }
+
+  test("GroupingIterator evaluates retryable partitionSpec with retryContextCheck enabled") {
+    withGpuSparkSession(spark => {
+      val rangePlan = spark.range(0, 8, 1, 1).queryExecution.executedPlan.collectFirst {
+        case r: GpuRangeExec => r
+      }.get
+      val partUuid = GpuUuid(42L, doContextCheck = true)
+      val groupedRows = rangePlan.executeColumnar().mapPartitionsWithIndex { (partIndex, iter) =>
+        GpuNondeterministic.initializeAll(Seq(partUuid), partIndex)
+        val groupingIter = new GroupingIterator(iter, Seq(partUuid), NoopMetric, NoopMetric)
+        groupingIter.map { cb =>
+          withResource(cb)(_.numRows())
+        }
+      }.collect()
+      assert(groupedRows.length == 8 && groupedRows.sum == 8)
+    }, new SparkConf())
   }
 }

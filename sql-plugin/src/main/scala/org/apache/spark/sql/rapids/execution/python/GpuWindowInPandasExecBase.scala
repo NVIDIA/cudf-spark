@@ -93,6 +93,8 @@ class GroupingIterator(
     inputRows: GpuMetric,
     inputBatches: GpuMetric) extends Iterator[ColumnarBatch] {
 
+  private val partitionRetryables = GpuExpressionsUtils.collectRetryables(partitionSpec)
+
   // Currently do it in a somewhat ugly way. In the future cuDF will provide a dedicated API.
   // Current solution assumes one group data exists in only one batch, so just split the
   // batch into multiple batches to make sure one batch contains only one group.
@@ -121,7 +123,10 @@ class GroupingIterator(
         //   b) Restore the original order (Ascending with NullsFirst) defined in the plan,
         //      since cudf.Table.groupBy will break the original order.
         //   c) The 'count' column can be used to calculate the indices for split.
-        val cntTable = withResource(GpuProjectExec.project(batch, partitionSpec)) { projected =>
+        val cntTable = withResource(
+          GpuExpressionRetryable.withNoRetryContext(partitionRetryables) {
+            GpuProjectExec.project(batch, partitionSpec)
+          }) { projected =>
           withResource(GpuColumnVector.from(projected)) { table =>
             table
               .groupBy(partitionIndices:_*)

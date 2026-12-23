@@ -2264,10 +2264,16 @@ class DynamicGpuPartialAggregateIterator(
     .getOrElse(isReductionOnly || cbIter.hasNext)
 
   private[this] def estimateCardinality(cb: ColumnarBatch): Int = {
-    withResource(boundGroupExprs.project(cb)) { groupingKeys =>
-      withResource(GpuColumnVector.from(groupingKeys)) { table =>
-        table.distinctCount()
+    val retryables = boundGroupExprs.retryables
+    retryables.foreach(_.checkpoint())
+    try {
+      withResource(boundGroupExprs.project(cb)) { groupingKeys =>
+        withResource(GpuColumnVector.from(groupingKeys)) { table =>
+          table.distinctCount()
+        }
       }
+    } finally {
+      retryables.foreach(_.restore())
     }
   }
 

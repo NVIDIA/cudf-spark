@@ -28,6 +28,7 @@ import com.nvidia.spark.rapids.shims.ShimUnaryExpression
 import com.nvidia.spark.rapids.spill.SpillFramework
 
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, ExprId}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Partial
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuAnd, GpuGreaterThan, GpuGreaterThanOrEqual}
 import org.apache.spark.sql.rapids.catalyst.expressions.{GpuExpressionRetryable, GpuRand}
@@ -567,6 +568,90 @@ class NonDeterministicRetrySuite extends RmmSparkRetrySuiteBase {
       }
       assert(afterReinit === expected)
     }
+  }
+
+  test("DynamicGpuPartialAggregateIterator heuristic checkpoints and restores retryable grouping") {
+    val numRows = 64
+    val longAttrs = Seq(AttributeReference("id", LongType)(ExprId(11)))
+    def buildLongBatch(): ColumnarBatch = {
+      new ColumnarBatch(
+        Array(GpuColumnVector.from(ColumnVector.fromLongs((0L until numRows): _*), LongType)),
+        numRows)
+    }
+    val conf = new SQLConf()
+    val outputs = Seq(false, true).map { injectOom =>
+      val heuristicTime = new LocalGpuMetric
+      val singlePassTasks = new LocalGpuMetric
+      val aggMetrics = GpuHashAggregateMetrics(
+        NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric,
+        NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric,
+        singlePassTasks, heuristicTime)
+      val groupExpr = GpuAlias(newGpuUuid(), "u")()
+      val groupingExprs = Seq(groupExpr)
+      val boundGroupExprs = GpuBindReferences.bindGpuReferencesTiered(
+        groupingExprs, longAttrs, conf, Map.empty)
+      boundGroupExprs.initializeNondeterministic(0)
+      val modeInfo = AggregateModeInfo(Seq(Partial))
+      val postBound = GpuAggFinalPassIterator.setupReferences(
+        groupingExprs, Seq.empty, Seq.empty, Seq(groupExpr.toAttribute), modeInfo, Map.empty)
+      postBound.initializeNondeterministic(0)
+      val inputBatch = closeOnExcept(buildLongBatch()) { batch =>
+        if (injectOom) {
+          RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+            RmmSpark.OomInjectionType.GPU.ordinal, 2)
+        }
+        batch
+      }
+      val iter = new DynamicGpuPartialAggregateIterator(
+        cbIter = Seq(inputBatch).iterator,
+        inputAttrs = longAttrs,
+        groupingExprs = groupingExprs,
+        boundGroupExprs = boundGroupExprs,
+        aggregateExprs = Seq.empty,
+        aggregateAttrs = Seq.empty,
+        resultExprs = Seq(groupExpr.toAttribute),
+        modeInfo = modeInfo,
+        estimatedPreGrowth = 0.0,
+        alreadySorted = false,
+        ordering = Seq.empty,
+        postBoundReferences = postBound,
+        configuredTargetBatchSize = 1024 * 1024,
+        metrics = aggMetrics,
+        conf = conf,
+        forceSinglePassAgg = false,
+        allowSinglePassAgg = true,
+        allowNonFullyAggregatedOutput = false,
+        skipAggPassReductionRatio = 0.0,
+        allMetrics = Map.empty,
+        partIndex = 0)
+      val uuids = iter.flatMap { cb =>
+        withResource(cb) { batch =>
+          withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
+            (0 until h.getRowCount.toInt).map(i => h.getUTF8String(i).toString)
+          }
+        }
+      }.toSet
+      assert(heuristicTime.value > 0L)
+      assert(singlePassTasks.value == 0L)
+      if (injectOom) {
+        assert(RmmSpark.getAndResetNumRetryThrow(/*taskId*/ 1) > 0)
+      }
+      uuids
+    }
+    val expected = {
+      val fresh = newGpuUuid()
+      fresh.initialize(0)
+      fresh.checkpoint()
+      withResource(buildLongBatch()) { cb =>
+        withResource(fresh.columnarEval(cb)) { col =>
+          withResource(col.copyToHost()) { h =>
+            (0 until h.getRowCount.toInt).map(i => h.getUTF8String(i).toString).toSet
+          }
+        }
+      }
+    }
+    assert(outputs.head === expected)
+    assert(outputs(1) === expected)
   }
 }
 
