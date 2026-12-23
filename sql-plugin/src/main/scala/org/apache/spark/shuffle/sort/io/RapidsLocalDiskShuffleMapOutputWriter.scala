@@ -266,7 +266,10 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     }
     try {
       handleToClose.foreach(_.close())
-      if (tempFileToDelete != null && tempFileToDelete.exists() && !tempFileToDelete.delete()) {
+      // Delete directly only when no handle owns the file; otherwise unlinking could race a
+      // leased reader's first open.
+      if (handleToClose.isEmpty && tempFileToDelete != null &&
+          tempFileToDelete.exists() && !tempFileToDelete.delete()) {
         logWarning(s"Failed to delete temporary shuffle file at " +
           s"${tempFileToDelete.getAbsolutePath}")
       }

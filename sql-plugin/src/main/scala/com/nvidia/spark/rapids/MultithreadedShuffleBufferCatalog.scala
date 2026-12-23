@@ -45,72 +45,6 @@ case class PartitionSegment(
     offset: Long,
     length: Long)
 
-/**
- * Owns a temporary read lease on one or more partial shuffle file handles.
- *
- * A lease is held while a buffer, stream, or file region may still read the handles. Closing the
- * lease releases every handle exactly once; each handle defers its physical close until its last
- * lease is released (see `SpillablePartialFileHandle.acquireRead`/`releaseRead`).
- */
-private[rapids] final class ShuffleHandleLease(handles: Seq[SpillablePartialFileHandle])
-    extends AutoCloseable {
-  private var released: Boolean = false
-
-  override def close(): Unit = {
-    val handlesToRelease = synchronized {
-      if (released) {
-        Seq.empty
-      } else {
-        released = true
-        handles
-      }
-    }
-    ShuffleHandleLease.releaseAll(handlesToRelease.reverseIterator)
-  }
-}
-
-private[rapids] object ShuffleHandleLease {
-  /** Acquire a read lease on every handle, rolling back the partial set if any acquire fails. */
-  def acquire(handles: Seq[SpillablePartialFileHandle]): ShuffleHandleLease = {
-    val retained = new ArrayBuffer[SpillablePartialFileHandle](handles.size)
-    try {
-      handles.foreach { handle =>
-        handle.acquireRead()
-        retained += handle
-      }
-      new ShuffleHandleLease(retained.toSeq)
-    } catch {
-      case t: Throwable =>
-        try {
-          releaseAll(retained.reverseIterator)
-        } catch {
-          case releaseFailure: Throwable =>
-            t.addSuppressed(releaseFailure)
-        }
-        throw t
-    }
-  }
-
-  private def releaseAll(handles: Iterator[SpillablePartialFileHandle]): Unit = {
-    var firstFailure: Throwable = null
-    handles.foreach { handle =>
-      try {
-        handle.releaseRead()
-      } catch {
-        case t: Throwable =>
-          if (firstFailure == null) {
-            firstFailure = t
-          } else {
-            firstFailure.addSuppressed(t)
-          }
-      }
-    }
-    if (firstFailure != null) {
-      throw firstFailure
-    }
-  }
-}
-
 private[rapids] object MultithreadedShuffleBufferCatalog {
   def missingDataMessage(blockId: BlockId): String = blockId match {
     case _: ShuffleBlockBatchId => s"No data found for batch block $blockId"
@@ -516,12 +450,13 @@ class MultiBatchManagedBuffer(
   private val retainLock = new Object
 
   /** Leases that keep this buffer's partial shuffle file handles open after retain(). */
-  private val bufferLeases = new ArrayBuffer[ShuffleHandleLease]()
+  private val bufferLeases = new ArrayBuffer[AutoCloseable]()
 
   override def size(): Long = segments.map(_.length).sum
 
   override def nioByteBuffer(): ByteBuffer = {
-    val lease = translateClosedHandleToMissingData(ShuffleHandleLease.acquire(handles))
+    val lease = translateClosedHandleToMissingData(
+      SpillablePartialFileHandle.acquireReadLeases(handles))
     try {
       // This method loads all data into memory. It's required by the ManagedBuffer interface
       // but is NOT used in the network transfer path - Spark's network layer uses
@@ -560,7 +495,8 @@ class MultiBatchManagedBuffer(
   }
 
   override def retain(): ManagedBuffer = {
-    val lease = translateClosedHandleToMissingData(ShuffleHandleLease.acquire(handles))
+    val lease = translateClosedHandleToMissingData(
+      SpillablePartialFileHandle.acquireReadLeases(handles))
     retainLock.synchronized {
       bufferLeases += lease
     }
@@ -613,7 +549,7 @@ class MultiSegmentInputStream(
   private var currentPosition: Long = if (segments.nonEmpty) segments.head.offset else 0
   private var bytesReadInCurrentSegment: Long = 0
   // Keeps the partial shuffle file handles open until this stream is closed.
-  private val lease = ShuffleHandleLease.acquire(handles)
+  private val lease = SpillablePartialFileHandle.acquireReadLeases(handles)
   private var closed: Boolean = false
 
   override def read(): Int = {
@@ -709,7 +645,7 @@ class MultiSegmentFileRegion(
   private var currentSegmentIndex: Int = 0
   private var bytesTransferredInCurrentSegment: Long = 0
   // Keeps the partial shuffle file handles open until this file region is deallocated.
-  private val lease = ShuffleHandleLease.acquire(handles)
+  private val lease = SpillablePartialFileHandle.acquireReadLeases(handles)
 
   override def count(): Long = totalSize
 
