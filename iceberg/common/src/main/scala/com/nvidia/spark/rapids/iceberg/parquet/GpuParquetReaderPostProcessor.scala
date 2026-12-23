@@ -739,11 +739,11 @@ class GpuParquetReaderPostProcessor(
         while (curRowPos >= curBlockRowEnd) {
           localBlockIndex += 1
           localProcessedBlockRowCounts += curBlockRowCount
-          curRowPos = parquetInfo.blocksFirstRowIndices(localBlockIndex)
 
           curBlockRowCount = parquetInfo.blocks(localBlockIndex).getRowCount
           curBlockRowStart = parquetInfo.blocksFirstRowIndices(localBlockIndex)
           curBlockRowEnd = curBlockRowStart + curBlockRowCount
+          curRowPos = curBlockRowStart
         }
 
         val rangeLength = Math.min(remainingRows.toLong, curBlockRowEnd - curRowPos).toInt
@@ -787,7 +787,7 @@ class GpuParquetReaderPostProcessor(
   private def materializePositionPlan(
       plan: RowPositionPlan,
       offset: Long): CudfColumnVector = {
-    if (offset == 0L) {
+    if (offset == 0L || plan.starts.isEmpty) {
       RangeSequence.generate(plan.starts, plan.sizes)
     } else {
       val starts = new Array[Long](plan.starts.length)

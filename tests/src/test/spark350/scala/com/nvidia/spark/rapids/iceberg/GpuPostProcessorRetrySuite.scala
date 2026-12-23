@@ -324,7 +324,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
     }
 
     def newProcessor(expectedSchema: Schema): GpuParquetReaderPostProcessor = {
-      val blocks = Seq(5L).map(createBlockMetaData)
+      val blocks = Seq(2L, 3L).map(createBlockMetaData)
       val parquetInfo = ParquetFileInfoWithBlockMeta(
         filePath = new Path("/test/file.parquet"),
         blocks = blocks,
@@ -334,7 +334,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
         dateRebaseMode = null,
         timestampRebaseMode = null,
         hasInt96Timestamps = false,
-        blocksFirstRowIndices = Seq(500L)
+        blocksFirstRowIndices = Seq(500L, 502L)
       )
       val constants = new JHashMap[Integer, Any]()
       constants.put(rowIdFieldId, firstRowId)
