@@ -21,6 +21,8 @@ import com.nvidia.spark.rapids.shims._
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.plans.logical.Aggregate
+import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids._
 import org.apache.spark.sql.rapids.aggregate._
@@ -348,6 +350,48 @@ case class NthValueRuleMeta(
   override val needsAnsiCheck: Boolean = false
 }
 
+private object GpuFirstLastMetaUtils {
+  def mayHaveUnsetValueSet(parentMeta: Option[RapidsMeta[_, _, _]]): Boolean = {
+    parentMeta match {
+      case Some(aggExprMeta: GpuAggregateExpressionMeta) =>
+        aggExprMeta.parent match {
+          case Some(aggExecMeta: GpuBaseAggregateMeta[_]) =>
+            val aggExec = aggExecMeta.agg
+            val aggExpr = aggExprMeta.wrapped
+            if (aggExec.groupingExpressions.isEmpty) {
+              true
+            } else {
+              aggExpr.mode match {
+                case Partial | Complete =>
+                  aggExpr.filter.isDefined
+                case PartialMerge | Final =>
+                  // Spark strips FILTER from merge stages. Match this function's resultId
+                  // in the logical aggregate, independently of other first/last calls.
+                  // Keep the packed merge if the original filter cannot be determined.
+                  // AQE can replace the final aggregate's logical link with its stage.
+                  val linkedPlan = aggExec.logicalLink.map {
+                    case stage: LogicalQueryStage => stage.logicalPlan
+                    case plan => plan
+                  }
+                  val filters = for {
+                    id <- AggregateResultIds.single(aggExpr)
+                    logical <- linkedPlan.collect { case a: Aggregate => a }
+                  } yield logical.aggregateExpressions.flatMap(_.collect {
+                    case ae: AggregateExpression
+                        if ae.aggregateFunction.getClass == aggExpr.aggregateFunction.getClass &&
+                            AggregateResultIds.single(ae).contains(id) =>
+                      ae.filter.isDefined
+                  })
+                  !filters.exists(flags => flags.nonEmpty && !flags.contains(true))
+              }
+            }
+          case _ => true
+        }
+      case _ => true
+    }
+  }
+}
+
 case class FirstRuleMeta(
     a: First,
     override val conf: RapidsConf,
@@ -355,7 +399,8 @@ case class FirstRuleMeta(
     r: DataFromReplacementRule)
   extends AggExprMeta[First](a, conf, p, r) {
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression =
-    GpuFirst(childExprs.head, a.ignoreNulls)
+    GpuFirst(childExprs.head, a.ignoreNulls,
+      !a.ignoreNulls && GpuFirstLastMetaUtils.mayHaveUnsetValueSet(p))
 
   // First does not overflow, so it doesn't need the ANSI check
   override val needsAnsiCheck: Boolean = false
@@ -368,7 +413,8 @@ case class LastRuleMeta(
     r: DataFromReplacementRule)
   extends AggExprMeta[Last](a, conf, p, r) {
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression =
-    GpuLast(childExprs.head, a.ignoreNulls)
+    GpuLast(childExprs.head, a.ignoreNulls,
+      !a.ignoreNulls && GpuFirstLastMetaUtils.mayHaveUnsetValueSet(p))
 
   // Last does not overflow, so it doesn't need the ANSI check
   override val needsAnsiCheck: Boolean = false

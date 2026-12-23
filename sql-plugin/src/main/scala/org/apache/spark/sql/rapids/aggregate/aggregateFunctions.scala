@@ -1634,55 +1634,150 @@ case class GpuDecimal128Average(child: Expression, dt: DecimalType, failOnError:
   }
 }
 
-/*
- * First/Last are "good enough" for the hash aggregate, and should only be used when we
- * want to collapse to a grouped key. The hash aggregate doesn't make guarantees on the
- * ordering of how batches are processed, so this is as good as picking any old function
- * (we picked max)
+/**
+ * Shared implementation of the `first` and `last` aggregates.
  *
- * These functions have an extra field they expect to be around in the aggregation buffer.
- * So this adds a "max" of that, and currently sends it to the GPU. The CPU version uses it
- * to check if the value was set (if we don't ignore nulls, valueSet is true, that's what we do
- * here).
+ * Spark's First/Last keep a (value, valueSet) buffer pair where `valueSet` records
+ * whether a row has been seen: with `ignoreNulls = false` even a NULL value sets it.
+ * A partial batch whose rows are all rejected by FILTER must contribute
+ * (null, false) so merges skip it, while an accepted NULL must contribute
+ * (null, true) so it can still win over later non-null partials. To preserve that
+ * distinction the filtered update packs the value and the filter predicate into a
+ * single struct column: rejected rows produce a NULL struct (skipped by the
+ * EXCLUDE-nulls nth aggregate) while accepted rows always produce a non-NULL struct,
+ * even when the value itself is NULL.
  */
-case class GpuFirst(child: Expression, ignoreNulls: Boolean)
-  extends GpuAggregateFunction
-  with GpuBatchedRunningWindowWithFixer
-  with GpuAggregateWindowFunction
-  with GpuDeterministicFirstLastCollectShim
-  with ImplicitCastInputTypes
-  with Serializable {
+abstract class GpuFirstLastBase(child: Expression, ignoreNulls: Boolean,
+    mayHaveUnsetValueSet: Boolean = true)
+    extends GpuAggregateFunction
+    with GpuAggregateWindowFunction
+    with GpuBatchedRunningWindowWithFixer
+    with GpuDeterministicFirstLastCollectShim
+    with ImplicitCastInputTypes
+    with Serializable {
 
-  private lazy val cudfFirst = AttributeReference("first", child.dataType)()
-  private lazy val valueSet = AttributeReference("valueSet", BooleanType)()
+  /** Offset used by the window aggregation: 0 for first, -1 for last. */
+  protected def windowOffset: Int
 
-  override lazy val inputProjection: Seq[Expression] =
-    Seq(child, GpuLiteral(!ignoreNulls, BooleanType))
+  /** Name of the aggregate buffer attribute holding the result value. */
+  protected def cudfValName: String
 
-  private lazy val commonExpressions: Seq[CudfAggregate] = if (ignoreNulls) {
-    Seq(CudfNthLikeAggregate.newFirstExcludeNulls(cudfFirst.dataType),
-      CudfNthLikeAggregate.newFirstExcludeNulls(valueSet.dataType))
-  } else {
-    Seq(CudfNthLikeAggregate.newFirstIncludeNulls(cudfFirst.dataType),
-      CudfNthLikeAggregate.newFirstIncludeNulls(valueSet.dataType))
-  }
+  /** cudf nth-like aggregate factory for the EXCLUDE nulls policy. */
+  protected def newCudfExcludeNulls(dataType: DataType): CudfAggregate
 
-  // Expected input data type.
+  /** cudf nth-like aggregate factory for the INCLUDE nulls policy. */
+  protected def newCudfIncludeNulls(dataType: DataType): CudfAggregate
+
+  protected lazy val cudfVal: AttributeReference =
+    AttributeReference(cudfValName, child.dataType)()
+
+  private lazy val cudfValueSet = AttributeReference("valueSet", BooleanType)()
+
+  private lazy val packedStructType: StructType =
+    StructType(Seq(StructField("val", child.dataType, nullable = true)))
+
+  private def packIfValid(valueExpr: Expression, validExpr: Expression): Expression =
+    GpuIf(validExpr,
+      GpuCreateNamedStruct(Seq(GpuLiteral("val", StringType), valueExpr)),
+      GpuLiteral(null, packedStructType))
+
   override lazy val initialValues: Seq[GpuLiteral] = Seq(
     GpuLiteral(null, child.dataType),
     GpuLiteral(false, BooleanType))
-  override lazy val updateAggregates: Seq[CudfAggregate] = commonExpressions
-  override lazy val mergeAggregates: Seq[CudfAggregate] = commonExpressions
-  override lazy val evaluateExpression: Expression = cudfFirst
-  override lazy val aggBufferAttributes: Seq[AttributeReference] = cudfFirst :: valueSet :: Nil
 
-  // Copied from First
+  override lazy val inputProjection: Seq[Expression] = Seq(child)
+
+  override def filteredInputProjection(filter: Expression): Seq[Expression] = {
+    if (ignoreNulls) {
+      super.filteredInputProjection(filter)
+    } else {
+      Seq(packIfValid(child, filter))
+    }
+  }
+
+  private lazy val updateValue: CudfAggregate = {
+    if (ignoreNulls) {
+      newCudfExcludeNulls(child.dataType)
+    } else {
+      newCudfIncludeNulls(child.dataType)
+    }
+  }
+
+  private lazy val filteredUpdatePacked: CudfAggregate = newCudfExcludeNulls(packedStructType)
+
+  // The packed-struct merge is only required when upstream partials can carry an unset
+  // valueSet (filtered first/last or reductions); otherwise the cheaper primitive merge
+  // on the raw value suffices.
+  private lazy val usePackedMerge: Boolean = !ignoreNulls && mayHaveUnsetValueSet
+
+  override lazy val updateAggregates: Seq[CudfAggregate] = Seq(updateValue)
+
+  override lazy val filteredUpdateAggregates: Seq[CudfAggregate] = {
+    if (ignoreNulls) {
+      updateAggregates
+    } else {
+      Seq(filteredUpdatePacked)
+    }
+  }
+
+  override lazy val postUpdate: Seq[Expression] = {
+    if (ignoreNulls) {
+      Seq(updateValue.attr, GpuIsNotNull(updateValue.attr))
+    } else {
+      Seq(updateValue.attr, GpuLiteral(true, BooleanType))
+    }
+  }
+
+  override lazy val filteredPostUpdate: Seq[Expression] = {
+    if (ignoreNulls) {
+      postUpdate
+    } else {
+      Seq(GpuGetStructField(filteredUpdatePacked.attr, 0, Some("val")),
+        GpuIsNotNull(filteredUpdatePacked.attr))
+    }
+  }
+
+  protected lazy val mergeAgg: CudfAggregate = {
+    if (ignoreNulls) {
+      newCudfExcludeNulls(dataType)
+    } else if (usePackedMerge) {
+      newCudfExcludeNulls(packedStructType)
+    } else {
+      newCudfIncludeNulls(dataType)
+    }
+  }
+
+  override lazy val preMerge: Seq[Expression] = {
+    if (usePackedMerge) {
+      Seq(packIfValid(cudfVal, cudfValueSet))
+    } else {
+      Seq(cudfVal)
+    }
+  }
+
+  override lazy val mergeAggregates: Seq[CudfAggregate] = Seq(mergeAgg)
+
+  override lazy val postMerge: Seq[Expression] = {
+    if (ignoreNulls) {
+      Seq(mergeAgg.attr, GpuIsNotNull(mergeAgg.attr))
+    } else if (usePackedMerge) {
+      Seq(GpuGetStructField(mergeAgg.attr, 0, Some("val")),
+        GpuIsNotNull(mergeAgg.attr))
+    } else {
+      Seq(mergeAgg.attr, GpuLiteral(true, BooleanType))
+    }
+  }
+
+  override lazy val aggBufferAttributes: Seq[AttributeReference] =
+    cudfVal :: cudfValueSet :: Nil
+
+  override lazy val evaluateExpression: Expression = cudfVal
+
+  // Copied from First/Last
   override def inputTypes: Seq[AbstractDataType] = Seq(AnyDataType, BooleanType)
   override def children: Seq[Expression] = child :: Nil
   override def nullable: Boolean = true
   override def dataType: DataType = child.dataType
-  override def toString: String =
-    s"gpufirst($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
@@ -1694,71 +1789,54 @@ case class GpuFirst(child: Expression, ignoreNulls: Boolean)
   }
 
   // GENERAL WINDOW FUNCTION
-  override lazy val windowInputProjection: Seq[Expression] = inputProjection
+  override lazy val windowInputProjection: Seq[Expression] = Seq(child)
   override def windowAggregation(
       inputs: Seq[(ColumnVector, Int)]): RollingAggregationOnColumn =
-    RollingAggregation.nth(0, if (ignoreNulls) NullPolicy.EXCLUDE else NullPolicy.INCLUDE)
+    RollingAggregation.nth(windowOffset,
+      if (ignoreNulls) NullPolicy.EXCLUDE else NullPolicy.INCLUDE)
         .onColumn(inputs.head._2)
+}
+
+case class GpuFirst(child: Expression, ignoreNulls: Boolean,
+    mayHaveUnsetValueSet: Boolean = true)
+  extends GpuFirstLastBase(child, ignoreNulls, mayHaveUnsetValueSet) {
+
+  override protected def windowOffset: Int = 0
+  override protected def cudfValName: String = "first"
+  override def prettyName: String = "first"
+
+  override protected def newCudfExcludeNulls(dataType: DataType): CudfAggregate =
+    CudfNthLikeAggregate.newFirstExcludeNulls(dataType)
+
+  override protected def newCudfIncludeNulls(dataType: DataType): CudfAggregate =
+    CudfNthLikeAggregate.newFirstIncludeNulls(dataType)
 
   override def newFixer(): BatchedRunningWindowFixer =
     new FirstRunningWindowFixer(ignoreNulls)
+
+  override def toString: String =
+    s"gpufirst($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
 }
 
-case class GpuLast(child: Expression, ignoreNulls: Boolean)
-  extends GpuAggregateFunction
-  with GpuBatchedRunningWindowWithFixer
-  with GpuAggregateWindowFunction
-  with GpuDeterministicFirstLastCollectShim
-  with ImplicitCastInputTypes
-  with Serializable {
+case class GpuLast(child: Expression, ignoreNulls: Boolean,
+    mayHaveUnsetValueSet: Boolean = true)
+  extends GpuFirstLastBase(child, ignoreNulls, mayHaveUnsetValueSet) {
 
-  private lazy val cudfLast = AttributeReference("last", child.dataType)()
-  private lazy val valueSet = AttributeReference("valueSet", BooleanType)()
+  override protected def windowOffset: Int = -1
+  override protected def cudfValName: String = "last"
+  override def prettyName: String = "last"
 
-  override lazy val inputProjection: Seq[Expression] =
-    Seq(child, GpuLiteral(!ignoreNulls, BooleanType))
+  override protected def newCudfExcludeNulls(dataType: DataType): CudfAggregate =
+    CudfNthLikeAggregate.newLastExcludeNulls(dataType)
 
-  private lazy val commonExpressions: Seq[CudfAggregate] = if (ignoreNulls) {
-    Seq(CudfNthLikeAggregate.newLastExcludeNulls(cudfLast.dataType),
-      CudfNthLikeAggregate.newLastExcludeNulls(valueSet.dataType))
-  } else {
-    Seq(CudfNthLikeAggregate.newLastIncludeNulls(cudfLast.dataType),
-      CudfNthLikeAggregate.newLastIncludeNulls(valueSet.dataType))
-  }
+  override protected def newCudfIncludeNulls(dataType: DataType): CudfAggregate =
+    CudfNthLikeAggregate.newLastIncludeNulls(dataType)
 
-  override lazy val initialValues: Seq[GpuLiteral] = Seq(
-    GpuLiteral(null, child.dataType),
-    GpuLiteral(false, BooleanType))
-  override lazy val updateAggregates: Seq[CudfAggregate] = commonExpressions
-  override lazy val mergeAggregates: Seq[CudfAggregate] = commonExpressions
-  override lazy val evaluateExpression: Expression = cudfLast
-  override lazy val aggBufferAttributes: Seq[AttributeReference] = cudfLast :: valueSet :: Nil
+  override def newFixer(): BatchedRunningWindowFixer =
+    new LastRunningWindowFixer(ignoreNulls)
 
-  // Copied from Last
-  override def inputTypes: Seq[AbstractDataType] = Seq(AnyDataType, BooleanType)
-  override def children: Seq[Expression] = child :: Nil
-  override def nullable: Boolean = true
-  override def dataType: DataType = child.dataType
   override def toString: String =
     s"gpulast($child)${if (ignoreNulls) CudfNthLikeAggregate.IGNORE_NULLS_SUFFIX}"
-
-  override def checkInputDataTypes(): TypeCheckResult = {
-    val defaultCheck = super.checkInputDataTypes()
-    if (defaultCheck.isFailure) {
-      defaultCheck
-    } else {
-      TypeCheckSuccess
-    }
-  }
-
-  // GENERAL WINDOW FUNCTION
-  override lazy val windowInputProjection: Seq[Expression] = inputProjection
-  override def windowAggregation(
-      inputs: Seq[(ColumnVector, Int)]): RollingAggregationOnColumn =
-    RollingAggregation.nth(-1, if (ignoreNulls) NullPolicy.EXCLUDE else NullPolicy.INCLUDE)
-        .onColumn(inputs.head._2)
-
-  override def newFixer(): BatchedRunningWindowFixer = new LastRunningWindowFixer(ignoreNulls)
 }
 
 case class GpuNthValue(child: Expression, offset: Expression, ignoreNulls: Boolean)

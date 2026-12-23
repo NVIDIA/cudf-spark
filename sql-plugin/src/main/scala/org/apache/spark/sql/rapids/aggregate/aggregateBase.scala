@@ -83,6 +83,19 @@ trait GpuAggregateFunction extends GpuExpression
     }
 
   /**
+   * The cuDF update aggregates used when a FILTER clause is present. Aggregates whose
+   * filtered input has a different shape than the unfiltered input must override this
+   * (along with [[filteredPostUpdate]]) so that `postUpdateAttr` binds correctly.
+   */
+  def filteredUpdateAggregates: Seq[CudfAggregate] = updateAggregates
+
+  /**
+   * The post-update expressions used when a FILTER clause is present. See
+   * [[filteredUpdateAggregates]].
+   */
+  def filteredPostUpdate: Seq[Expression] = postUpdate
+
+  /**
    * These are values that spark calls initial because it uses
    * them to initialize the aggregation buffer, and returns them in case
    * of an empty aggregate when there are no expressions.
@@ -203,11 +216,12 @@ case class WrappedAggFunction(aggregateFunction: GpuAggregateFunction, filter: E
   override def children: Seq[Expression] = Seq(aggregateFunction, filter)
 
   override val initialValues: Seq[Expression] = aggregateFunction.initialValues
-  override lazy val updateAggregates: Seq[CudfAggregate] = aggregateFunction.updateAggregates
+  override lazy val updateAggregates: Seq[CudfAggregate] =
+    aggregateFunction.filteredUpdateAggregates
   override lazy val mergeAggregates: Seq[CudfAggregate] = aggregateFunction.mergeAggregates
   override val evaluateExpression: Expression = aggregateFunction.evaluateExpression
 
-  override lazy val postUpdate: Seq[Expression] = aggregateFunction.postUpdate
+  override lazy val postUpdate: Seq[Expression] = aggregateFunction.filteredPostUpdate
 
   override lazy val preMerge: Seq[Expression] = aggregateFunction.preMerge
   override lazy val postMerge: Seq[Expression] = aggregateFunction.postMerge
@@ -276,6 +290,27 @@ case class GpuAggregateExpression(origAggregateFunction: GpuAggregateFunction,
   override def sql: String = aggregateFunction.sql(isDistinct)
 }
 
+object AggregateResultIds {
+  // Some runtimes expose a sequence of resultIds instead of a single resultId.
+  private[aggregate] def apply(aggregateExpression: AggregateExpression): Seq[ExprId] = {
+    try {
+      val resultMethod = aggregateExpression.getClass.getMethod("resultId")
+      Seq(resultMethod.invoke(aggregateExpression).asInstanceOf[ExprId])
+    } catch {
+      case _: Exception =>
+        val resultMethod = aggregateExpression.getClass.getMethod("resultIds")
+        resultMethod.invoke(aggregateExpression).asInstanceOf[Seq[ExprId]]
+    }
+  }
+
+  def single(aggregateExpression: AggregateExpression): Option[ExprId] = scala.util.Try {
+    apply(aggregateExpression) match {
+      case Seq(id) => Option(id)
+      case _ => None
+    }
+  }.toOption.flatten
+}
+
 case class GpuAggregateExpressionMeta(
     aggregateExpression: AggregateExpression,
     override val conf: RapidsConf,
@@ -290,16 +325,7 @@ case class GpuAggregateExpressionMeta(
   override val childExprs: Seq[BaseExprMeta[_]] = childrenExprMeta ++ filter.toSeq
 
   override def convertToGpuImpl(): GpuExpression = {
-    // Handle the case where AggregateExpression has the resultIds parameter containing a
-    // sequence of ExprIds instead of a single resultId.
-    val resultId = try {
-      val resultMethod = aggregateExpression.getClass.getMethod("resultId")
-      resultMethod.invoke(aggregateExpression).asInstanceOf[ExprId]
-    } catch {
-      case _: Exception =>
-        val resultMethod = aggregateExpression.getClass.getMethod("resultIds")
-        resultMethod.invoke(aggregateExpression).asInstanceOf[Seq[ExprId]].head
-    }
+    val resultId = AggregateResultIds(aggregateExpression).head
     GpuAggregateExpression(
       childExprs.head.convertToGpu().asInstanceOf[GpuAggregateFunction],
       aggregateExpression.mode,
