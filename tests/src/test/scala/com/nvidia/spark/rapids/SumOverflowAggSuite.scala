@@ -25,6 +25,7 @@ import com.nvidia.spark.rapids.Arm.withResource
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, ExprId}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Partial, PartialMerge}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.functions._
@@ -1027,6 +1028,52 @@ class SumOverflowAggSuite extends SparkQueryCompareTestSuite {
       DecimalType(20, 2), DecimalType(30, 3)) == 0L)
     assert(GpuDecimalSumOverflow.partialSkipRowLimit(
       LongType, DecimalType(20, 0)) == 0L)
+  }
+
+  Seq(PartialMerge, Partial).foreach { mode =>
+    test(s"DECIMAL128 $mode validates the sum buffer before stage exit") {
+      val schema = StructType(Seq(
+        StructField("k", IntegerType, nullable = false),
+        StructField("d", DecimalType(37, 0), nullable = true)))
+      val conf = new SparkConf()
+        .set(RapidsConf.ENABLE_FOLD_LOCAL_AGGREGATE.key, "false")
+        .set(SQLConf.ANSI_ENABLED.key, "false")
+        .set("spark.sql.adaptive.enabled", "false")
+        .set("spark.sql.shuffle.partitions", "2")
+      val query: SparkSession => DataFrame = if (mode == PartialMerge) {
+        // COUNT(DISTINCT k) introduces a PartialMerge grouped by k. Its two input buffers
+        // each hold 5.4e37, so even two rows can overflow despite the Partial limit of 10.
+        val rows = Seq.fill(12)(Row(1, new BigDecimal("9E36")))
+        spark => spark.createDataFrame(spark.sparkContext.parallelize(rows, 2), schema)
+          .agg(countDistinct("k"), sum("d"))
+      } else {
+        // A reduction cannot take the single-pass sorted path. Group 11 rows under one
+        // key so that path must count its inputs and enforce the 10-row limit.
+        conf.set(RapidsConf.FORCE_SINGLE_PASS_PARTIAL_SORT_AGG.key, "true")
+        val rows = Seq.fill(11)(Row(1, new BigDecimal("9" * 37)))
+        spark => singlePartitionRows(spark, schema, rows).groupBy("k").agg(sum("d"))
+      }
+      assertCpuAndGpuRowsEqual(conf, query)
+
+      // The final aggregate can mask an out-of-bounds buffer by returning NULL itself.
+      // Inspect the grouped stage before its output reaches the next aggregate.
+      withGpuSparkSession(spark => {
+        val plan = query(spark).queryExecution.executedPlan
+        val agg = extractGpuAggs(plan).find { a =>
+          a.groupingExpressions.nonEmpty && a.aggregateExpressions.exists(_.mode == mode)
+        }.getOrElse(fail(s"Expected grouped GPU $mode aggregate in $plan"))
+        if (mode == Partial) {
+          assert(agg.forceSinglePassAgg && agg.allowSinglePassAgg)
+        }
+        val sumIndex = agg.output.indexWhere(_.dataType == DecimalType(38, 0))
+        assert(sumIndex >= 0)
+        val counts = agg.executeColumnar().map { batch =>
+          withResource(batch) { _ => (batch.numRows(), batch.column(sumIndex).numNulls()) }
+        }.collect()
+        assert(counts.map(_._1).sum == 1)
+        assert(counts.map(_._2).sum == 1, s"$mode emitted a non-null overflowing sum")
+      }, conf)
+    }
   }
 
   test("DECIMAL128 partialOutputSkipRowLimit boundary: Decimal(37,0) -> Decimal(38,0)") {
