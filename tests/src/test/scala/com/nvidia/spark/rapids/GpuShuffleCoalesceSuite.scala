@@ -16,22 +16,28 @@
 
 package com.nvidia.spark.rapids
 
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, EOFException}
 import java.math.RoundingMode
 
-import ai.rapids.cudf.{ColumnVector, Cuda, DType, Table}
-import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.jni.RmmSpark
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostMemoryBuffer, JCudfSerialization, Rmm, Table}
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.io.async.TrafficController
+import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.jni.kudo.{KudoTable, KudoTableHeader}
+import com.nvidia.spark.rapids.spill.SpillFramework
 import org.scalatest.BeforeAndAfterEach
+import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringType}
+import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, IntegerType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 
-class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
+class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with TimeLimits {
   var rapidsConf = new RapidsConf(Map[String, String]())
 
   private def buildBatch(): ColumnarBatch = {
@@ -264,6 +270,283 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
       targetBatchSize = 100000,
       minSplitSize = Some(1L),
       forceSplitRetry = true)
+  }
+
+  private val testTypes: Array[DataType] = Array(
+    IntegerType, StringType, DoubleType, DecimalType(DType.DECIMAL64_MAX_PRECISION, 3))
+  private val noopMetrics = Map.empty[String, GpuMetric].withDefaultValue(NoopMetric)
+
+  private case class SerMode(
+      name: String, kudoEnabled: Boolean, kudoMode: RapidsConf.ShuffleKudoMode.Value) {
+    def readOpt: CoalesceReadOption = CoalesceReadOption(kudoEnabled, kudoMode, useAsync = false)
+    def ser(cb: ColumnarBatch, types: Array[DataType] = testTypes): Array[Byte] = {
+      val out = new ByteArrayOutputStream()
+      val s = new GpuColumnarBatchSerializer(
+        noopMetrics, types, RapidsConf.ShuffleKudoMode.CPU, kudoEnabled, false)
+      withResource(s.newInstance().serializeStream(out)) { st => st.writeKey(0); st.writeValue(cb) }
+      out.toByteArray
+    }
+    def deser(bytes: Seq[Array[Byte]], types: Array[DataType] = testTypes):
+        Iterator[ColumnarBatch] = {
+      val in = new ByteArrayInputStream(bytes.flatten.toArray)
+      new GpuColumnarBatchSerializer(noopMetrics, types, kudoMode, kudoEnabled, false)
+        .newInstance().deserializeStream(in)
+        .asKeyValueIterator.map(_._2).asInstanceOf[Iterator[ColumnarBatch]]
+    }
+  }
+
+  private val allSerModes: Seq[SerMode] = Seq(
+    SerMode("KudoGPU", kudoEnabled = true, RapidsConf.ShuffleKudoMode.GPU),
+    SerMode("KudoCPU", kudoEnabled = true, RapidsConf.ShuffleKudoMode.CPU),
+    SerMode("JCudf", kudoEnabled = false, RapidsConf.ShuffleKudoMode.CPU))
+
+  private def withKudoSession(f: => Unit): Unit = {
+    val conf = createSparkConf()
+    TestUtils.withGpuSparkSession(conf) { _ => GpuShuffleEnv.init(new RapidsConf(conf)); f }
+  }
+
+  private def runCoalesce(it: Iterator[ColumnarBatch], mode: SerMode,
+      target: Long = 1024L * 1024L, types: Array[DataType] = testTypes): Array[ColumnarBatch] =
+    GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
+      it, target, types, mode.readOpt, noopMetrics).toArray
+
+  private def makeZeroRowBatch(mode: SerMode): ColumnarBatch = if (mode.kudoEnabled) {
+    val c = classOf[KudoTableHeader].getDeclaredConstructor(classOf[Int], classOf[Int],
+      classOf[Int], classOf[Int], classOf[Int], classOf[Int], classOf[Array[Byte]])
+    c.setAccessible(true)
+    val hdr = c.newInstance(Int.box(0), Int.box(0), Int.box(0), Int.box(0), Int.box(0),
+      Int.box(testTypes.length), new Array[Byte]((testTypes.length + 7) / 8))
+    new ColumnarBatch(Array(KudoSerializedTableColumn(SpillableKudoTable(hdr, null))), 0)
+  } else {
+    SerializedTableColumn.from(new JCudfSerialization.SerializedTableHeader(0), null)
+  }
+
+  private def cloneTrackedBatch(
+      kudoBytes: Array[Byte], spill: Boolean = false, onMake: () => Unit = () => (),
+      onMat: () => Unit = () => (), onClose: () => Unit = () => ()): ColumnarBatch = {
+    val origSkt = allSerModes.head.deser(Seq(kudoBytes))
+      .next().column(0).asInstanceOf[KudoSerializedTableColumn].spillableKudoTable
+    val skt = withResource(origSkt) { _ =>
+      withResource(origSkt.makeKudoTable) { kt =>
+        val len = kt.getBuffer.getLength
+        val buf = HostMemoryBuffer.allocate(len, false)
+        closeOnExcept(buf)(_.copyFromHostBuffer(0L, kt.getBuffer, 0L, len))
+        val shb = SpillableHostBuffer(buf, len, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+        new SpillableKudoTable(origSkt.header, len, shb) {
+          override def makeKudoTable: KudoTable = { onMake(); super.makeKudoTable }
+          override def materializeInto(d: HostMemoryBuffer, o: Long): Unit = {
+            onMat(); super.materializeInto(d, o)
+          }
+          override def close(): Unit = { onClose(); super.close() }
+        }
+      }
+    }
+    if (spill) closeOnExcept(skt) { _ =>
+      val store = SpillFramework.stores.hostStore
+      assertResult(1)(store.numHandles)
+      assert(store.spill(skt.length) > 0)
+      assertResult(0)(store.numHandles)
+    }
+    new ColumnarBatch(Array(KudoSerializedTableColumn(skt)), skt.header.getNumRows)
+  }
+
+  test("single-batch fast paths in JCudf and Kudo GPU") {
+    withKudoSession {
+      withResource(buildBatch()) { orig =>
+        val jcudfRaw = allSerModes.last.ser(orig)
+        for (extra <- Seq(0L, 64L)) {
+          val dIn = new DataInputStream(new ByteArrayInputStream(jcudfRaw))
+          val hdr = new JCudfSerialization.SerializedTableHeader(dIn)
+          withResource(HostMemoryBuffer.allocate(hdr.getDataLen + extra, false)) { hmb =>
+            JCudfSerialization.readTableIntoBuffer(dIn, hdr, hmb)
+            hmb.incRefCount()
+            val hostIter = new HostShuffleCoalesceIterator(
+              Iterator(SerializedTableColumn.from(hdr, hmb)), targetBatchSize = 1024L * 1024L)
+            withResource(hostIter.next()) { res =>
+              assertResult(2)(hmb.getRefCount)
+              withResource(res.toGpuBatch(testTypes))(compareBatches(orig, _))
+            }
+            assertResult((1, false))((hmb.getRefCount, hostIter.hasNext))
+          }
+        }
+        val kudoBytes = allSerModes.head.ser(orig)
+        for (forceSpill <- Seq(false, true)) {
+          var (makeCalls, matCalls) = (0, 0)
+          val cb = cloneTrackedBatch(
+            kudoBytes, forceSpill, () => makeCalls += 1, () => matCalls += 1)
+          withResource(runCoalesce(Iterator(cb), allSerModes.head)) { res =>
+            assertResult((1, 1, 0))((res.length, makeCalls, matCalls))
+            compareBatches(orig, res.head)
+          }
+        }
+      }
+    }
+  }
+
+  test("empty, zero-row, and rows-only serialized batches across modes") {
+    withKudoSession {
+      for (mode <- allSerModes) {
+        assert(runCoalesce(Iterator.empty, mode).isEmpty)
+        assert(runCoalesce(Iterator.fill(2)(makeZeroRowBatch(mode)), mode).isEmpty)
+        withResource(buildBatch()) { orig =>
+          val Seq(v1, v2) = Seq.fill(2)(mode.deser(Seq(mode.ser(orig))).next())
+          val mixed = Iterator(
+            makeZeroRowBatch(mode), v1, makeZeroRowBatch(mode), v2, makeZeroRowBatch(mode))
+          val expParts = Array.fill(2)(GpuColumnVector.incRefCounts(orig))
+          withResource(ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(expParts, testTypes)) {
+            exp => verifyAndCompareResults(runCoalesce(mixed, mode), exp, testTypes)
+          }
+        }
+        val emptyTypes = Array.empty[DataType]
+        val streams = Seq(7, 8, 10).map(r =>
+          withResource(new ColumnarBatch(Array.empty, r))(mode.ser(_, emptyTypes)))
+        for ((in, expRows) <- Seq((Seq(streams.head), 7), (streams, 25))) {
+          withResource(runCoalesce(mode.deser(in, emptyTypes), mode, types = emptyTypes)) { res =>
+            assertResult((1, 0, expRows))((res.length, res.head.numCols(), res.head.numRows()))
+          }
+        }
+      }
+    }
+  }
+
+  test("failed next header or interrupted submission closes async input exactly once") {
+    TrafficController.initialize(rapidsConf)
+    try {
+      for (interrupt <- Seq(false, true)) {
+        var closes = 0
+        val col = new SerializedTableColumn(new JCudfSerialization.SerializedTableHeader(1), null) {
+          override def close(): Unit = closes += 1
+        }
+        val input = Iterator.single(new ColumnarBatch(Array(col), 1)) ++ {
+          if (!interrupt) throw new EOFException("truncated header")
+          Thread.currentThread().interrupt()
+          Iterator.single(new ColumnarBatch(Array.empty, 1))
+        }
+        withResource(new HostShuffleCoalesceIterator(input, 0L, useAsync = true)) { it =>
+          if (interrupt) {
+            try intercept[InterruptedException](it.next())
+            finally Thread.interrupted()
+          } else {
+            intercept[EOFException](it.next())
+          }
+        }
+        assertResult(1)(closes)
+        assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
+      }
+    } finally {
+      TrafficController.shutdown()
+    }
+  }
+
+  for {
+    mode <- allSerModes.filter(_.kudoMode == RapidsConf.ShuffleKudoMode.CPU)
+    (full, zeros) <- Seq((3, 0), (0, 2), (1, 1))
+  } {
+    test(s"async ${mode.name}: $full exact targets and $zeros zero-row batches, one reservation") {
+      withKudoSession {
+        withResource(buildBatch()) { orig =>
+          val bytes = mode.ser(orig)
+          val size = withResource(mode.deser(Seq(bytes)).next())(
+            GpuShuffleCoalesceUtils.getSerializedBufferSize).toInt
+          assert(size > 0)
+          val conf = new RapidsConf(Map(
+            RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key -> mode.kudoEnabled.toString,
+            RapidsConf.SHUFFLE_KUDO_READ_MODE.key -> "CPU",
+            RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key -> "true",
+            RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key -> size.toString))
+          TrafficController.shutdown()
+          TrafficController.initialize(conf)
+          val caller = Thread.currentThread()
+          var callerReads = 0
+          val batches = mode.deser(Seq.fill(full)(bytes)) ++ Iterator.fill(zeros)(
+            makeZeroRowBatch(mode))
+          val input = batches.map { cb =>
+            if (Thread.currentThread() eq caller) callerReads += 1
+            cb
+          }
+          val it = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
+            input, size, testTypes, CoalesceReadOption(conf), noopMetrics)
+          withResource(it.asInstanceOf[GpuShuffleAsyncCoalesceIterator]) { reader =>
+            implicit val signaler: Signaler = ThreadSignaler
+            failAfter(Span(10, Seconds)) {
+              assert(reader.hasNext && callerReads == 0)
+              for (_ <- 1 to full) withResource(reader.next())(compareBatches(orig, _))
+              if (zeros > 0) withResource(reader.next()) { empty =>
+                assertResult(0)(empty.numRows())
+                assertResult(testTypes.toSeq)(GpuColumnVector.extractTypes(empty).toSeq)
+              }
+              assert(!reader.hasNext)
+              assertResult(if (full == 0) zeros else 1)(callerReads)
+              val outputs = full + (if (zeros > 0) 1 else 0)
+              assertResult(outputs - 1)(reader.executor.stats.numTasksScheduled)
+            }
+          }
+          assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
+        }
+      }
+    }
+  }
+
+  test("oversized batch fast path, un-splittable OOM cleanup, and split policy") {
+    withKudoSession {
+      withResource(buildBatch()) { orig =>
+        allSerModes.foreach(m =>
+          verifyAndCompareResults(runCoalesce(m.deser(Seq(m.ser(orig))), m, 1L), orig, testTypes))
+        val kudoBytes = allSerModes.head.ser(orig)
+        val baselineDevice = Rmm.getTotalBytesAllocated
+        var sktClosed = false
+        val oomIter = new KudoGpuShuffleCoalesceIterator(
+          Iterator(cloneTrackedBatch(kudoBytes, onClose = () => sktClosed = true)),
+          1L, testTypes, readOption = createReadOption(), minSplitSize = 1L)
+        val (taskId, tid) = (42L, RmmSpark.getCurrentThreadId)
+        RmmSpark.currentThreadIsDedicatedToTask(taskId)
+        try {
+          assert(oomIter.hasNext)
+          RmmSpark.forceSplitAndRetryOOM(tid, 1, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          intercept[GpuSplitAndRetryOOM](oomIter.next())
+          assert(sktClosed)
+        } finally {
+          oomIter.close()
+          RmmSpark.forceSplitAndRetryOOM(tid, 0, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          RmmSpark.getAndResetNumSplitRetryThrow(taskId)
+          RmmSpark.removeAllCurrentThreadAssociation()
+        }
+        assertResult(baselineDevice)(Rmm.getTotalBytesAllocated)
+        val baselineHost = SpillFramework.stores.hostStore.numHandles
+        val op = new KudoGpuTableOperator(testTypes)
+        def split(bytes: Seq[Array[Byte]], target: Long, min: Long) = {
+          val cols = allSerModes.head.deser(bytes)
+            .map(_.column(0).asInstanceOf[KudoSerializedTableColumn]).toVector
+          val sizes = AutoCloseableTargetSize(target, min, cols.map(op.getDataLen).sum)
+          GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(op, min)(
+            CloseableTableSeqWithTargetSize(cols, sizes))
+        }
+        val perLen = withResource(allSerModes.head.deser(Seq(kudoBytes)).next())(
+          GpuShuffleCoalesceUtils.getSerializedBufferSize)
+        withResource(split(Seq.fill(4)(kudoBytes), 2 * perLen + 1, 2 * perLen)) { halves =>
+          assertResult(Seq(2, 2))(halves.map(_.length))
+          assert(halves.forall(_.targetSize.targetSize == 2 * perLen))
+        }
+        val Seq(first, second) = split(Seq.fill(3)(kudoBytes), 3 * perLen, perLen)
+        val retry = GpuShuffleCoalesceUtils.createSplitPolicyByTargetSize(op, perLen)
+        withResource(first: AutoCloseable) { _ =>
+          withResource(retry(second)) { parts =>
+            assertResult(2 * perLen)(second.targetSize.targetSize)
+            assertResult(Seq(1, 1, 1))((first +: parts).map(_.length))
+          }
+        }
+        val zeroBytes = withResource(new ColumnarBatch(Array.empty, 5))(
+          allSerModes.head.ser(_, Array.empty))
+        withResource(split(Seq.fill(3)(zeroBytes), 64L, 1L)) { halves =>
+          assertResult(Seq(1, 2))(halves.map(_.length))
+        }
+        withResource(split(Seq(kudoBytes, kudoBytes, zeroBytes), 3 * perLen, 1L)) { halves =>
+          assertResult(Seq(1, 2))(halves.map(_.length))
+          assertResult(Seq(perLen, perLen))(halves.map(_.targetSize.dataSize))
+        }
+        assertResult(baselineHost)(SpillFramework.stores.hostStore.numHandles)
+      }
+    }
   }
 
 }
