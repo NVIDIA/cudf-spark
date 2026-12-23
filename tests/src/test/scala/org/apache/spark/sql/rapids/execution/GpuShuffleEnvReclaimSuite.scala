@@ -125,4 +125,35 @@ class GpuShuffleEnvReclaimSuite extends AnyFunSuite {
       fixture.cache.close()
     }
   }
+
+  test("a reclaim and ContextCleaner's removal of the same shuffle, in either order, close its " +
+      "build once") {
+    Seq(true, false).foreach { reclaimFirst =>
+      val fixture = new Fixture
+      try {
+        withClue(s"reclaim first: $reclaimFirst: ") {
+          def reclaim(): (Int, Long) = {
+            val (_, builds, bytes) = fixture.env.reclaimBroadcastAndThen(shuffleId, () => false)(
+              fixture.catalogReclaim(REMOVED))
+            (builds, bytes)
+          }
+          def remove(): Unit = fixture.env.invalidateBroadcastAndThen(shuffleId) {
+            fixture.events += "unregister"
+          }
+          if (reclaimFirst) {
+            assertResult((1, buildBytes))(reclaim())
+            remove()
+            assertResult(Seq("dispose", "catalog reclaim", "unregister"))(fixture.events)
+          } else {
+            remove()
+            assertResult((0, 0L))(reclaim())
+            assertResult(Seq("dispose", "unregister", "catalog reclaim"))(fixture.events)
+          }
+          assertResult(0)(fixture.cache.activeEntryCount)
+        }
+      } finally {
+        fixture.cache.close()
+      }
+    }
+  }
 }

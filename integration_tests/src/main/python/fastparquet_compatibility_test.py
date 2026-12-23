@@ -463,7 +463,7 @@ def test_gpu_reading_malformed_file_matches_cpu(
     if ignore_corrupt_files and gpu_rows == []:
         return
     assert len(gpu_rows) == malformed_legacy_fastparquet_row_count
-    pytest.xfail("GPU returns the malformed file's rows; see issue #17333")
+    pytest.xfail("GPU returns the malformed file's rows; see issue #17613")
 
 
 @pytest.mark.skipif(condition=fastparquet_unavailable(),
