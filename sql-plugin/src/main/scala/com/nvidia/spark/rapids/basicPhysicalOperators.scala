@@ -258,7 +258,7 @@ object GpuProjectExec {
     // withRetryNoSplit path: non-retryable expressions are computed once on the
     // full input batch and stitched row-by-row to the retryable results.
     if (RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get) &&
-        boundExprs.forall(_.asInstanceOf[GpuExpression].retryable)) {
+        boundExprs.forall(_.asInstanceOf[GpuExpression].splitRetryable)) {
       val retryables = if (hasRetryables) {
         GpuExpressionsUtils.collectRetryables(boundExprs)
       } else {
@@ -1052,6 +1052,12 @@ case class GpuProjectExec(
     }
   }
 
+  lazy val areAllSplitRetryable: Boolean = !exprTiers.exists { tier =>
+    tier.exists { expr =>
+      !expr.splitRetryable
+    }
+  }
+
   lazy val retryables: Seq[Retryable] = exprTiers.flatMap(GpuExpressionsUtils.collectRetryables)
 
   lazy val outputExprs = exprTiers.last.toArray
@@ -1102,7 +1108,7 @@ case class GpuProjectExec(
       // If all of the expressions are retryable we can just run everything and retry it
       // at the top level. If some things are not retryable we need to split them up and
       // do the processing in a way that makes it so retries are more likely to succeed.
-      if (RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get)) {
+      if (areAllSplitRetryable && RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get)) {
         // Split-retry path: on GPU OOM, halve the input batch by rows and
         // re-run the projection on each half. runWithSplitRetry takes
         // ownership of the SpillableColumnarBatch and closes it; if the
@@ -1182,7 +1188,7 @@ case class GpuProjectExec(
       sb: SpillableColumnarBatch,
       allowMultipleOutputBatches: Boolean): Iterator[ColumnarBatch] = closeOnExcept(sb) { _ =>
     if (allowMultipleOutputBatches &&
-        areAllRetryable &&
+        areAllSplitRetryable &&
         RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get)) {
       GpuProjectExec.runStreamingWithSplitRetry(sb, retryables, project(_))
     } else {
@@ -1260,13 +1266,37 @@ object GpuFilter {
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
       filterTime: GpuMetric): Iterator[ColumnarBatch] = {
-    if (boundCondition.areAllRetryable) {
+    if (boundCondition.areAllSplitRetryable) {
       val sb = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
       filterAndCloseWithRetry(sb, boundCondition, numOutputRows, numOutputBatches, filterTime)
+    } else if (boundCondition.areAllRetryable) {
+      val sb = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+      filterAndCloseWithRetryNoSplit(sb, boundCondition, numOutputRows, numOutputBatches,
+        filterTime)
     } else {
       filterAndCloseNoRetry(batch, boundCondition, numOutputRows, numOutputBatches,
         filterTime)
     }
+  }
+
+  private def filterAndCloseWithRetryNoSplit(input: SpillableColumnarBatch,
+      boundCondition: GpuTieredProject,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric): Iterator[ColumnarBatch] = {
+    val filteredBatch = withRetryNoSplit(input) { sb =>
+      boundCondition.retryables.foreach(_.checkpoint())
+      withResource(sb.getColumnarBatch()) { cb =>
+        withRestoreOnRetry(boundCondition.retryables) {
+          NvtxIdWithMetrics(NvtxRegistry.FILTER_BATCH, opTime) {
+            GpuFilter(cb, boundCondition)
+          }
+        }
+      }
+    }
+    numOutputRows += filteredBatch.numRows()
+    numOutputBatches += 1
+    Seq(filteredBatch).toIterator
   }
 
   private def filterAndCloseNoRetry(batch: ColumnarBatch,
