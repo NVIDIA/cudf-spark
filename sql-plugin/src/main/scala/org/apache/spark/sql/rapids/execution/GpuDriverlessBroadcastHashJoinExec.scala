@@ -25,7 +25,8 @@ import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.physical.{Distribution, UnspecifiedDistribution}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
-import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ReusedExchangeExec}
+import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, Exchange, ReusedExchangeExec}
+import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
@@ -83,6 +84,8 @@ case class GpuDriverlessBroadcastHashJoinExec(
     }
     // Both upstreams belong to this RDD graph. The scheduler can submit independent map
     // stages together; constructing this plan must not wait for the build map stage.
+    // A copy of the join can have a different streamed subtree from the planned join.
+    GpuDriverlessBroadcastHashJoinExec.prefetchStreamScan(streamedPlan)
     val stream = streamedPlan.executeColumnar()
     val schema = buildPlan.schema
     val output = buildPlan.output
@@ -106,6 +109,15 @@ case class GpuDriverlessBroadcastHashJoinExec(
 }
 
 object GpuDriverlessBroadcastHashJoinExec extends Logging {
+  // Follow only the narrow stream pipeline. Other joins and exchanges own their inputs.
+  @scala.annotation.tailrec
+  private def prefetchStreamScan(plan: SparkPlan): Unit = plan match {
+    case scan: GpuFileSourceScanExec => scan.prefetchForDriverlessJoin()
+    case _: Exchange => ()
+    case unary if unary.children.size == 1 => prefetchStreamScan(unary.children.head)
+    case _ => ()
+  }
+
   /** Preserve the standard path for unsupported environments and exchange wrappers. */
   def rewrite(plan: SparkPlan, conf: RapidsConf): SparkPlan = {
     if (!conf.isDriverlessBroadcastEnabled) {
@@ -162,8 +174,12 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
                   case GpuBuildRight => (join.left, gpuBuild)
                 }
                 logInfo(s"Driverless broadcast planned for join ${join.id}")
-                GpuDriverlessBroadcastHashJoinExec(join.leftKeys, join.rightKeys, join.joinType,
+                val driverless = GpuDriverlessBroadcastHashJoinExec(
+                  join.leftKeys, join.rightKeys, join.joinType,
                   join.buildSide, join.condition, left, right, exchange)
+                // Mark the scan before EXPLAIN or the SQL UI caches its metadata.
+                prefetchStreamScan(driverless.streamedPlan)
+                driverless
             }
         }
         if (!sawBroadcastJoin) {

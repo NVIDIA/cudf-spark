@@ -17,7 +17,7 @@
 package com.nvidia.spark.rapids
 
 import java.io.{FileNotFoundException, IOException}
-import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, ExecutionException, Executor, ExecutorCompletionService, Future, LinkedBlockingQueue}
+import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, Executor, ExecutorCompletionService, Future, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable.ArrayBuffer
@@ -47,6 +47,20 @@ import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
+
+  private def withMockTask(body: => Unit): Unit = {
+    val tc = new MockTaskContext(1L, 0)
+    TrampolineUtil.setTaskContext(tc)
+    try {
+      body
+    } finally {
+      try {
+        tc.markTaskComplete()
+      } finally {
+        TrampolineUtil.unsetTaskContext()
+      }
+    }
+  }
 
   test("coalescing async missing-file failure preserves the Hadoop file URI") {
     val path = new Path("file:///tmp/missing ORC.orc")
@@ -222,6 +236,58 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         }
         field("fcs").set(this, new ExecutorCompletionService[AsyncResult[BufferInfo]](
           executor, completed))
+      }
+    }
+  }
+
+  Seq(true, false).foreach { ordered =>
+    test(s"failed eager initialization releases an in-flight host result, ordered=$ordered") {
+      val files = Array("first", "second").map { name =>
+        PartitionedFileUtilsShim.newPartitionedFile(InternalRow.empty, s"file:///$name", 0, 1)
+      }
+      val ready = new CountDownLatch(1)
+      val publish = new CountDownLatch(1)
+      val released = new CountDownLatch(1)
+      val host = HostMemoryBuffer.allocate(1)
+      val buffer = SpillableHostBuffer(host, 1, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+      val result = new HostMemoryBuffersWithMetaDataBase {
+        override val partitionedFile: PartitionedFile = files.head
+        override val memBuffersAndSizes: Array[SingleHMBAndMeta] =
+          Array(SingleHMBAndMeta(Array(buffer), 1, 1, Seq.empty))
+        override val bytesRead: Long = 1
+      }
+      result.addReleaseResourceCallback(() => released.countDown())
+      val failure = new IOException("second reader failed")
+      withMockTask {
+        withResource(result) { _ =>
+          val reader = new MultiFileCloudPartitionReaderBase(
+              new Configuration(false), files, DefaultThreadPoolConf(2, false),
+              2, Array.empty, Map.empty, 1000, 1L << 20, keepReadsInOrder = ordered) {
+            override def getFileFormatShortName: String = "test"
+            override def readBatches(meta: BufferInfo): Iterator[ColumnarBatch] =
+              throw new IllegalStateException("unexpected decode")
+
+            override def getBatchRunner(ctx: TaskContext, file: PartitionedFile,
+                conf: Configuration, filters: Array[Filter]): AsyncRunner[BufferInfo] = {
+              if (file == files.last) {
+                require(ready.await(10, TimeUnit.SECONDS))
+                throw failure
+              }
+              AsyncRunner.newUnboundedTask(() => {
+                ready.countDown()
+                require(publish.await(10, TimeUnit.SECONDS))
+                result
+              })
+            }
+          }
+          try {
+            assert(intercept[IOException](reader.eagerPrefetchInit()) eq failure)
+          } finally {
+            publish.countDown()
+          }
+          assert(released.await(10, TimeUnit.SECONDS))
+          assert(host.getRefCount == 0)
+        }
       }
     }
   }
@@ -707,9 +773,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     GpuSemaphore.shutdown()
     GpuSemaphore.initialize(1)
     GpuDeviceManager.setRmmTaskInitEnabled(false)
-    val tc = new MockTaskContext(1L, 0)
-    TrampolineUtil.setTaskContext(tc)
-    try {
+    withMockTask {
       // Skip the first file in chunk 1: surviving rows in f2 and f3 must keep p=2 and p=3,
       // extraInfo must be refreshed from f2 before onChunkFilesUpdated, and the returned
       // extraInfo must flow through prepareForDecode and readBufferToTablesAndClose.
@@ -761,9 +825,6 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         assert(reader.allocatedBuffers.forall(_.getRefCount == 0))
       }
       assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
-    } finally {
-      GpuSemaphore.releaseIfNecessary(tc)
-      TrampolineUtil.unsetTaskContext()
     }
   }
 
@@ -806,9 +867,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
     GpuSemaphore.shutdown()
     GpuSemaphore.initialize(1)
     GpuDeviceManager.setRmmTaskInitEnabled(false)
-    val tc = new MockTaskContext(1L, 0)
-    TrampolineUtil.setTaskContext(tc)
-    try {
+    withMockTask {
       val handlesBefore = SpillFramework.stores.hostStore.numHandles
       withResource(new ParquetAugmentBridgeTestReader(
           new Configuration(false), blocks, valuesByBlock, Set(f1), partSchema)) { reader =>
@@ -827,9 +886,6 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         assert(reader.allocatedBuffers.forall(_.getRefCount == 0))
       }
       assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
-    } finally {
-      GpuSemaphore.releaseIfNecessary(tc)
-      TrampolineUtil.unsetTaskContext()
     }
   }
 }
