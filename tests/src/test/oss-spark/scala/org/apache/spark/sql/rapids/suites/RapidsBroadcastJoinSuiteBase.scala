@@ -16,14 +16,17 @@
 
 package org.apache.spark.sql.rapids.suites
 
-import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuBuildSide}
+import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, GpuBuildSide, GpuShuffledHashJoinExec,
+  GpuShuffledSizedHashJoinExec, VersionUtils}
 import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.config.Tests.IS_TESTING
 import org.apache.spark.sql.{Row, SparkSession}
-import org.apache.spark.sql.execution.joins.BroadcastJoinSuiteBase
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastJoinSuiteBase}
 import org.apache.spark.sql.functions.broadcast
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuInMemoryTableScanExec
@@ -107,8 +110,41 @@ trait RapidsBroadcastJoinSuiteBase extends BroadcastJoinSuiteBase with RapidsTes
     }
   }
 
+  // Spark 3.5.0 and 3.5.1 lack InMemoryTableScanLike (cudf-spark#10603).
+  // Enable the GPU cache read only outside AQE. Keep AQE active in the adaptive suite.
+  private def needsCacheWorkaround: Boolean =
+    VersionUtils.cmpSparkVersion(3, 5, 0) >= 0 && VersionUtils.cmpSparkVersion(3, 5, 2) < 0
+
+  private def withCachedJoinConf(threshold: String)(body: => Unit): Unit = {
+    withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> threshold) {
+      if (needsCacheWorkaround && !spark.sessionState.conf.adaptiveExecutionEnabled) {
+        withSQLConf("spark.rapids.sql.exec.InMemoryTableScanExec" -> "true")(body)
+      } else {
+        body
+      }
+    }
+  }
+
+  private def checkCachedJoin(plan: SparkPlan): Unit = {
+    if (needsCacheWorkaround && spark.sessionState.conf.adaptiveExecutionEnabled) {
+      val scans = collect(plan) { case scan: InMemoryTableScanExec => scan }
+      assert(scans.size === 1, s"Expected one adaptive cache scan:\n$plan")
+      val joins = collect(plan) {
+        case _: GpuShuffledHashJoinExec | _: GpuShuffledSizedHashJoinExec[_] => true
+      }
+      assert(joins.size === 1, s"Expected one GPU shuffled hash join:\n$plan")
+    } else {
+      val scans = collect(plan) { case scan: GpuInMemoryTableScanExec => scan }
+      assert(scans.size === 1, s"Expected one GPU cache scan:\n$plan")
+    }
+    val broadcasts = collect(plan) {
+      case _: BroadcastHashJoinExec | _: GpuBroadcastHashJoinExec => true
+    }
+    assert(broadcasts.isEmpty, s"Unexpected broadcast hash join:\n$plan")
+  }
+
   testRapids("SPARK-23214: cached data should not carry extra hint info") {
-    withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+    withCachedJoinConf("-1") {
       try {
         val df1 = Seq((1, "4"), (2, "2")).toDF("key", "value")
         val df2 = Seq((1, "1"), (2, "2")).toDF("key", "value")
@@ -118,19 +154,7 @@ trait RapidsBroadcastJoinSuiteBase extends BroadcastJoinSuiteBase with RapidsTes
 
         checkAnswer(joined, Seq(Row(1, "4", "1"), Row(2, "2", "2")))
 
-        val cachedScans = collect(joined.queryExecution.executedPlan) {
-          case scan: GpuInMemoryTableScanExec => scan
-        }
-        assert(cachedScans.size === 1,
-          s"Expected one GpuInMemoryTableScanExec in plan:\n" +
-            joined.queryExecution.executedPlan)
-
-        val broadcastJoins = collect(joined.queryExecution.executedPlan) {
-          case join: GpuBroadcastHashJoinExec => join
-        }
-        assert(broadcastJoins.isEmpty,
-          s"Did not expect GpuBroadcastHashJoinExec in plan:\n" +
-            joined.queryExecution.executedPlan)
+        checkCachedJoin(joined.queryExecution.executedPlan)
       } finally {
         spark.catalog.clearCache()
       }
@@ -138,7 +162,7 @@ trait RapidsBroadcastJoinSuiteBase extends BroadcastJoinSuiteBase with RapidsTes
   }
 
   testRapids("SPARK-37742: join planning shouldn't read invalid InMemoryRelation stats") {
-    withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10") {
+    withCachedJoinConf("10") {
       try {
         val df1 = Seq(1).toDF("key")
         val df2 = Seq((1, "1"), (2, "2")).toDF("key", "value")
@@ -149,19 +173,7 @@ trait RapidsBroadcastJoinSuiteBase extends BroadcastJoinSuiteBase with RapidsTes
 
         checkAnswer(joined, Seq(Row(1, "1")))
 
-        val cachedScans = collect(joined.queryExecution.executedPlan) {
-          case scan: GpuInMemoryTableScanExec => scan
-        }
-        assert(cachedScans.size === 1,
-          s"Expected one GpuInMemoryTableScanExec in plan:\n" +
-            joined.queryExecution.executedPlan)
-
-        val broadcastJoins = collect(joined.queryExecution.executedPlan) {
-          case join: GpuBroadcastHashJoinExec => join
-        }
-        assert(broadcastJoins.isEmpty,
-          s"Did not expect GpuBroadcastHashJoinExec in plan:\n" +
-            joined.queryExecution.executedPlan)
+        checkCachedJoin(joined.queryExecution.executedPlan)
       } finally {
         spark.catalog.clearCache()
       }

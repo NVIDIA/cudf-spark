@@ -34,7 +34,8 @@ class RapidsParametersSuite
     super.test(testName, testTags: _*) {
       val cpuExecs = testName match {
         // Spark uses a CPU JSON writer. Keep checking the parameterized GPU query and read.
-        case "named parameters in INSERT" | "positional parameters in INSERT" |
+        case "parameters in INSERT" | "named parameters in INSERT" |
+            "positional parameters in INSERT" |
             "legacy mode - named parameters in INSERT" |
             "legacy mode - positional parameters in INSERT" =>
           Seq("DataWritingCommandExec", "WriteFilesExec")

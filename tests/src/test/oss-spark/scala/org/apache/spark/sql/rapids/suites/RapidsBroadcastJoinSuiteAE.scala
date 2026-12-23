@@ -26,6 +26,10 @@ class RapidsBroadcastJoinSuiteAE
 
 object RapidsBroadcastJoinSuiteAE
     extends SuiteTestSettings[RapidsBroadcastJoinSuiteAE](strictGpuValidation = false) {
+  private val cachedJoin = ADJUST_UT(
+    "Check the GPU cache scan and absence of broadcast hash joins. Spark 3.5.0/1 requires " +
+      "a CPU cache scan under AQE, so the replacement also checks the GPU shuffled hash join.")
+
   suite
     .exclude("unsafe broadcast hash join updates peak execution memory",
       WONT_FIX_ISSUE(
@@ -39,9 +43,7 @@ object RapidsBroadcastJoinSuiteAE
     .exclude("SPARK-23192: broadcast hint should be retained after using the cached data",
       ADJUST_UT("Replaced by testRapids version that checks GpuBroadcastHashJoinExec."))
     .exclude("SPARK-23214: cached data should not carry extra hint info",
-      ADJUST_UT(
-        "Replaced by testRapids version that checks GpuInMemoryTableScanExec and no " +
-        "GpuBroadcastHashJoinExec."))
+      cachedJoin)
     .exclude("Shouldn't change broadcast join buildSide if user clearly specified",
       ADJUST_UT(
         "Replaced by testRapids version that checks GpuBroadcastHashJoinExec and supported " +
@@ -59,7 +61,5 @@ object RapidsBroadcastJoinSuiteAE
     .exclude("BroadcastHashJoinExec output partitioning size should be limited with a config",
       KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
     .exclude("SPARK-37742: join planning shouldn't read invalid InMemoryRelation stats",
-      ADJUST_UT(
-        "Replaced by testRapids version that checks GpuInMemoryTableScanExec and no " +
-        "GpuBroadcastHashJoinExec."))
+      cachedJoin)
 }
