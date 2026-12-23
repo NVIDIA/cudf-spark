@@ -79,28 +79,54 @@ def remote_repositories_option():
     return ",".join(repositories)
 
 
-def maven_get(group_id, artifact_id, version, classifier=None, dest=None):
+def append_elements(parent, elements):
+    for tag, text in elements:
+        if text:
+            ET.SubElement(parent, tag).text = text
+    return parent
+
+
+def maven_get(coordinates, dest=None):
+    """Resolve (group_id, artifact_id, version, classifier) tuples in one Maven run.
+
+    Each tuple gets its own dependency:get execution, so it resolves as a separate
+    dependency:get call would, but Maven starts once and checks the remote metadata of a
+    snapshot once instead of once per classifier.
+    """
+    # One string, so that the Maven cache warm-up test finds the pinned plugin goal.
+    plugin_group_id, plugin_artifact_id, plugin_version, goal = (
+        'org.apache.maven.plugins:maven-dependency-plugin:2.10:get'.split(':'))
+    pom = append_elements(ET.Element('project'), [
+        ('modelVersion', '4.0.0'), ('groupId', 'com.nvidia'),
+        ('artifactId', 'cudf-spark-dist-dependencies'), ('version', '1'),
+        ('packaging', 'pom')])
+    plugin = ET.SubElement(ET.SubElement(ET.SubElement(pom, 'build'), 'plugins'), 'plugin')
+    append_elements(plugin, [
+        ('groupId', plugin_group_id), ('artifactId', plugin_artifact_id),
+        ('version', plugin_version)])
+    # TODO destination is removed in 3.x, switch to the 'copy' goal.
+    append_elements(ET.SubElement(plugin, 'configuration'), [
+        ('packaging', 'jar'), ('transitive', 'false'),
+        ('remoteRepositories', remote_repositories_option()), ('destination', dest)])
+    executions = ET.SubElement(plugin, 'executions')
+    for index, (group_id, artifact_id, version, classifier) in enumerate(coordinates):
+        execution = append_elements(ET.SubElement(executions, 'execution'), [
+            ('id', 'get-%d' % index), ('phase', 'validate')])
+        ET.SubElement(ET.SubElement(execution, 'goals'), 'goal').text = goal
+        append_elements(ET.SubElement(execution, 'configuration'), [
+            ('groupId', group_id), ('artifactId', artifact_id), ('version', version),
+            ('classifier', classifier)])
+    pom_dir = os.path.join(project_build_dir, 'maven-get')
+    if not os.path.isdir(pom_dir):
+        os.makedirs(pom_dir)
+    pom_path = os.path.join(pom_dir, 'pom.xml')
+    ET.ElementTree(pom).write(pom_path, encoding='UTF-8')
+
     mvn_home = project.getProperty('maven.home')
     mvn_cmd = [os.path.join(mvn_home, 'bin', 'mvn')]
     mvn_cmd.extend(inherited_maven_options())
     mvn_cmd.extend([
-        'org.apache.maven.plugins:maven-dependency-plugin:2.10:get',
-        '-B',
-        '-DgroupId=%s' % group_id,
-        '-DartifactId=%s' % artifact_id,
-        '-Dversion=%s' % version,
-        '-Dpackaging=jar',
-        '-Dtransitive=false',
-        '-Dmaven.repo.local=%s' % maven_repository,
-    ])
-    repositories = remote_repositories_option()
-    if repositories:
-        mvn_cmd.append('-DremoteRepositories=%s' % repositories)
-    if classifier:
-        mvn_cmd.append('-Dclassifier=%s' % classifier)
-    if dest:
-        # TODO dest property is removed in 3.x, switch to the 'copy' goal.
-        mvn_cmd.append('-Ddest=%s' % dest)
+        '-B', '-f', pom_path, '-Dmaven.repo.local=%s' % maven_repository, 'validate'])
     shell_exec(mvn_cmd, project_build_dir)
 
 
@@ -139,21 +165,32 @@ def read_patterns(path):
         ]
 
 
+def module_artifact_id(art):
+    return '-'.join(['cudf-spark', art + '_' + scala_version])
+
+
 def artifact_file_name(art, classifier):
-    art_id = '-'.join(['cudf-spark', art + '_' + scala_version])
-    return '-'.join([art_id, project_version, classifier]) + '.jar'
+    return '-'.join([module_artifact_id(art), project_version, classifier]) + '.jar'
 
 
-def ensure_artifact(art, classifier):
-    build_dir = os.sep.join([project_basedir, art, 'target', classifier])
-    art_jar = artifact_file_name(art, classifier)
-    art_jar_path = os.sep.join([build_dir, art_jar])
-    if os.path.isfile(art_jar_path):
-        shutil.copy(art_jar_path, deps_dir)
-    else:
-        art_id = '-'.join(['cudf-spark', art + '_' + scala_version])
-        maven_get('com.nvidia', art_id, project_version, classifier, deps_dir)
-    return os.sep.join([deps_dir, art_jar])
+def stage_artifacts(arts, classifiers):
+    """Copy module jars to deps_dir from their build directories, or else from Maven."""
+    unbuilt = []
+    for classifier in classifiers:
+        for art in arts:
+            art_jar_path = os.sep.join([
+                project_basedir, art, 'target', classifier, artifact_file_name(art, classifier)])
+            if os.path.isfile(art_jar_path):
+                shutil.copy(art_jar_path, deps_dir)
+            else:
+                unbuilt.append(
+                    ('com.nvidia', module_artifact_id(art), project_version, classifier))
+    if unbuilt:
+        maven_get(unbuilt, deps_dir)
+
+
+def staged_artifact(art, classifier):
+    return os.sep.join([deps_dir, artifact_file_name(art, classifier)])
 
 
 def ensure_external_artifact(group_id, artifact_id, version):
@@ -161,7 +198,7 @@ def ensure_external_artifact(group_id, artifact_id, version):
         [maven_repository] + group_id.split(".") + [
             artifact_id, version, "%s-%s.jar" % (artifact_id, version)]))
     if not os.path.isfile(artifact_path):
-        maven_get(group_id, artifact_id, version)
+        maven_get([(group_id, artifact_id, version, None)])
     if not os.path.isfile(artifact_path):
         raise Exception("resolved artifact is missing: %s" % artifact_path)
     return artifact_path
@@ -179,7 +216,7 @@ def ensure_system_artifact(path):
 def root_safe_module_class_members(classifier):
     members = set()
     for module in root_safe_modules:
-        module_jar_path = ensure_artifact(module, classifier)
+        module_jar_path = staged_artifact(module, classifier)
         with zipfile.ZipFile(module_jar_path, 'r') as zip_handle:
             members.update([
                 name for name in zip_handle.namelist()
@@ -225,6 +262,10 @@ with open(os.sep.join([dist_dir, 'unshimmed-from-each-spark3xx.txt']), 'r') as f
     from_each = f.read().splitlines()
 root_safe_modules = read_patterns(os.sep.join([dist_dir, 'root-safe-module-classes.txt']))
 from_single_shim_or_each = from_single_shim + from_each
+staged_arts = list(artifacts)
+if not project.getProperty('should.build.conventional.jar'):
+    staged_arts += root_safe_modules
+stage_artifacts(staged_arts, ['spark' + bv for bv in buildver_list])
 iceberg_audit_runtimes = {}
 # Classifiers are processed newest-first. Let older classifiers contribute
 # conditional root-safe classes that are absent from newer classifiers, without
@@ -234,7 +275,7 @@ promoted_root_safe_members = set()
 for bv in buildver_list:
     classifier = 'spark' + bv
     for art in artifacts:
-        art_jar_path = ensure_artifact(art, classifier)
+        art_jar_path = staged_artifact(art, classifier)
 
         with zipfile.ZipFile(art_jar_path, 'r') as zip_handle:
             if art == 'aggregator':

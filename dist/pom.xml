@@ -331,6 +331,22 @@
                         </configuration>
                     </execution>
                     <execution>
+                        <id>test-package-parallel-worlds</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target>
+                                <java classname="org.python.util.jython"
+                                      classpathref="maven.plugin.classpath"
+                                      fork="true" failonerror="true"
+                                      dir="${spark.rapids.source.basedir}">
+                                    <arg value="-B"/>
+                                    <arg value="${spark.rapids.source.basedir}/${rapids.module}/scripts/tests/test_package_parallel_worlds_maven.py"/>
+                                </java>
+                            </target>
+                        </configuration>
+                    </execution>
+                    <execution>
                         <phase>generate-resources</phase>
                         <goals>
                             <goal>run</goal>
