@@ -150,11 +150,15 @@ case class ShuffleReclaimRequest(shuffleId: Int, watermark: Long)
 case class RapidsShuffleReclaimPollMsg(executorId: String)
 
 /**
- * Driver response with the shuffles the polling executor has not reclaimed yet.
+ * Driver response with the shuffles the polling executor has not reclaimed yet, and the GPU
+ * broadcasts it has not been told about since Spark's ContextCleaner cleaned them.
  *
  * @param requests the shuffles to reclaim, each with its watermark
+ * @param broadcastIds the ids of the cleaned GPU broadcasts, whose values no plan reads again
  */
-case class RapidsShuffleReclaimResponseMsg(requests: Array[ShuffleReclaimRequest])
+case class RapidsShuffleReclaimResponseMsg(
+    requests: Array[ShuffleReclaimRequest],
+    broadcastIds: Array[Long] = Array.emptyLongArray)
 
 /**
  * Executor reports the results of its reclaims.

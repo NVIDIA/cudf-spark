@@ -173,6 +173,9 @@ private class Log4j2Capturer(
   
   private val appenderClass = Class.forName(
     "org.apache.logging.log4j.core.Appender")
+
+  // A logger config keeps one appender per name, so a capture inside another needs its own.
+  private val appenderName = s"TestCaptureAppender-${System.identityHashCode(this)}"
   
   private val appender = Proxy.newProxyInstance(
     getClass.getClassLoader,
@@ -190,7 +193,7 @@ private class Log4j2Capturer(
             val formattedMsg = getFormattedMessageMethod.invoke(message).toString
             logMessages.synchronized { logMessages += formattedMsg }
             null
-          case "getName" => "TestCaptureAppender"
+          case "getName" => appenderName
           case "isStarted" => JBoolean.TRUE
           case "isStopped" => JBoolean.FALSE
           case "getLayout" => null
@@ -243,7 +246,7 @@ private class Log4j2Capturer(
       val loggerConfig = getLoggerConfigMethod.invoke(config, name)
       val removeAppenderMethod = loggerConfig.getClass.getMethod(
         "removeAppender", classOf[String])
-      removeAppenderMethod.invoke(loggerConfig, "TestCaptureAppender")
+      removeAppenderMethod.invoke(loggerConfig, appenderName)
     }
     
     origLevels.foreach { case (loggerConfig, origLevel) =>

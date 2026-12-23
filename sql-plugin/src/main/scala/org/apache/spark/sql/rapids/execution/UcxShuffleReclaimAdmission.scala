@@ -34,6 +34,9 @@ private[execution] object UcxShuffleReclaimAdmission extends Logging {
    * reproduces its output. Call it once the dependency is built: registerShuffle and the
    * dependency's initializer both write checksumFallback, and admission must read the value that
    * the writers read.
+   *
+   * Only GpuShuffleExchangeExecBase calls it, so a shuffle that another exchange builds, such as
+   * Delta Lake's optimized write, waits for Spark's cleanup.
    */
   def admit(exchange: SparkPlan, dependency: ShuffleDependency[_, _, _]): Unit = {
     if (GpuShuffleRegistry.get != null &&

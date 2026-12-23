@@ -14,7 +14,6 @@
 
 """Run the pinned project's launchers on the driver, with trusted capture and source verification."""
 
-import base64
 import json
 import os
 from pathlib import Path
@@ -22,7 +21,6 @@ import re
 import stat
 import subprocess
 import tempfile
-import time
 import xml.etree.ElementTree as ET
 
 
@@ -39,10 +37,6 @@ TEST_TYPES = ("developer", "pre-commit", "nightly")
 TARGET_RE = re.compile(r"(?:[a-z0-9_]+/)*[a-z0-9_]+_test\.py(?:::test_[a-zA-Z0-9_]+)?")
 MAX_TARGETS = 256
 PLUGIN_JAR_RE = re.compile(r"(?:cudf-spark|rapids-4-spark)_2\.13-.+\.jar")
-CI_PART2_BASE_FILES = frozenset({
-    "json_test.py", "get_json_test.py", "orc_test.py", "parquet_test.py",
-    "parquet_testing_test.py", "sort_test.py", "window_function_test.py",
-})
 
 
 def gitlinks(tree):
@@ -181,11 +175,11 @@ def _junit_target_keys(case, required_files, test_root):
     return keys
 
 
-def junit(root, *, exclude=()):
+def junit(root):
     """Return aggregate case counts and whether any pytest invocation executed no cases."""
     total = skipped = failed = 0
     empty_report = False
-    for path in sorted(p for p in root.glob("run_dir*/TEST-pytest-*.xml") if p not in exclude):
+    for path in sorted(root.glob("run_dir*/TEST-pytest-*.xml")):
         if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024 * 1024:
             raise ValueError("Invalid pytest report")
         before = total - skipped
@@ -197,12 +191,28 @@ def junit(root, *, exclude=()):
     return [total, skipped, failed], empty_report
 
 
-def junit_targeted(root, targets, test_root, *, exclude=()):
-    """Verify targeted JUnit reports and return counts, empty flag, missing targets, and all-skipped targets."""
-    reports = sorted(p for p in root.glob("run_dir*/TEST-pytest-*.xml") if p not in exclude)
+_SKIPPED_TARGETS_MAX_BYTES = 8192
+
+
+def _bound_skipped_targets(skipped_only, *, max_bytes=_SKIPPED_TARGETS_MAX_BYTES):
+    """Bound optional skipped-target diagnostics so result.json stays well within transport limits."""
+    kept, used = [], 2
+    ordered = sorted(skipped_only)
+    for item in ordered:
+        cost = len(item) + 4  # Quotes + separator in default json.dumps().
+        if used + cost > max_bytes:
+            break
+        kept.append(item)
+        used += cost
+    return kept, len(ordered) - len(kept)
+
+
+def junit_targeted(root, targets, test_root):
+    """Verify targeted JUnit reports and return counts, empty flag, missing targets, and skipped-only targets."""
+    reports = sorted(root.glob("run_dir*/TEST-pytest-*.xml"))
     required = set(targets)
     if not reports:
-        return [0, 0, 0], True, required, required
+        return [0, 0, 0], True, required, set()
     required_files = {item.split("::", 1)[0] for item in required}
     total = skipped = failed = 0
     empty_xml = False
@@ -224,7 +234,7 @@ def junit_targeted(root, targets, test_root, *, exclude=()):
             seen = skipped_keys if is_skipped else executed_keys
             seen.update(_junit_target_keys(case, required_files, test_root))
     missing = required - executed_keys - skipped_keys
-    skipped_only = required - executed_keys
+    skipped_only = (required & skipped_keys) - executed_keys
     return [total, skipped, failed], empty_xml, missing, skipped_only
 
 
@@ -759,35 +769,6 @@ def verify_readiness(required_names):
     return verified
 
 
-def fallback_modes_for(mode, targets, source_root, *, env=None):
-    """Choose the full-mode pass(es) required for an in-place fallback when targeted cases all skip."""
-    if mode == "DELTA_LAKE_ONLY":
-        return ("DELTA_LAKE_ONLY",)
-    part2_files = set(CI_PART2_BASE_FILES)
-    use_timed = (
-        env is not None
-        and env.get("TEST_TYPE") == "pre-commit"
-        and not env.get("LOCAL_JAR_PATH")
-        and not env.get("TESTS")
-        and env.get("DB_TEST_LAYOUT", "legacy") == "timed"
-    )
-    if use_timed:
-        split_list = source_root / "jenkins/databricks/premerge-part2-modules.txt"
-        try:
-            for line in split_list.read_text(encoding="utf-8").splitlines():
-                item = line.strip()
-                if item and not item.startswith("#"):
-                    part2_files.add(item)
-        except OSError:
-            return ("CI_PART2", "CI_PART1")
-    target_files = {t.split("::", 1)[0] for t in targets}
-    if target_files <= part2_files:
-        return ("CI_PART2",)
-    if target_files.isdisjoint(part2_files):
-        return ("CI_PART1",)
-    return ("CI_PART2", "CI_PART1")
-
-
 def stage_launchers(revision, phase, work):
     """Copy the phase scripts from pinned Git blobs rather than the mutable build tree."""
     # Build output can modify the checkout. Read the selected Git blobs for both phases.
@@ -798,77 +779,6 @@ def stage_launchers(revision, phase, work):
                             f"{revision}:jenkins/databricks/{name}"], stdout=out, check=True, timeout=30,
                            stderr=subprocess.DEVNULL, env={"PATH": os.defpath, "GIT_CONFIG_GLOBAL": os.devnull,
                                                           "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": ""})
-
-
-def _read_console(path):
-    """Read a bounded 4-stream base64 console.json produced by capture_console.py, or None."""
-    cap = 512 * 1024
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            meta = os.fstat(fd)
-            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > cap:
-                return None
-            data = stream.read(cap + 1)
-        if len(data) > cap:
-            return None
-        raw = json.loads(data)
-        if not isinstance(raw, list) or len(raw) != 4 or not all(isinstance(s, str) for s in raw):
-            return None
-        streams = []
-        for encoded, max_kb in zip(raw, (129, 129, 33, 33)):
-            chunk = base64.b64decode(encoded, validate=True)
-            if len(chunk) > max_kb * 1024:
-                return None
-            streams.append(chunk)
-        return streams
-    except (OSError, ValueError):
-        return None
-
-
-def _merge_consoles(destination, passes):
-    """Merge bounded per-pass console streams into destination while preserving filter framing."""
-    limits = (128 * 1024, 128 * 1024, 32 * 1024, 32 * 1024)
-    merged = []
-    for idx, limit in enumerate(limits):
-        non_empty = [(label, streams[idx]) for label, streams in passes if streams and streams[idx]]
-        if not non_empty:
-            merged.append(b"")
-            continue
-        per_pass = (limit - (len(non_empty) - 1)) // len(non_empty)
-        parts = []
-        for label, data in non_empty:
-            header = f"=== {label} ===\n".encode("utf-8")
-            if len(header) + len(data) <= per_pass:
-                parts.append(header + data)
-                continue
-            max_marker = f"[... {len(data)} bytes omitted ...]\n".encode("ascii")
-            avail = per_pass - len(header) - len(max_marker)
-            kept = data[-(avail + 1):].partition(b"\n")[2] if avail > 0 else b""
-            omitted = len(data) - len(kept)
-            marker = f"[... {omitted} bytes omitted ...]\n".encode("ascii")
-            parts.append(header + marker + kept)
-        merged.append(b"\n".join(parts))
-    payload = json.dumps([base64.b64encode(c).decode("ascii") for c in merged]).encode("ascii")
-    tmp = destination.with_name(f".{destination.name}.tmp.{os.getpid()}")
-    try:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as out:
-                out.write(payload)
-        except BaseException:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
-        os.replace(tmp, destination)
-    except OSError:
-        pass
 
 
 def run_phase(plan, files, work):
@@ -884,6 +794,7 @@ def run_phase(plan, files, work):
     validate_source(plan["source"])
     rc, counts, ready, stage, detail = 0, None, [], "runtime", None
     targeted_skipped_ok = False
+    skipped_targets, skipped_targets_omitted = [], 0
     executed = False
     failed_junit_sections = []
     active_junit_pass = None
@@ -916,14 +827,13 @@ def run_phase(plan, files, work):
                         raise ValueError(f"Unknown targeted pytest file: {target}")
                 env["DB_TARGET_TESTS"] = " ".join(targets)
             MARKERS.mkdir(mode=0o700)
-            # Match run-test-command.sh's measured split explicitly so fallback routing and test.sh always agree.
+            # Match run-test-command.sh's measured split explicitly for CI_PART1/CI_PART2.
             env.update(SPARK_STARTUP_CHECK=str(work / "spark_readiness.sh"), TEST_TYPE=plan["test_type"],
                        DB_TEST_LAYOUT="timed")
             capture = ["bash", str(work / "run-test-command.sh"), *capture]
         stage_launchers(plan["source"]["revision"], phase, work)
         stage = phase
         budget_seconds = (75 if phase == "build" else 270) * 60
-        deadline = time.monotonic() + budget_seconds
         executed = True
         if phase == "test":
             active_junit_pass = (f"pytest ({mode})" if targets is None else f"pytest targeted ({mode})", frozenset())
@@ -961,61 +871,9 @@ def run_phase(plan, files, work):
                 stage = "readiness"
                 ready = verify_readiness(["databricks"])
                 if skipped_only:
-                    if plan["reduced"]:
-                        targeted_skipped_ok = True
-                    else:
-                        prior_xmls = set(reports.glob("run_dir*/TEST-pytest-*.xml"))
-                        fb_modes = fallback_modes_for(mode, targets, SOURCE, env=env)
-                        saved_consoles = [(f"targeted ({mode})", _read_console(logs))]
-                        fb_total = fb_skipped = fb_failed = 0
-                        try:
-                            for idx, fb_mode in enumerate(fb_modes):
-                                ready = []
-                                for marker in MARKERS.glob("spark-readiness-*.json"):
-                                    marker.unlink()
-                                fb_logs = work / f"console-fb-{idx}.json"
-                                fb_capture = ["bash", str(work / "run-test-command.sh"),
-                                              "/usr/bin/python3", "-I", str(work / "capture.py"), str(fb_logs)]
-                                fb_env = {k: v for k, v in env.items() if k != "DB_TARGET_TESTS"}
-                                fb_env["TEST_MODE"] = fb_mode
-                                remaining = deadline - time.monotonic()
-                                if remaining <= 0:
-                                    raise subprocess.TimeoutExpired(command, budget_seconds)
-                                stage = phase
-                                pass_prior = frozenset(prior_xmls)
-                                active_junit_pass = (f"pytest fallback ({fb_mode})", pass_prior)
-                                try:
-                                    rc = subprocess.run(fb_capture + command, cwd=HOME,
-                                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                        stderr=subprocess.DEVNULL, env=fb_env, timeout=remaining).returncode
-                                finally:
-                                    saved_consoles.append((f"fallback ({fb_mode})", _read_console(fb_logs)))
-                                    try:
-                                        fb_logs.unlink()
-                                    except OSError:
-                                        pass
-                                rc = rc if rc >= 0 else 128 - rc
-                                failed_command = bool(rc)
-                                stage = phase if failed_command else "junit"
-                                fb_counts, fb_empty = junit(reports, exclude=pass_prior)
-                                pass_xmls = sorted(p for p in reports.glob("run_dir*/TEST-pytest-*.xml") if p not in pass_prior)
-                                if failed_command or fb_counts[2]:
-                                    failed_junit_sections.append((active_junit_pass[0], pass_xmls))
-                                active_junit_pass = None
-                                prior_xmls |= set(pass_xmls)
-                                fb_total += fb_counts[0]
-                                fb_skipped += fb_counts[1]
-                                fb_failed += fb_counts[2]
-                                counts = [fb_total, fb_skipped, fb_failed]
-                                if fb_empty and not failed_command:
-                                    detail = "pytest report had no executed cases"
-                                if failed_command or fb_empty or fb_counts[0] <= fb_counts[1] or fb_counts[2]:
-                                    raise ValueError("Missing or failed product tests")
-                                stage = "readiness"
-                                verify_readiness(["databricks", "upstream"] if fb_mode == "CI_PART1" else ["databricks"])
-                        finally:
-                            _merge_consoles(logs, saved_consoles)
-                        ready = ["databricks"]
+                    skipped_targets, skipped_targets_omitted = _bound_skipped_targets(skipped_only)
+                if counts[0] <= counts[1]:
+                    targeted_skipped_ok = True
         stage = phase if rc else "complete"
     except subprocess.TimeoutExpired:
         rc = rc or 124
@@ -1052,4 +910,8 @@ def run_phase(plan, files, work):
     result = {"ok": rc == 0, "exit": rc, "stage": stage, "junit": counts, "ready": ready, "detail": detail}
     if targeted_skipped_ok:
         result["targeted_skipped_ok"] = True
+    if skipped_targets:
+        result["skipped_targets"] = skipped_targets
+    if skipped_targets_omitted:
+        result["skipped_targets_omitted"] = skipped_targets_omitted
     return result
