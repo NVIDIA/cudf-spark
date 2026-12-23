@@ -18,7 +18,7 @@ package org.apache.spark.sql.rapids.execution
 import java.util.concurrent.{Callable, CountDownLatch, ExecutionException, Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
-import com.nvidia.spark.rapids.{RapidsConf, SpillableColumnarBatch}
+import com.nvidia.spark.rapids.{JustRowsColumnarBatch, RapidsConf, SpillableColumnarBatch}
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.TaskKilledException
@@ -82,6 +82,51 @@ class ExecutorBroadcastCacheSuite extends AnyFunSuite {
     }
     assert(!env.isBroadcastCacheInitialized)
     intercept[IllegalArgumentException] { env.broadcastCache }
+  }
+
+  test("concurrent shutdown waits for detached broadcast builds before device teardown") {
+    val env = new GpuShuffleEnv(new RapidsConf(Map.empty[String, String]))
+    val disposing = new CountDownLatch(1)
+    val finish = new CountDownLatch(1)
+    val secondStarted = new CountDownLatch(1)
+    val teardown = new CountDownLatch(1)
+    val releases = new AtomicInteger(0)
+    val build = new JustRowsColumnarBatch(1) {
+      override def close(): Unit = {
+        disposing.countDown()
+        assert(finish.await(10, TimeUnit.SECONDS))
+        releases.incrementAndGet()
+      }
+    }
+    env.broadcastCache.getOrBuild[Unit](1, () => build, noAction, noAction)(_ => (), _ => ())
+    val pool = Executors.newFixedThreadPool(2)
+    try {
+      val first = pool.submit(new Callable[Unit] {
+        override def call(): Unit = env.closeBroadcastCacheAndThen {
+          // A cleanup callback must not prevent the other callback from running.
+          assert(teardown.await(5, TimeUnit.SECONDS))
+        }
+      })
+      assert(disposing.await(5, TimeUnit.SECONDS))
+      val second = pool.submit(new Callable[Unit] {
+        override def call(): Unit = {
+          secondStarted.countDown()
+          env.closeBroadcastCacheAndThen {
+            teardown.countDown()
+            assert(releases.get() == 1)
+          }
+        }
+      })
+      assert(secondStarted.await(5, TimeUnit.SECONDS))
+      assert(!teardown.await(1, TimeUnit.SECONDS), "device teardown raced build disposal")
+      finish.countDown()
+      first.get(10, TimeUnit.SECONDS)
+      second.get(10, TimeUnit.SECONDS)
+      assert(releases.get() == 1)
+    } finally {
+      finish.countDown()
+      pool.shutdownNow()
+    }
   }
 
   test("cleanup without a cached build retains no state and allows a later build") {
