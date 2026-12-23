@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"none"}
+{"spark":["420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
@@ -25,10 +25,14 @@ import org.apache.spark.sql.OptimizeExpandQuerySuite
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
+import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, SharedSuite, SuiteTestSettings}
 
 class RapidsOptimizeExpandQuerySuite
-  extends OptimizeExpandQuerySuite with RapidsSQLTestsTrait with AdaptiveSparkPlanHelper {
+    extends OptimizeExpandQuerySuite
+    with RapidsSQLTestsTrait
+    with AdaptiveSparkPlanHelper
+    with SharedSuite {
+  override protected def suiteSettings = RapidsOptimizeExpandQuerySuite
 
   testRapids("pre-aggregation executes on GPU below Expand") {
     // Use the original pure count-distinct query and fixture, with an optimization-off control.
@@ -70,3 +74,6 @@ class RapidsOptimizeExpandQuerySuite
     }
   }
 }
+
+object RapidsOptimizeExpandQuerySuite
+    extends SuiteTestSettings[RapidsOptimizeExpandQuerySuite](strictGpuValidation = true)
