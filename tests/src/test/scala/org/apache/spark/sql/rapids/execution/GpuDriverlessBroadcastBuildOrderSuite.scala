@@ -31,6 +31,7 @@ import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.exchange.ENSURE_REQUIREMENTS
 import org.apache.spark.sql.functions.{broadcast, col}
@@ -193,7 +194,7 @@ class GpuDriverlessBroadcastBuildOrderSuite extends AnyFunSuite with BeforeAndAf
     }
   }
 
-  test("streamed Parquet left outer join matches CPU for nulls and duplicate keys") {
+  test("streamed Parquet joins match CPU for nulls and duplicate keys") {
     start()
     spark.conf.set(RapidsConf.READER_MULTITHREADED_READ_KEEP_ORDER.key, "false")
     val dir = Utils.createTempDir()
@@ -201,24 +202,45 @@ class GpuDriverlessBroadcastBuildOrderSuite extends AnyFunSuite with BeforeAndAf
       val path = dir.getCanonicalPath + "/probe"
       spark.range(0, 12, 1, 2)
         .selectExpr("id AS pv", "IF(id = 0, NULL, id % 4) AS pk").write.parquet(path)
-      def query(session: SparkSession): DataFrame = {
+      def query(session: SparkSession, kind: String): DataFrame = {
         val probe = session.read.parquet(path).filter("pv < 10").select("pk", "pv")
         val build = session.range(0, 6, 1, 1).selectExpr("id % 3 AS bk", "id AS bv")
-        probe.join(broadcast(build), col("pk") === col("bk"), "left_outer")
+        if (kind == "existence") {
+          probe.createOrReplaceTempView("probe")
+          build.createOrReplaceTempView("build")
+          // The disjunction keeps EXISTS from reducing to a semi join.
+          session.sql("""SELECT pk, pv FROM probe
+            |WHERE pv = 0 OR EXISTS (
+            |  SELECT /*+ BROADCAST(build) */ 1 FROM build WHERE bk = pk)""".stripMargin)
+        } else {
+          probe.join(broadcast(build), col("pk") === col("bk"), kind)
+        }
       }
       val cpu = spark.newSession()
       cpu.conf.set(RapidsConf.SQL_ENABLED.key, "false")
-      val reference = query(cpu)
-      assert(reference.queryExecution.executedPlan.collect {
-        case gpu: GpuExec => gpu
-      }.isEmpty)
-      val expected = reference.collect().sortBy(_.toString)
-      val gpu = query(spark)
-      val join = driverless(gpu)
-      assert(gpu.collect().sortBy(_.toString).sameElements(expected))
-      val scan = join.left.collectFirst { case s: GpuFileSourceScanExec => s }.get
-      assert(scan.metrics("numPartedFiles").value > 0)
-      assert(gpu.limit(1).collect().length == 1)
+      for (kind <- Seq("left_outer", "left_semi", "left_anti", "existence")) {
+        withClue(kind) {
+          val reference = query(cpu, kind)
+          assert(reference.queryExecution.executedPlan.collect {
+            case gpu: GpuExec => gpu
+          }.isEmpty)
+          val expected = reference.collect().sortBy(_.toString)
+          val gpu = query(spark, kind)
+          val join = driverless(gpu)
+          kind match {
+            case "left_outer" => assert(join.joinType == LeftOuter)
+            case "left_semi" => assert(join.joinType == LeftSemi)
+            case "left_anti" => assert(join.joinType == LeftAnti)
+            case "existence" => assert(join.joinType.isInstanceOf[ExistenceJoin])
+          }
+          assert(gpu.collect().sortBy(_.toString).sameElements(expected))
+          val scan = join.left.collectFirst { case s: GpuFileSourceScanExec => s }.get
+          assert(scan.metrics("numPartedFiles").value > 0)
+          if (kind == "left_outer") {
+            assert(gpu.limit(1).collect().length == 1)
+          }
+        }
+      }
     } finally {
       Utils.deleteRecursively(dir)
     }

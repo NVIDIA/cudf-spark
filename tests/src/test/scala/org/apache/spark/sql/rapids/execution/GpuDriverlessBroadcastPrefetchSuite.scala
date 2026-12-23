@@ -25,15 +25,23 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.io.async.AsyncRunner
 import com.nvidia.spark.rapids.shims.{GpuDataSourceRDD, PartitionedFileUtilsShim}
 import org.apache.hadoop.conf.Configuration
+import org.mockito.Mockito.when
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.{SparkContext, TaskContext}
+import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.plans.physical.IdentityBroadcastMode
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
-import org.apache.spark.sql.execution.datasources.PartitionedFile
+import org.apache.spark.sql.execution.datasources.{FileIndex, FilePartition, HadoopFsRelation, PartitionedFile}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS}
+import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.sources.Filter
+import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuDriverlessBroadcastPrefetchSuite extends AnyFunSuite with MockitoSugar {
@@ -187,6 +195,53 @@ class GpuDriverlessBroadcastPrefetchSuite extends AnyFunSuite with MockitoSugar 
       assert(error.getMessage.contains("missing.parquet"))
     }
     assert(released == 1)
+  }
+
+  test("prefetch stops at a stream shuffle and excludes coalescing readers") {
+    assume(!ShimLoader.getShimVersion.isInstanceOf[DatabricksShimVersion],
+      "Databricks plans no driverless broadcast")
+    val session = SparkSession.builder().master("local[1]").appName(getClass.getSimpleName)
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.adaptive.enabled", "false")
+      .config("spark.shuffle.manager", ShimLoader.getRapidsShuffleManagerClass)
+      .config(RapidsConf.SHUFFLE_MANAGER_MODE.key, "UCX")
+      .config(RowBasedShuffleChecksumConf.ChecksumEnabledKey, "false")
+      .config(RowBasedShuffleChecksumConf.ChecksumMismatchFullRetryKey, "false")
+      .getOrCreate()
+    withResource(session) { spark =>
+      val key = AttributeReference("key", LongType)()
+      val schema = new StructType().add("key", LongType)
+      val index = mock[FileIndex]
+      when(index.rootPaths).thenReturn(Seq.empty)
+      val relation = HadoopFsRelation(index, new StructType(), schema, None,
+        new GpuReadParquetFileFormat, Map.empty)(spark)
+      val file = PartitionedFileUtilsShim.newPartitionedFile(
+        InternalRow.empty, "file:///probe.parquet", 0, 1)
+      val build = GpuRangeExec(0, 2, 1, 1, Seq(key.newInstance()), 1024)
+      val cpu = BroadcastExchangeExec(IdentityBroadcastMode, build)
+      for (reader <- Seq("MULTITHREADED", "COALESCING"); shuffle <- Seq(false, true)) {
+        val conf = new RapidsConf(Map(
+          RapidsConf.DRIVERLESS_BROADCAST_ENABLED.key -> "true",
+          RapidsConf.SHUFFLE_MANAGER_MODE.key -> "UCX",
+          RapidsConf.HASH_TABLE_REUSE.key -> "false",
+          RapidsConf.PARQUET_READER_TYPE.key -> reader,
+          RapidsConf.MULTITHREAD_READ_MEMORY_LIMIT_ENABLED.key -> "false"))
+        val scan = GpuFileSourceScanExec(relation, Seq(key), schema, Nil, None, None,
+          Nil, None)(conf)
+        val stream = if (shuffle) {
+          GpuShuffleExchangeExec(GpuSinglePartitioning, scan,
+            ENSURE_REQUIREMENTS)(GpuSinglePartitioning)
+        } else scan
+        val join = DriverlessBroadcastTestShim.join(stream,
+          GpuBroadcastExchangeExec(IdentityBroadcastMode, build)(cpu))
+        val rewritten = GpuDriverlessBroadcastHashJoinExec.rewrite(join, conf)
+        assert(rewritten.isInstanceOf[GpuDriverlessBroadcastHashJoinExec])
+        // The plan marks the scan. The factory decides per partition whether it can open early.
+        assert(scan.metadata("Eager_IO_Prefetch") == (!shuffle).toString)
+        val factory = scan.readerFactory.asInstanceOf[MultiFilePartitionReaderFactoryBase]
+        assert(factory.canPrefetch(FilePartition(0, Array(file))) == (reader == "MULTITHREADED"))
+      }
+    }
   }
 
   test("ineligible and unmarked inputs stay lazy") {
