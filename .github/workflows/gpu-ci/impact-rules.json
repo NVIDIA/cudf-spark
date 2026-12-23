@@ -110,7 +110,9 @@
     "shared_suite_roots": ["tests/src/test/oss-spark/scala/"],
     "scala_suite_mixins": [
       "RapidsTestsTrait",
-      "RapidsSQLTestsTrait"
+      "RapidsSQLTestsTrait",
+      "RapidsSQLTestsBaseTrait",
+      "SharedSuite"
     ]
   },
   "it_special_phases": {

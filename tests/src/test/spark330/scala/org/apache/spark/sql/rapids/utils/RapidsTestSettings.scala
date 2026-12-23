@@ -70,32 +70,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsV1WriteFallbackSuite]
   enableSuite[RapidsGlobalTempViewSuite]
   enableSuite[RapidsDataFrameJoinSuite]
-  enableSuite[RapidsBroadcastJoinSuite]
-    .exclude("unsafe broadcast hash join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
-    .exclude("unsafe broadcast hash outer join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
-    .exclude("unsafe broadcast left semi join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
-    .exclude("SPARK-23192: broadcast hint should be retained after using the cached data", ADJUST_UT("Replaced by testRapids version that checks GpuBroadcastHashJoinExec."))
-    .exclude("SPARK-23214: cached data should not carry extra hint info", ADJUST_UT("Replaced by testRapids version that checks GpuInMemoryTableScanExec and no GpuBroadcastHashJoinExec."))
-    .exclude("Shouldn't change broadcast join buildSide if user clearly specified", ADJUST_UT("Replaced by testRapids version that checks GpuBroadcastHashJoinExec and supported GpuBroadcastNestedLoopJoinExec build-side choices."))
-    .exclude("Shouldn't bias towards build right if user didn't specify", ADJUST_UT("Replaced by testRapids version that checks no-hint GpuBroadcastHashJoinExec and supported GpuBroadcastNestedLoopJoinExec build-side choices."))
-    .exclude("broadcast join where streamed side's output partitioning is HashPartitioning", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
-    .exclude("broadcast join where streamed side's output partitioning is PartitioningCollection", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
-    .exclude("BroadcastHashJoinExec output partitioning scenarios for inner join", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
-    .exclude("BroadcastHashJoinExec output partitioning size should be limited with a config", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
-    .exclude("SPARK-37742: join planning shouldn't read invalid InMemoryRelation stats", ADJUST_UT("Replaced by testRapids version that checks GpuInMemoryTableScanExec and no GpuBroadcastHashJoinExec."))
-  enableSuite[RapidsBroadcastJoinSuiteAE]
-    .exclude("unsafe broadcast hash join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
-    .exclude("unsafe broadcast hash outer join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
-    .exclude("unsafe broadcast left semi join updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU broadcast hash join execution."))
-    .exclude("SPARK-23192: broadcast hint should be retained after using the cached data", ADJUST_UT("Replaced by testRapids version that checks GpuBroadcastHashJoinExec."))
-    .exclude("SPARK-23214: cached data should not carry extra hint info", ADJUST_UT("Replaced by testRapids version that checks GpuInMemoryTableScanExec and no GpuBroadcastHashJoinExec."))
-    .exclude("Shouldn't change broadcast join buildSide if user clearly specified", ADJUST_UT("Replaced by testRapids version that checks GpuBroadcastHashJoinExec and supported GpuBroadcastNestedLoopJoinExec build-side choices."))
-    .exclude("Shouldn't bias towards build right if user didn't specify", ADJUST_UT("Replaced by testRapids version that checks no-hint GpuBroadcastHashJoinExec and supported GpuBroadcastNestedLoopJoinExec build-side choices."))
-    .exclude("broadcast join where streamed side's output partitioning is HashPartitioning", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
-    .exclude("broadcast join where streamed side's output partitioning is PartitioningCollection", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
-    .exclude("BroadcastHashJoinExec output partitioning scenarios for inner join", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
-    .exclude("BroadcastHashJoinExec output partitioning size should be limited with a config", KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15141"))
-    .exclude("SPARK-37742: join planning shouldn't read invalid InMemoryRelation stats", ADJUST_UT("Replaced by testRapids version that checks GpuInMemoryTableScanExec and no GpuBroadcastHashJoinExec."))
   enableSuite[RapidsDynamicPartitionPruningV1SuiteAEOff]
     .exclude("Make sure dynamic pruning works on uncorrelated queries", ADJUST_UT("Replaced by testRapids version that checks GpuSubqueryBroadcastExec"))
     .exclude("static scan metrics", ADJUST_UT("Replaced by testRapids version that checks GpuFileSourceScanExec metrics"))
@@ -111,13 +85,10 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsTypedImperativeAggregateSuite]
   enableSuite[RapidsDatasetAggregatorSuite]
   enableSuite[RapidsInjectRuntimeFilterSuite]
-  enableSuite[RapidsArithmeticExpressionSuite]
   enableSuite[RapidsBitwiseExpressionsSuite]
   enableSuite[RapidsBloomFilterAggregateQuerySuite]
-  enableSuite[RapidsComplexTypeSuite]
   enableSuite[RapidsCountMinSketchAggQuerySuite]
   enableSuite[RapidsHashExpressionsSuite]
-  enableSuite[RapidsIntervalExpressionsSuite]
   enableSuite[RapidsNullExpressionsSuite]
   enableSuite[RapidsPredicateSuite]
   enableSuite[RapidsSubexpressionEliminationSuite]
@@ -181,9 +152,6 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-24788: RelationalGroupedDataset.toString with unresolved exprs should not fail", ADJUST_UT("Replaced by testRapids version that considers the difference of JDK version"))
   enableSuite[RapidsDataFrameComplexTypeSuite]
   enableSuite[RapidsDataFrameNaFunctionsSuite]
-  enableSuite[RapidsDataFramePivotSuite]
-  enableSuite[RapidsDataFrameSetOperationsSuite]
-    .exclude("SPARK-37371: UnionExec should support columnar if all children support columnar", ADJUST_UT("CPU test uses CPU-specific node checks (InMemoryTableScanExec, UnionExec); GPU version implemented as testRapids() in RapidsDataFrameSetOperationsSuite"))
   enableSuite[RapidsDataFrameRangeSuite]
   enableSuite[RapidsFileBasedDataSourceSuite]
     .exclude("SPARK-25237 compute correct input metrics in FileScanRDD", ADJUST_UT("Replaced by testRapids version that checks GpuFileSourceScanExec file metrics and populated Spark input metrics."))
@@ -205,12 +173,10 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-24596 Non-cascading Cache Invalidation - verify cached data reuse", ADJUST_UT("Replaced by testRapids version that checks non-cascading cache invalidation reuses loaded cached data without re-evaluating the UDF."))
     .exclude("SPARK-26708 Cache data and cached plan should stay consistent", ADJUST_UT("Replaced by testRapids version that checks loaded and unloaded dependent caches keep consistent cached plans under RAPIDS."))
   enableSuite[RapidsDatasetPrimitiveSuite]
-  enableSuite[RapidsBasicCharVarcharTestSuite]
   enableSuite[RapidsFileSourceCharVarcharTestSuite]
   enableSuite[RapidsDSV2CharVarcharTestSuite]
   enableSuite[RapidsDataFrameImplicitsSuite]
   enableSuite[RapidsDatasetOptimizationSuite]
-  enableSuite[RapidsDataFrameWriterV2Suite]
   enableSuite[RapidsUserDefinedTypeSuite]
   enableSuite[RapidsDeprecatedAPISuite]
   enableSuite[RapidsDeprecatedDatasetAggregatorSuite]
@@ -238,7 +204,6 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-35695: get observable metrics with adaptive execution by callback",
       KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/14152. Recovery trigger: " +
         "CollectMetricsExec supports adaptive observations under RAPIDS; P0."))
-  enableSuite[RapidsInMemoryTableMetricSuite]
   enableSuite[RapidsOptimizeMetadataOnlyQuerySuite]
   enableSuite[RapidsQueryExecutionErrorsSuite]
     .exclude("INCONSISTENT_BEHAVIOR_CROSS_VERSION: " +
@@ -248,42 +213,6 @@ class RapidsTestSettings extends BackendTestSettings {
         "v3.3.0/sql/core/src/test/scala/org/apache/spark/sql/errors/" +
         "QueryExecutionErrorsSuite.scala#L171-L232; P1."))
   enableSuite[RapidsWriteDistributionAndOrderingSuite]
-  enableSuite[RapidsOrcSourceV1Suite]
-    .exclude("Propagate Hadoop configs from orc options to underlying file system",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/11602. " +
-        "Recovery trigger: GPU ORC writes propagate data-source options; P1."))
-    .exclude("SPARK-31284: compatibility with Spark 2.4 in reading timestamps",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15471. " +
-        "Recovery trigger: GPU ORC legacy timestamp reads match Spark CPU; P0."))
-    .exclude("SPARK-31284, SPARK-31423: rebasing timestamps in write",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15473. " +
-        "Recovery trigger: GPU ORC legacy timestamp round trips match Spark CPU; P0."))
-    .exclude("Enforce direct encoding column-wise selectively",
-      WONT_FIX_ISSUE("GPU ORC uses valid libcudf-selected encodings rather than the Spark ORC " +
-        "selective direct-encoding option. See https://github.com/NVIDIA/cudf-spark/issues/15469. " +
-        "Recovery trigger: the GPU writer supports this tuning contract or falls back; P2."))
-    .exclude("SPARK-36663: OrcUtils.toCatalystSchema should correctly handle " +
-      "a column name which consists of only numbers",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15472. " +
-        "Recovery trigger: GPU ORC reader handles numeric-only field names; P0."))
-  enableSuite[RapidsOrcSourceV2Suite]
-    .exclude("Propagate Hadoop configs from orc options to underlying file system",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/11602. " +
-        "Recovery trigger: GPU ORC writes propagate data-source options; P1."))
-    .exclude("SPARK-31284: compatibility with Spark 2.4 in reading timestamps",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15471. " +
-        "Recovery trigger: GPU ORC legacy timestamp reads match Spark CPU; P0."))
-    .exclude("SPARK-31284, SPARK-31423: rebasing timestamps in write",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15473. " +
-        "Recovery trigger: GPU ORC legacy timestamp round trips match Spark CPU; P0."))
-    .exclude("Enforce direct encoding column-wise selectively",
-      WONT_FIX_ISSUE("GPU ORC uses valid libcudf-selected encodings rather than the Spark ORC " +
-        "selective direct-encoding option. See https://github.com/NVIDIA/cudf-spark/issues/15469. " +
-        "Recovery trigger: the GPU writer supports this tuning contract or falls back; P2."))
-    .exclude("SPARK-36663: OrcUtils.toCatalystSchema should correctly handle " +
-      "a column name which consists of only numbers",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15472. " +
-        "Recovery trigger: GPU ORC reader handles numeric-only field names; P0."))
   enableSuite[RapidsKeyGroupedPartitioningSuite]
   enableSuite[RapidsDataSourceV2DataFrameSuite]
   enableSuite[RapidsBucketedWriteWithoutHiveSupportSuite]
@@ -293,20 +222,8 @@ class RapidsTestSettings extends BackendTestSettings {
       ADJUST_UT("Replaced by a testRapids version that preserves V1 fallback assertions and " +
         "checks GpuFileSourceScanExec. See https://github.com/NVIDIA/cudf-spark/issues/15465. " +
         "Recovery trigger: the Spark test accepts the GPU V1 scan node; P2."))
-  enableSuite[RapidsV1ReadFallbackWithDataFrameReaderSuite]
-  enableSuite[RapidsV1ReadFallbackWithCatalogSuite]
-  enableSuite[RapidsFileSourceCharVarcharDDLTestSuite]
-  enableSuite[RapidsDSV2CharVarcharDDLTestSuite]
-  enableSuite[RapidsParquetCodecSuite]
-  enableSuite[RapidsOrcCodecSuite]
-    .exclude("write and read - file source orc - codec: lzo",
-      KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/15551. " +
-        "Recovery trigger: GPU ORC supports LZO or safely falls back; P1."))
   enableSuite[RapidsSaveLoadSuite]
   enableSuite[RapidsTableScanSuite]
-  enableSuite[RapidsDataSourceV2DataFrameSessionCatalogSuite]
-  enableSuite[RapidsTextV1Suite]
-  enableSuite[RapidsTextV2Suite]
   enableSuite[RapidsBinaryFileFormatSuite]
     .exclude("BinaryFileFormat methods",
       ADJUST_UT("https://github.com/NVIDIA/cudf-spark/issues/15552. " +
@@ -325,40 +242,7 @@ class RapidsTestSettings extends BackendTestSettings {
         "Recovery trigger: replace the chmod-based unreadability setup with filesystem-independent " +
         "fault injection while preserving query-level count coverage; P2."))
   enableSuite[RapidsFileMetadataStructSuite]
-  enableSuite[RapidsDisableUnnecessaryBucketedScanWithoutHiveSupportSuite]
-    .exclude("SPARK-32859: disable unnecessary bucketed table scan - basic test",
-      ADJUST_UT("Replaced by GPU-aware testRapids coverage. See " +
-        "https://github.com/NVIDIA/cudf-spark/issues/15512. Recovery trigger: upstream Spark " +
-        "plan assertions become implementation agnostic; P2."))
-    .exclude("SPARK-32859: disable unnecessary bucketed table scan - multiple joins test",
-      ADJUST_UT("Replaced by GPU-aware testRapids coverage. See " +
-        "https://github.com/NVIDIA/cudf-spark/issues/15512. Recovery trigger: upstream Spark " +
-        "plan assertions become implementation agnostic; P2."))
-    .exclude(
-      "SPARK-32859: disable unnecessary bucketed table scan - multiple bucketed columns test",
-      ADJUST_UT("Replaced by GPU-aware testRapids coverage. See " +
-        "https://github.com/NVIDIA/cudf-spark/issues/15512. Recovery trigger: upstream Spark " +
-        "plan assertions become implementation agnostic; P2."))
-    .exclude("SPARK-32859: disable unnecessary bucketed table scan - other operators test",
-      ADJUST_UT("Replaced by GPU-aware testRapids coverage. See " +
-        "https://github.com/NVIDIA/cudf-spark/issues/15512. Recovery trigger: upstream Spark " +
-        "plan assertions become implementation agnostic; P2."))
-    .exclude("SPARK-33075: not disable bucketed table scan for cached query",
-      ADJUST_UT("Replaced by testRapids coverage that checks CPU and GPU shuffle nodes. " +
-        "See https://github.com/NVIDIA/cudf-spark/issues/15512. Recovery trigger: upstream " +
-        "Spark plan assertions become implementation agnostic; P2."))
-    .exclude("Aggregates with no groupby over tables having 1 BUCKET, return multiple rows",
-      ADJUST_UT("Replaced by GPU-aware testRapids coverage. See " +
-        "https://github.com/NVIDIA/cudf-spark/issues/15512. Recovery trigger: upstream Spark " +
-        "plan assertions become implementation agnostic; P2."))
-  enableSuite[RapidsDisableUnnecessaryBucketedScanWithoutHiveSupportSuiteAE]
-  enableSuite[RapidsOrcPartitionDiscoverySuite]
-  enableSuite[RapidsOrcV1PartitionDiscoverySuite]
   enableSuite[RapidsFileFormatWriterSuite]
-  enableSuite[RapidsFileSourceSQLInsertTestSuite]
-  enableSuite[RapidsDSV2SQLInsertTestSuite]
-  enableSuite[RapidsMetadataCacheV1Suite]
-  enableSuite[RapidsMetadataCacheV2Suite]
   enableSuite[RapidsFileSourceStrategySuite]
     .exclude("partitioned table - after scan filters", ADJUST_UT("Replaced by testRapids version that checks GpuFilterExec residual filters."))
   enableSuite[RapidsFileScanSuite]
@@ -378,16 +262,11 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsIntervalFunctionsSuite]
   enableSuite[RapidsJsonExpressionsSuite]
     .exclude("from_json - invalid data", ADJUST_UT("Replaced by testRapids version that expects a SparkException instead of TestFailedException"))
-  enableSuite[RapidsJsonFunctionsSuite]
-    .exclude("SPARK-33134: return partial results only for root JSON objects",
-      ADJUST_UT("Inherited test also exercises unsupported root ArrayType and " +
-        "MapType[String, StructType]; supported root StructType cases use testRapids"))
   enableSuite[RapidsJsonSuite]
   enableSuite[RapidsMathExpressionsSuite]
     .exclude("round/bround/floor/ceil", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/13747"))
   enableSuite[RapidsMathFunctionsSuite]
   enableSuite[RapidsMiscFunctionsSuite]
-  enableSuite[RapidsParquetAvroCompatibilitySuite]
   enableSuite[RapidsParquetV1FilterSuite]
     .exclude("filter pushdown - binary", ADJUST_UT("Original Spark test verifies parquet-mr FilterPredicate construction and record-level filtering for BinaryType; GPU Parquet scan does not use parquet-mr record filters, so the replacement checks final output correctness with a GPU scan."))
     .exclude("filter pushdown - date", ADJUST_UT("Original Spark test verifies parquet-mr FilterPredicate construction and record-level filtering for DateType across CORRECTED/LEGACY rebase modes; GPU Parquet scan does not use parquet-mr predicates, so the replacement checks final output correctness for the supported GPU scan path."))
@@ -419,28 +298,11 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("compression codec", WONT_FIX_ISSUE("Inherited test asserts CPU Parquet writer codec metadata; GPU writer can emit a different valid set of codecs."))
     .exclude("SPARK-35640: int as long should throw schema incompatible error", WONT_FIX_ISSUE("GPU Parquet reader accepts the widening read where the CPU vectorized reader throws this schema mismatch exception."))
     .exclude("SPARK-11044 Parquet writer version fixed as version1 ", WONT_FIX_ISSUE("Inherited test asserts CPU parquet-mr dictionary encoding names; GPU writer uses different valid encodings."))
-  enableSuite[RapidsParquetV1AggregatePushDownSuite]
-  enableSuite[RapidsParquetV2AggregatePushDownSuite]
-  enableSuite[RapidsParquetColumnIndexSuite]
-  enableSuite[RapidsParquetCompressionCodecPrecedenceSuite]
-    .exclude("Create parquet table with compression", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/11416"))
   enableSuite[RapidsParquetDeltaByteArrayEncodingSuite]
   enableSuite[RapidsParquetDeltaEncodingInteger]
   enableSuite[RapidsParquetDeltaEncodingLong]
   enableSuite[RapidsParquetDeltaLengthByteArrayEncodingSuite]
-  enableSuite[RapidsParquetEncodingSuite]
-    .exclude("Read row group containing both dictionary and plain encoded pages", ADJUST_UT("Test uses CPU VectorizedParquetRecordReader directly, not a GPU path. GPU-native mixed encoding test added in PR #13982. See https://github.com/NVIDIA/spark-rapids/issues/13739"))
-    .exclude("parquet v2 pages - delta encoding", ADJUST_UT("Replaced by testRapids version that drops encoding-format assertion. GPU's libcudf parquet writer chooses different but valid Parquet v2 encodings (PLAIN/PLAIN_DICTIONARY) than CPU's DELTA_BINARY_PACKED/DELTA_BYTE_ARRAY; encoding choice is internal optimization that doesn't affect data correctness. See https://github.com/NVIDIA/spark-rapids/issues/13745"))
-    .exclude("parquet v2 pages - rle encoding for boolean value columns", ADJUST_UT("Replaced by testRapids version that drops encoding-format assertion. GPU's libcudf parquet writer uses PLAIN encoding for booleans rather than CPU's RLE; encoding choice is internal optimization that doesn't affect data correctness. See https://github.com/NVIDIA/spark-rapids/issues/13746"))
-  enableSuite[RapidsParquetFileFormatSuite]
-    .excludeByPrefix("Propagate Hadoop configs from", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/11602"))
-  enableSuite[RapidsParquetFieldIdIOSuite]
   enableSuite[RapidsParquetFieldIdSchemaSuite]
-  enableSuite[RapidsParquetInteroperabilitySuite]
-    .exclude("parquet timestamp conversion", ADJUST_UT("replaced by testRapids version which copies the impala_timestamp file from the resources directory"))
-  enableSuite[RapidsParquetPartitionDiscoverySuite]
-    .exclude("Various partition value types", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/11583"))
-  enableSuite[RapidsParquetProtobufCompatibilitySuite]
   enableSuite[RapidsParquetQuerySuite]
     .exclude("SPARK-26677: negated null-safe equality comparison should not filter matched row groups", ADJUST_UT("fetches the CPU version of Execution Plan instead of the GPU version."))
     .exclude("SPARK-34212 Parquet should read decimals correctly", ADJUST_UT("Vectorized Parquet reader throws an exception when scale is narrowed in Apache Spark where as the spark-rapids plugin does not."))
@@ -449,11 +311,8 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-31159, SPARK-37705: rebasing timestamps in write", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/11593"))
     .exclude("SPARK-31159: rebasing dates in write", KNOWN_ISSUE("https://github.com/NVIDIA/spark-rapids/issues/11480"))
     .exclude("SPARK-35427: datetime rebasing in the EXCEPTION mode", ADJUST_UT("original test case inherited from Spark cannot find the needed local resources"))
-  enableSuite[RapidsParquetSchemaPruningSuite]
   enableSuite[RapidsParquetSchemaSuite]
     .exclude("schema mismatch failure error message for parquet reader", WONT_FIX_ISSUE("GPU uses a unified parquet reader path; the non-vectorized CPU error variant rooted in ParquetDecodingException is not reachable by design. See https://github.com/NVIDIA/spark-rapids/issues/11434"))
-  enableSuite[RapidsParquetThriftCompatibilitySuite]
-    .exclude("Read Parquet file generated by parquet-thrift", ADJUST_UT("https://github.com/NVIDIA/spark-rapids/pull/11591"))
   enableSuite[RapidsParquetVectorizedSuite]
   enableSuite[RapidsOrcFilterSuite]
   enableSuite[RapidsOrcV1QuerySuite]
@@ -466,11 +325,6 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-34862: Support ORC vectorized reader for nested column", WONT_FIX_ISSUE("CPU ORC vectorized-reader assertion; GPU uses GpuOrcScan rather than Spark CPU vectorized reader flag."))
     .exclude("SPARK-37728: Reading nested columns with ORC vectorized reader should not cause ArrayIndexOutOfBoundsException", WONT_FIX_ISSUE("CPU ORC vectorized-reader assertion; GPU uses GpuOrcScan rather than Spark CPU vectorized reader flag."))
     .exclude("SPARK-36594: ORC vectorized reader should properly check maximal number of fields", WONT_FIX_ISSUE("CPU ORC vectorized-reader limit assertion; GPU does not expose Spark CPU ORC vectorized-reader flag."))
-  enableSuite[RapidsOrcV1AggregatePushDownSuite]
-  enableSuite[RapidsOrcV2AggregatePushDownSuite]
-
-  enableSuite[RapidsOrcV1SchemaPruningSuite]
-  enableSuite[RapidsOrcV2SchemaPruningSuite]
   enableSuite[RapidsRandomSuite]
     .exclude("random", ADJUST_UT("Replaced by testRapids version that considers partitionIndex offset"))
     .exclude("SPARK-9127 codegen with long seed", ADJUST_UT("Replaced by testRapids version that considers partitionIndex offset"))
@@ -478,14 +332,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsRegexpExpressionsSuite]
   enableSuite[RapidsSQLWindowFunctionSuite]
     .exclude("test with low buffer spill threshold", WONT_FIX_ISSUE("GPU window implementation doesn't respect Spark WindowExec spill thresholds."))
-  enableSuite[RapidsSortSuite]
-    .exclude("basic sorting using ExternalSort", ADJUST_UT("Replaced by testRapids query-level version that checks GpuSortExec."))
-    .exclude("sorting all nulls", WONT_FIX_ISSUE("Direct CPU SortExec SparkPlanTest, not a GPU execution path."))
-    .exclude("sort followed by limit", ADJUST_UT("Replaced by testRapids query-level version that checks GpuTopN."))
-    .exclude("sorting does not crash for large inputs", WONT_FIX_ISSUE("Direct CPU SortExec spill-path SparkPlanTest, not a GPU execution path."))
-    .exclude("sorting updates peak execution memory", WONT_FIX_ISSUE("CPU memory metric test; not applicable to GPU sort execution."))
-    .exclude("SPARK-33260: sort order is a Stream", WONT_FIX_ISSUE("Direct CPU SortExec SparkPlanTest, not a GPU execution path."))
-    .excludeByPrefix("sorting on ", WONT_FIX_ISSUE("Direct CPU SortExec SparkPlanTest, not a GPU execution path."))
   enableSuite[RapidsTakeOrderedAndProjectSuite]
     .exclude("TakeOrderedAndProject.doExecute without project", ADJUST_UT("Replaced by testRapids query-level version that checks GpuTopN."))
     .exclude("TakeOrderedAndProject.doExecute with project", ADJUST_UT("Replaced by testRapids query-level version that checks GpuTopN."))
@@ -505,15 +351,6 @@ class RapidsTestSettings extends BackendTestSettings {
   enableSuite[RapidsCsvExpressionsSuite]
     .exclude("unsupported mode", ADJUST_UT("Replaced by a testRapids case which changed the expectation of SparkException instead of TestFailedException"))
   enableSuite[RapidsCsvFunctionsSuite]
-  enableSuite[RapidsCSVReadSchemaSuite]
-  enableSuite[RapidsHeaderCSVReadSchemaSuite]
-  enableSuite[RapidsJsonReadSchemaSuite]
-  enableSuite[RapidsOrcReadSchemaSuite]
-  enableSuite[RapidsVectorizedOrcReadSchemaSuite]
-  enableSuite[RapidsMergedOrcReadSchemaSuite]
-  enableSuite[RapidsParquetReadSchemaSuite]
-  enableSuite[RapidsVectorizedParquetReadSchemaSuite]
-  enableSuite[RapidsMergedParquetReadSchemaSuite]
   enableSuite[RapidsGeneratorFunctionSuite]
   enableSuite[RapidsSQLQuerySuite]
     .exclude("aggregation with codegen updates peak execution memory", WONT_FIX_ISSUE("Codegen and memory metrics not applicable for GPU"))
@@ -526,8 +363,6 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-33084: Add jar support Ivy URI in SQL -- jar contains udf class", ADJUST_UT("Replaced by testRapids version that uses testFile() to access Spark test resources instead of getContextClassLoader"))
     .exclude("SPARK-33482: Fix FileScan canonicalization", ADJUST_UT("Replaced by testRapids version using V1 sources with AQE and broadcast disabled to assert ReusedExchangeExec directly"))
     .exclude("SPARK-36093: RemoveRedundantAliases should not change expression's name", ADJUST_UT("Replaced by testRapids version that checks the partition column name of the GpuInsertIntoHadoopFsRelationCommand"))
-  enableSuite[RapidsCTEInlineSuiteAEOff]
-  enableSuite[RapidsCTEInlineSuiteAEOn]
   enableSuite[RapidsFilteredScanSuite]
     .excludeByPrefix(
       "PushDown Returns ",
@@ -544,15 +379,8 @@ class RapidsTestSettings extends BackendTestSettings {
           "GpuRowToColumnarExec and GpuProjectExec, and preserves the source-column and " +
           "runtime row-width assertions. See " +
           "https://github.com/NVIDIA/cudf-spark/issues/15567."))
-  enableSuite[RapidsSupportsCatalogOptionsSuite]
-  enableSuite[RapidsLocalTempViewTestSuite]
-  enableSuite[RapidsGlobalTempViewTestSuite]
-  enableSuite[RapidsPersistedViewTestSuite]
-  enableSuite[RapidsRowDataSourceStrategySuite]
   enableSuite[RapidsConfigBehaviorSuite]
   enableSuite[RapidsHigherOrderFunctionsSuite]
-  enableSuite[RapidsLiteralExpressionSuite]
-  enableSuite[RapidsNondeterministicSuite]
   // The timestamp tests use the SPARK-40851 zone list in the shared RAPIDS replacements.
   enableSuite[RapidsTryCastSuite]
     .exclude("SPARK-35711: cast timestamp without time zone to timestamp with local time zone", ADJUST_UT("Replaced by testRapids coverage with the SPARK-40851 zone list. See https://github.com/NVIDIA/cudf-spark/issues/16971."))
@@ -574,12 +402,8 @@ class RapidsTestSettings extends BackendTestSettings {
     .exclude("SPARK-24705 adaptive query execution works correctly when exchange reuse enabled", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers and exchange reuse. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
     .exclude("Union two datasets with different pre-shuffle partition number", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
     .exclude("SPARK-34790: enable IO encryption in AQE partition coalescing", ADJUST_UT("Replaced by testRapids coverage of CPU and GPU shuffle readers with both IO encryption settings. See https://github.com/NVIDIA/cudf-spark/issues/16970."))
-  enableSuite[RapidsReuseExchangeAndSubquerySuite]
   // Select RapidsHiveAggregationSuite with -DwildcardSuites to run the Hive suites.
   enableSuite[RapidsHashAggregationQuerySuite]
-  enableSuite[RapidsApproxCountDistinctForIntervalsQuerySuite]
-    .exclude("SPARK-37138: Support Ansi Interval type in ApproxCountDistinctForIntervals",
-      ADJUST_UT("Replaced by testRapids coverage of both interval types, nonempty buckets, and GPU-to-CPU aggregate fallback. See https://github.com/NVIDIA/cudf-spark/pull/16972#discussion_r4626137888."))
   enableSuite[RapidsHashUDAQuerySuite]
 
 }

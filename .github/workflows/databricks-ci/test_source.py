@@ -1768,7 +1768,12 @@ def test_impact_zero():
         cluster_impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
         for root in rules["ut_rules"]["shared_suite_roots"]:
             directory = repo / root / package.replace(".", "/")
-            wrappers = {str(p.relative_to(repo)): p.read_text() for p in directory.glob("*Suite.scala")}
+            wrappers = {
+                str(p.relative_to(repo)): text
+                for p in directory.glob("*.scala")
+                for text in [p.read_text()]
+                if p.stem.endswith("Suite") or re.search(r"(?m)^class\s+", text)
+            }
             self.assertTrue(wrappers, root)
             seed = self.commit_from(base, {
                 **wrappers,
@@ -1784,9 +1789,19 @@ def test_impact_zero():
                     self.assertEqual(self.git("--literal-pathspecs", "diff", "--name-only",
                                               seed, edited, "--", *helper_tests), path)
                     self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
-                    self.assertEqual(self.plan(seed, edited), {
-                        "unit": [f"{package}.{Path(path).stem}"], "integration": {},
-                    })
+                    name = Path(path).stem
+                    unit = [f"{package}.{name}"]
+                    # Non-Suite names and annotated classes require full UT. Still check that
+                    # their settings belong to the concrete wrapper, just like targetable suites.
+                    plain = wrapper.replace('@scala.annotation.nowarn("cat=deprecation")\n', "")
+                    if plain != wrapper or not name.endswith("Suite"):
+                        header = select_impact.ut_impact.suite_header(
+                            plain, package, name, (), mixins=rules["ut_rules"]["scala_suite_mixins"])
+                        self.assertIsNotNone(header)
+                        self.assertIn("with SharedSuite", header)
+                        self.assertIn(f"object {name}", header)
+                        unit = None
+                    self.assertEqual(self.plan(seed, edited), {"unit": unit, "integration": {}})
 
     def test_versioned_shared_spark_suites_target_their_own_settings(self):
         # Avoid literal full suite names here because affected_suites greps the repo
@@ -1804,13 +1819,23 @@ def test_impact_zero():
         }
         shim_dirs = {Path(path).parts[3] for path in wrappers}
         self.assertTrue({"spark340", "spark420"} <= shim_dirs, sorted(shim_dirs))
+        from_340 = [
+            ["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"],
+        ]
+        from_400 = [["2.13", "401"], ["2.13", "420"]]
+        from_420 = [["2.13", "420"]]
         expected_shims = {
-            ("spark340", "Rapids" + "FileMetadataStructRowIndex" + "Suite"): [
-                ["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"],
-            ],
-            ("spark420", "Rapids" + "SimpleMetricView" + "Suite"): [
-                ["2.13", "420"],
-            ],
+            ("spark" + shim, "Rapids" + name + "Suite"): targets
+            for shim, targets, names in (
+                ("340", from_340, ("FileMetadataStructRowIndex", "DatasetUnpivot",
+                                   "LateralColumnAlias", "Parameters", "SubqueryHintPropagation")),
+                ("400", from_400, ("InlineTableParsingImprovements", "SQLFunction")),
+                # The 401 job builds 411, but 401 cannot select this suite by name.
+                ("411", from_400, ("StringLiteralCoalescing",)),
+                ("420", from_420, ("SimpleMetricView", "OptimizeExpandQuery",
+                                   "PushDownJoinThroughUnion")),
+            )
+            for name in names
         }
         self.assertTrue(
             set(expected_shims) <= {(Path(p).parts[3], Path(p).stem) for p in wrappers},
@@ -1829,11 +1854,12 @@ def test_impact_zero():
                                           seed, edited, "--", *helper_tests), path)
                 self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
                 result = self.plan(seed, edited)
+                key = (Path(path).parts[3], Path(path).stem)
+                unit = None if key[0] == "spark411" else [f"{package}.{key[1]}"]
                 self.assertEqual(
                     {k: v for k, v in result.items() if k != "unit_shims"},
-                    {"unit": [f"{package}.{Path(path).stem}"], "integration": {}},
+                    {"unit": unit, "integration": {}},
                 )
-                key = (Path(path).parts[3], Path(path).stem)
                 self.assertIn(key, expected_shims, f"Missing expected unit_shims mapping for {path}")
                 self.assertEqual(result["unit_shims"], expected_shims[key])
 
