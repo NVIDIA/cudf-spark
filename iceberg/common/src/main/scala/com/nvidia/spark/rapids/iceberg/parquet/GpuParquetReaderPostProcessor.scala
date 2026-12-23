@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids.iceberg.parquet
 import java.util.{List => JList, Map => JMap, Objects, Optional}
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable
 import scala.collection.mutable.Stack
 
 import ai.rapids.cudf.{BinaryOp, ColumnVector => CudfColumnVector, ColumnView, DType}
@@ -483,10 +484,10 @@ private[iceberg] class BaseActionBuildingVisitor(
       fieldResults: JList[ColumnAction]): ColumnAction = {
     val sparkType = SparkSchemaUtil.convert(struct)
 
-    // Check if the entire struct is a constant (e.g., partition struct)
-    // This must be checked BEFORE processing children because the constant
-    // is for the whole struct, not individual fields
-    if (currentField != null && idToConstant.containsKey(currentField.fieldId())) {
+    // Check if the entire struct is a constant (e.g., partition struct) when not already present
+    // in the input batch (for example, when materialized via partitionSchema).
+    if (partner == null && currentField != null &&
+        idToConstant.containsKey(currentField.fieldId())) {
       return FetchConstant(currentField.fieldId(), sparkType)
     }
 
@@ -536,7 +537,8 @@ private[iceberg] class BaseActionBuildingVisitor(
   override def beforeField(field: Types.NestedField, partner: Type): Unit = {
     fieldStack.push((field, partner,
       isInsideConstantStruct ||
-        (field.`type`().isStructType && idToConstant.containsKey(field.fieldId()))))
+        (partner == null && field.`type`().isStructType &&
+          idToConstant.containsKey(field.fieldId()))))
   }
 
   override def afterField(field: Types.NestedField, partner: Type): Unit = {
@@ -651,13 +653,17 @@ private[iceberg] class BaseActionBuildingVisitor(
  * @param idToConstant          Constant fields.
  * @param expectedSchema        Iceberg schema required by reader.
  * @param shadedFileReadSchema  Shaded parquet file read schema (to avoid conversion overhead).
+ * @param metrics               SQL metrics map for timing and output byte accounting.
+ * @param partitionSchema       Iceberg schema of partition columns appended after the decoded
+ *                              Parquet columns by the base Parquet reader (empty if none).
  */
 class GpuParquetReaderPostProcessor(
     private[iceberg] val parquetInfo: ParquetFileInfoWithBlockMeta,
     private[iceberg] val idToConstant: JMap[Integer, _],
     private[iceberg] val expectedSchema: Schema,
     shadedFileReadSchema: ShadedMessageType,
-    metrics: Map[String, com.nvidia.spark.rapids.GpuMetric]
+    metrics: Map[String, com.nvidia.spark.rapids.GpuMetric],
+    partitionSchema: Schema = new Schema()
 ) {
   private val icebergBuildActionTimeMetricName = "icebergBuildActionTime"
   private val icebergPostProcessTimeMetricName = "icebergPostProcessTime"
@@ -675,6 +681,7 @@ class GpuParquetReaderPostProcessor(
   require(idToConstant != null, "idToConstant cannot be null")
   require(expectedSchema != null, "expectedSchema cannot be null")
   require(shadedFileReadSchema != null, "shadedFileReadSchema cannot be null")
+  require(partitionSchema != null, "partitionSchema cannot be null")
 
   private[iceberg] val fileReadSchema = parquetInfo.schema
   private[iceberg] val filePath: String = parquetInfo.filePath.toString
@@ -755,8 +762,34 @@ class GpuParquetReaderPostProcessor(
     }
   }
 
-  // Convert shaded parquet schema to Iceberg schema for comparison
-  private lazy val fileIcebergSchema: Schema = ParquetSchemaUtil.convert(shadedFileReadSchema)
+  // Convert shaded parquet schema to Iceberg schema and append partition columns materialized by
+  // the base Parquet reader. Inactive partition slots (absent from idToConstant after partition
+  // spec evolution) receive unused dummy field IDs so positional indices stay aligned while the
+  // action builder resolves those fields from Parquet or missing-field rules.
+  private lazy val fileIcebergSchema: Schema = {
+    val parquetSchema = ParquetSchemaUtil.convert(shadedFileReadSchema)
+    val partFields = partitionSchema.columns().asScala
+    if (partFields.isEmpty) {
+      parquetSchema
+    } else {
+      val usedIds = mutable.Set[Int]()
+      usedIds ++= parquetSchema.idToName().keySet().asScala.map(_.intValue())
+      usedIds ++= expectedSchema.idToName().keySet().asScala.map(_.intValue())
+      usedIds ++= partitionSchema.idToName().keySet().asScala.map(_.intValue())
+      var nextUnusedId = 1
+      val appended = partFields.zipWithIndex.map {
+        case (field, _) if idToConstant.containsKey(field.fieldId()) => field
+        case (_, idx) =>
+          while (usedIds.contains(nextUnusedId)) {
+            nextUnusedId += 1
+          }
+          usedIds += nextUnusedId
+          Types.NestedField.optional(
+            nextUnusedId, s"_rapids_unused_partition_$idx", Types.IntegerType.get())
+      }
+      new Schema((parquetSchema.columns().asScala ++ appended).asJava)
+    }
+  }
 
   // The deletion-vector reader prepends the file-global row index to every batch and mirrors it
   // in shadedFileReadSchema. Reuse that column for inherited `_row_id`; deleted rows make locally
@@ -816,9 +849,13 @@ class GpuParquetReaderPostProcessor(
     // block combining because the post-processor never materializes them from constants.
     //
     // Only expected fields that are synthesized from constants for either file can affect the
-    // combined output, so compatibility checks are limited to that subset.
-    (outputConstantFieldIdsForCombining ++ other.outputConstantFieldIdsForCombining)
-      .forall(hasMatchingConstant(other, _))
+    // combined output, so compatibility checks are limited to that subset. A combined batch is
+    // finalized by one of the processors, so both files must also build the same action tree:
+    // with the same Parquet read schema, a column supplied as a partition value in one file can
+    // be missing (null or default) in another.
+    rootAction == other.rootAction &&
+      (outputConstantFieldIdsForCombining ++ other.outputConstantFieldIdsForCombining)
+        .forall(hasMatchingConstant(other, _))
   }
 
   // Expose for testing - displays the action tree
