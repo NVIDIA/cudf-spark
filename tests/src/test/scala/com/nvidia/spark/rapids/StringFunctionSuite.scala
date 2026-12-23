@@ -18,8 +18,14 @@ package com.nvidia.spark.rapids
 
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.SparkConf
+import org.apache.spark.sql.Row
+import org.apache.spark.sql.execution.{RangeExec, RowToColumnarExec, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.functions.{col, lower, upper}
-import org.apache.spark.sql.rapids.GpuRegExpUtils
+import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuRegExpUtils}
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 
  /*
@@ -185,6 +191,198 @@ object TestCodepoints {
 }
 
 class StringOperatorsSuite extends SparkQueryCompareTestSuite {
+  test("coalesce skips substring_index with a dynamic minimum count") {
+    val conf = minCountFilterConf
+    def query(spark: SparkSession): DataFrame = spark.sql(
+      """SELECT coalesce(if(id < 2, 'ok', null),
+        |  substring_index('a', 'a', if(id = 0, 1, -2147483648))) AS out
+        |FROM range(0, 2, 1, 1)""".stripMargin)
+    val expected = withCpuSparkSession(spark => query(spark).collect().toSeq, conf)
+    assert(expected == Seq(Row("ok"), Row("ok")))
+    withGpuSparkSession(spark => {
+      val df = query(spark)
+      assert(df.collect().toSeq == expected)
+      assertRowPlan(df.queryExecution.executedPlan)
+    }, conf)
+  }
+
+  test("an untagged columnar wrapper preserves mandatory CPU execution") {
+    withGpuSparkSession(spark => {
+      val child = RangeExec(org.apache.spark.sql.catalyst.plans.logical.Range(
+        0L, 3L, 1L, Some(1)))
+      RapidsMeta.requireCpuPlan(child, "test mandatory row execution")
+      val wrapper = RowToColumnarExec(child)
+      assert(wrapper.getTagValue(RapidsMeta.requiredCpuPlanTag).isEmpty)
+      assertRowPlan(new GpuTransitionOverrides(spark).apply(wrapper))
+    }, minCountFilterConf.set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+      "RowToColumnarExec,RangeExec"))
+  }
+
+  test("AQE join rewrites preserve mandatory CPU execution across query stages") {
+    val conf = minCountFilterConf
+      .set("spark.sql.adaptive.enabled", "true")
+      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "10485760")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,SortExec,SortMergeJoinExec," +
+          "BroadcastHashJoinExec,BroadcastExchangeExec,AQEShuffleReadExec")
+    def joined(spark: SparkSession): DataFrame = {
+      def side = spark.range(0, 4, 1, 1).where(
+        "id < 3 AND substring_index(if(id < 3, null, 'a'), 'a', -2147483648) IS NULL")
+        .repartition(2)
+      val left = side
+      val right = side.selectExpr("id AS rid")
+      left.join(right, left("id") === right("rid"))
+    }
+    val expected = withCpuSparkSession(spark => joined(spark).collect().toSet, conf)
+    assert(expected == Set(Row(0L, 0L), Row(1L, 1L), Row(2L, 2L)))
+    withGpuSparkSession(spark => {
+      val df = joined(spark)
+      val adaptive = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+      assert(TestUtils.findOperator(adaptive,
+        _.isInstanceOf[SortMergeJoinExec]).nonEmpty)
+      assert(df.collect().toSet == expected)
+      val finalPlan = adaptive.executedPlan
+      assert(TestUtils.findOperator(finalPlan,
+        _.isInstanceOf[BroadcastHashJoinExec]).nonEmpty, finalPlan)
+      assert(TestUtils.findOperator(finalPlan, _.isInstanceOf[QueryStageExec]).nonEmpty)
+      assertRowPlan(finalPlan)
+      assert(!GpuOverrides.probablyGpuPlan(adaptive, new RapidsConf(adaptive.conf)))
+    }, conf)
+  }
+
+  private val minCountOnThirdRow = "substring_index(if(id < 2, null, 'a'), 'a', -2147483648)"
+
+  private def assertRowPlan(plan: SparkPlan): Unit = {
+    assert(TestUtils.findOperator(plan, _.isInstanceOf[GpuExec]).isEmpty,
+      s"Expected Spark row execution, got:\n$plan")
+  }
+
+  private def minCountFilter(spark: SparkSession) =
+    spark.range(0, 3, 1, 1).where(s"$minCountOnThirdRow is null")
+
+  private def minCountFilterConf: SparkConf = new SparkConf()
+    .set(RapidsConf.ALLOW_DISABLE_ENTIRE_PLAN.key, "false")
+    .set(RapidsConf.TEST_ALLOWED_NONGPU.key, "ProjectExec,FilterExec,RangeExec")
+
+  test("isEmpty stops before evaluating a later substring_index minimum count") {
+    val conf = minCountFilterConf
+    if (isSpark400OrLater) {
+      // Spark 4 adds a physical collect limit for this action.
+      conf.set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "CollectLimitExec,ProjectExec,FilterExec,RangeExec")
+    }
+    val fromCpu = withCpuSparkSession(spark => minCountFilter(spark).isEmpty, conf)
+    assert(!fromCpu)
+    TrampolineUtil.cleanupAnyExistingSession()
+    withGpuSparkSession(spark => {
+      ExecutionPlanCaptureCallback.startCapture()
+      var plans = Array.empty[SparkPlan]
+      try {
+        assert(minCountFilter(spark).isEmpty == fromCpu)
+      } finally {
+        plans = ExecutionPlanCaptureCallback.getResultsWithTimeout()
+      }
+      assert(plans.length == 1, s"Expected one isEmpty plan, got ${plans.toSeq}")
+      ExecutionPlanCaptureCallback.assertContains(plans.head, "FilterExec")
+      assertRowPlan(plans.head)
+    }, conf)
+  }
+
+  test("a mandatory CPU plan still rejects a required GPU operator in test mode") {
+    val conf = minCountFilterConf
+      .set(RapidsConf.TEST_VALIDATE_EXECS_ONGPU.key, "GpuProjectExec")
+    withGpuSparkSession(spark => {
+      val df = minCountFilter(spark).selectExpr("id + 1 as v")
+      val error = intercept[IllegalArgumentException] {
+        df.queryExecution.executedPlan
+      }
+      assert(error.getMessage.contains("does not contain the following execs: GpuProjectExec"))
+    }, conf)
+  }
+
+  test("AQE GPU prediction respects a mandatory CPU plan") {
+    val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", "true")
+    withGpuSparkSession(spark => {
+      val df = minCountFilter(spark).repartition(2).selectExpr("id + 1 as v")
+      val adaptive = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+      assert(!GpuOverrides.probablyGpuPlan(adaptive, new RapidsConf(adaptive.conf)))
+    }, conf)
+  }
+
+  if (cmpSparkVersion(3, 5, 0) >= 0) {
+    test("WindowGroupLimit stops before evaluating a later substring_index minimum count") {
+      val conf = new SparkConf().set("spark.sql.adaptive.enabled", "false")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "FilterExec,WindowExec,WindowGroupLimitExec,ProjectExec,RangeExec")
+      def ranked(spark: SparkSession): DataFrame = spark.range(0, 3, 1, 1)
+        .selectExpr("id", s"$minCountOnThirdRow as v")
+        .selectExpr("*", "rank() over (order by id) as rk").where("rk <= 1")
+
+      val fromCpu = withCpuSparkSession(spark => ranked(spark).collect().toSeq, conf)
+      assert(fromCpu == Seq(Row(0L, null, 1)))
+      withGpuSparkSession(spark => {
+        val df = ranked(spark)
+        assert(df.collect().toSeq == fromCpu)
+        val plan = df.queryExecution.executedPlan
+        ExecutionPlanCaptureCallback.assertContains(plan, "WindowGroupLimitExec")
+        assertRowPlan(plan)
+      }, conf)
+    }
+  }
+
+  testGpuFallback("coalesce skips substring_index with the minimum count on non-null rows",
+      "ProjectExec", nullableStringsFromCsv,
+      execsAllowedNonGpu = Seq("ProjectExec", "FileSourceScanExec", "ShuffleExchangeExec",
+        "Alias", "Coalesce", "SubstringIndex", "AttributeReference", "Literal")) { frame =>
+    frame.selectExpr("coalesce(strings, substring_index(strings, 'a', -2147483648))")
+  }
+
+  testGpuFallback("limit above a second projection skips substring_index on later rows",
+      "CollectLimitExec", spark => spark.range(0, 2, 1, 1).toDF(), repart = 0,
+      conf = new SparkConf().set("spark.cudf.sql.exec.CollectLimitExec", "true"),
+      execsAllowedNonGpu = Seq("CollectLimitExec", "ProjectExec", "RangeExec", "Alias",
+        "SubstringIndex", "If", "EqualTo", "AttributeReference", "Literal", "Concat")) { frame =>
+    // Referencing v twice keeps a second projection between substring_index and the limit.
+    frame.selectExpr("substring_index(if(id = 0, null, 'a'), 'a', -2147483648) as v")
+      .selectExpr("concat(v, v)").limit(1)
+  }
+
+  testGpuFallback("local limit stops before substring_index can throw under an aggregate",
+      "LocalLimitExec", spark => spark.range(0, 2, 1, 1).toDF(), repart = 0,
+      execsAllowedNonGpu = Seq("SortAggregateExec", "HashAggregateExec", "GlobalLimitExec",
+        "LocalLimitExec", "ProjectExec", "RangeExec", "Alias", "SubstringIndex", "If", "EqualTo",
+        "AttributeReference", "Literal")) { frame =>
+    frame.selectExpr("substring_index(if(id = 0, null, 'a'), 'a', -2147483648) as v")
+      .limit(1).selectExpr("max(v)")
+  }
+
+  testGpuFallback("the outer limit can stop before the inner limit",
+      "FilterExec", spark => spark.range(0, 3, 1, 1).toDF(), repart = 0,
+      execsAllowedNonGpu = Seq("CollectLimitExec", "GlobalLimitExec", "LocalLimitExec",
+        "FilterExec", "GreaterThanOrEqual", "ProjectExec", "RangeExec", "Alias",
+        "SubstringIndex", "If", "EqualTo", "AttributeReference", "Literal")) { frame =>
+    frame.selectExpr("id", "substring_index(if(id = 0, null, 'a'), 'a', -2147483648) as v")
+      .limit(2).where("id >= 0").limit(1)
+  }
+
+  if (isSpark340OrLater) {
+    // Spark 3.4+ can stop after the first row of an already sorted partition.
+    testGpuFallback("ordered limit skips substring_index on later rows of a sorted input",
+        "TakeOrderedAndProjectExec", spark => spark.range(0, 2, 1, 1).toDF(), repart = 0,
+        execsAllowedNonGpu = Seq("TakeOrderedAndProjectExec", "SortOrder", "ProjectExec",
+          "RangeExec", "Alias", "SubstringIndex", "If", "EqualTo", "AttributeReference",
+          "Literal")) { frame =>
+      frame.selectExpr("id", "substring_index(if(id = 0, null, 'a'), 'a', -2147483648) as v")
+        .orderBy("id").limit(1)
+    }
+  }
+
+  testSparkResultsAreEqual("nested substring_index with the adjacent count stays on GPU",
+      nullableStringsFromCsv, existClasses = "GpuSubstringIndex") { frame =>
+    frame.selectExpr("coalesce(strings, substring_index(strings, 'a', -2147483647))")
+  }
+
   INCOMPAT_testSparkResultsAreEqual("Test compatible values upper case modifier",
     TestCodepoints.uppercaseCompatibleCharsDF) {
     frame => frame.select(upper(col("strings")))
