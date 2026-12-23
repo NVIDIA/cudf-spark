@@ -34,6 +34,7 @@ import org.apache.parquet.hadoop.{ParquetFileReader, ParquetOutputFormat, Parque
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
 import org.apache.spark.sql.functions.input_file_name
 import org.apache.spark.sql.hive.rapids.GpuHiveParquetFileFormat
@@ -41,7 +42,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.ParquetOutputTimestampType
 import org.apache.spark.sql.rapids.BasicColumnarWriteJobStatsTracker
 import org.apache.spark.sql.rapids.shims.SparkUpgradeExceptionShims
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MapType, StructType}
 
 /**
  * Tests for writing Parquet files with the GPU.
@@ -50,6 +51,112 @@ import org.apache.spark.sql.types.StructType
   "msg=method readFooters in class ParquetFileReader is deprecated"
 )
 class ParquetWriterSuite extends SparkQueryCompareTestSuite {
+  test("empty structs prevent GPU writes only for Parquet-backed formats") {
+    val conf = new RapidsConf(Map.empty[String, String])
+    def supported(schema: StructType, format: FileFormatType, op: FileFormatOp): Boolean = {
+      val meta = GpuOverrides.wrapExpr(AttributeReference("col", schema)(), conf, None)
+      meta.initReasons()
+      FileFormatChecks.tag(meta, schema, format, op)
+      meta.canThisBeReplaced
+    }
+
+    val empty = StructType(Nil)
+    def column(dt: DataType): StructType = new StructType().add("c", dt)
+    val invalid = Seq(empty, column(empty), column(column(empty)), column(ArrayType(empty)),
+      column(MapType(empty, IntegerType)), column(MapType(IntegerType, empty)),
+      column(ArrayType(MapType(IntegerType, column(empty)))))
+    for (format <- Seq(ParquetFormatType, DeltaFormatType, IcebergFormatType)) {
+      for (schema <- invalid) {
+        withClue(s"$format: $schema") {
+          assert(!supported(schema, format, WriteFileOp))
+          assert(supported(schema, format, ReadFileOp))
+        }
+      }
+      assert(supported(column(ArrayType(column(IntegerType))), format, WriteFileOp))
+    }
+    assert(supported(column(empty), OrcFormatType, WriteFileOp))
+  }
+
+  testGpuWriteFallback(
+      "Parquet rejects empty structs inside arrays on both CPU and GPU",
+      "DataWritingCommandExec",
+      spark => spark.range(3).selectExpr("id",
+        "if(id > 0, array(struct(), struct()), array()) as c"),
+      repart = 0,
+      execsAllowedNonGpu = Seq("DataWritingCommandExec", "WriteFilesExec")) { df =>
+    withTempPath { path =>
+      val error = intercept[Exception] {
+        df.write.parquet(path.getAbsolutePath)
+      }
+      assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
+    }
+  }
+
+  test("Parquet SQL CTAS and INSERT INTO with empty struct fall back and match CPU error") {
+    val execsAllowed = Seq("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+    val conf = new SparkConf()
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key, execsAllowed.mkString(","))
+    val shapes = Seq(
+      "if(id > 0, struct(), null)",
+      "if(id > 0, array(struct(), struct()), array())",
+      "if(id > 0, map(struct(), id), map())")
+    withGpuSparkSession(spark => {
+      shapes.zipWithIndex.foreach { case (expr, idx) =>
+        val ctasTable = s"empty_struct_ctas_$idx"
+        val insertTable = s"empty_struct_insert_$idx"
+        spark.sql(s"DROP TABLE IF EXISTS $ctasTable")
+        spark.sql(s"DROP TABLE IF EXISTS $insertTable")
+        try {
+          val ctasError = intercept[Exception] {
+            spark.sql(
+              s"CREATE TABLE $ctasTable USING parquet AS SELECT id, $expr AS c FROM range(3)")
+          }
+          assert(exceptionContains(ctasError, "Cannot write a schema with an empty group"),
+            ctasError)
+
+          val schema = spark.range(1).selectExpr("id", s"$expr AS c").schema
+          val ddl = schema.fields.map(f => s"${f.name} ${f.dataType.sql}").mkString(", ")
+          spark.sql(s"CREATE TABLE $insertTable ($ddl) USING parquet")
+          val insertError = intercept[Exception] {
+            spark.sql(s"INSERT INTO $insertTable SELECT id, $expr AS c FROM range(3)")
+          }
+          assert(exceptionContains(insertError, "Cannot write a schema with an empty group"),
+            insertError)
+        } finally {
+          spark.sql(s"DROP TABLE IF EXISTS $ctasTable")
+          spark.sql(s"DROP TABLE IF EXISTS $insertTable")
+        }
+      }
+    }, conf)
+  }
+
+  test("Parquet legacy allowEmptySchemaWrite falls back for empty struct and zero cols") {
+    assume(isSpark340OrLater,
+      "spark.sql.legacy.allowEmptySchemaWrite requires Spark 3.4+")
+    val execsAllowed = Seq("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+    val conf = new SparkConf()
+      .set("spark.sql.legacy.allowEmptySchemaWrite", "true")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key, execsAllowed.mkString(","))
+    withGpuSparkSession(spark => {
+      withTempPath { path =>
+        val emptyStructDf = spark.range(3).selectExpr("if(id > 0, struct(), null) AS s")
+        val error = intercept[Exception] {
+          emptyStructDf.write.parquet(path.getAbsolutePath)
+        }
+        assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
+      }
+      withTempPath { path =>
+        val zeroColDf = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(org.apache.spark.sql.Row.empty)),
+          StructType(Nil))
+        val error = intercept[Exception] {
+          zeroColDf.write.parquet(path.getAbsolutePath)
+        }
+        assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
+      }
+    }, conf)
+  }
+
   test("file metadata") {
     val tempFile = File.createTempFile("stats", ".parquet")
     try {

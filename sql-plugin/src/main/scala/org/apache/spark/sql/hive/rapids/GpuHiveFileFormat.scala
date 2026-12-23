@@ -92,7 +92,13 @@ object GpuHiveFileFormat extends Logging {
         s"as integral types")
     }
 
-    FileFormatChecks.tag(meta, insertCmd.table.schema, ParquetFormatType, WriteFileOp)
+    // Hive CTAS can be tagged before the catalog table has its output schema.
+    val schema = if (insertCmd.table.schema.isEmpty) {
+      insertCmd.query.schema
+    } else {
+      insertCmd.table.schema
+    }
+    FileFormatChecks.tag(meta, schema, ParquetFormatType, WriteFileOp)
 
     // Compression type
     val parquetOptions = new ParquetOptions(insertCmd.table.properties, insertCmd.conf)

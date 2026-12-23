@@ -14,13 +14,15 @@
 
 import pytest
 
-from asserts import assert_gpu_and_cpu_sql_writes_are_equal_collect, assert_equal_with_local_sort
+from asserts import (assert_gpu_fallback_write_error, assert_gpu_and_cpu_sql_writes_are_equal_collect,
+                     assert_equal_with_local_sort)
 from conftest import is_databricks_runtime
 from data_gen import *
 from hive_write_test import _restricted_timestamp
 from marks import allow_non_gpu, ignore_order
 from parquet_test_utils import assert_parquet_files_use_codec
-from spark_session import with_cpu_session, with_gpu_session, is_before_spark_320, is_spark_350_or_later, is_spark_330_or_later, is_databricks122_or_later
+from spark_session import (with_cpu_session, with_gpu_session, is_before_spark_320, is_spark_350_or_later,
+                           is_spark_330_or_later, is_databricks122_or_later, is_hive_available)
 
 # Disable the meta conversion from Hive write to FrameData write in Spark, to test
 # "GpuInsertIntoHiveTable" for Parquet write.
@@ -90,6 +92,64 @@ def read_single_bucket(table, bucket_id):
         .filter(f.col('file_name').contains(bucket_segment))
         .drop('file_name')  # need to drop the file_name column for comparison.
         .collect())
+
+
+_HIVE_EMPTY_STRUCT_EXPRS = [
+    ("top_level", "if(id > 0, struct(), null)"),
+    ("array_of_empty_struct", "if(id > 0, array(struct(), struct()), array())"),
+    ("map_key", "if(id > 0, map(struct(), id), map())"),
+]
+
+
+@allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+@pytest.mark.skipif(not is_hive_available(), reason="Hive is missing")
+@pytest.mark.parametrize("convert_metastore", [False, True], ids=["hive_serde", "convert_metastore"])
+def test_hive_parquet_ctas_empty_struct(spark_tmp_table_factory, convert_metastore):
+    conf = {"spark.sql.hive.convertMetastoreParquet": convert_metastore}
+    for _, expr in _HIVE_EMPTY_STRUCT_EXPRS:
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"CREATE TABLE {tbl} STORED AS PARQUET AS SELECT id, {e} AS s FROM range(3)"),
+            spark_tmp_table_factory.get(),
+            ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+            "Cannot write a schema with an empty group",
+            conf=conf)
+
+
+@allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+@pytest.mark.skipif(not is_hive_available(), reason="Hive is missing")
+@pytest.mark.parametrize("convert_metastore", [False, True], ids=["hive_serde", "convert_metastore"])
+def test_hive_parquet_insert_empty_struct(spark_tmp_table_factory, convert_metastore):
+    conf = {"spark.sql.hive.convertMetastoreParquet": convert_metastore}
+    for _, expr in _HIVE_EMPTY_STRUCT_EXPRS:
+        def setup_table(spark, tbl, e=expr):
+            schema = spark.range(1).selectExpr("id", f"{e} AS s").schema
+            ddl = ", ".join(f"{field.name} {field.dataType.simpleString()}" for field in schema)
+            spark.sql(f"CREATE TABLE {tbl} ({ddl}) STORED AS PARQUET")
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"INSERT INTO {tbl} SELECT id, {e} AS s FROM range(3)"),
+            spark_tmp_table_factory.get(),
+            ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+            "Cannot write a schema with an empty group",
+            conf=conf,
+            setup_func=setup_table)
+
+
+@allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+@pytest.mark.skipif(not is_hive_available(), reason="Hive is missing")
+def test_hive_parquet_bucketed_write_empty_struct(spark_tmp_table_factory):
+    def setup_table(spark, tbl):
+        spark.sql(f"CREATE TABLE {tbl} (id BIGINT, s STRUCT<>) "
+                  "CLUSTERED BY (id, s) INTO 4 BUCKETS STORED AS PARQUET")
+    assert_gpu_fallback_write_error(
+        lambda spark, tbl: spark.sql(
+            f"INSERT INTO {tbl} SELECT id, if(id > 0, struct(), null) AS s FROM range(3)"),
+        spark_tmp_table_factory.get(),
+        ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+        "Cannot write a schema with an empty group",
+        conf=_write_to_hive_conf,
+        setup_func=setup_table)
 
 
 @allow_non_gpu(*(non_utc_allow))

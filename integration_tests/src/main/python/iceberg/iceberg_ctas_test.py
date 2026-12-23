@@ -22,13 +22,15 @@ from pyspark.sql.types import ArrayType, BinaryType, TimestampType
 from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture,
                      assert_equal_with_local_sort, assert_gpu_and_cpu_are_equal_collect,
                      assert_gpu_fallback_collect, assert_gpu_fallback_write,
-                     assert_gpu_fallback_write_sql, collect_plan_nodes)
+                     assert_gpu_fallback_write_error, assert_gpu_fallback_write_sql,
+                     collect_plan_nodes)
 from conftest import is_iceberg_remote_catalog, spark_jvm
 from data_gen import gen_df, copy_and_update, long_gen, RepeatSeqGen
 from iceberg import (
     iceberg_format_versions, create_iceberg_table, iceberg_base_table_cols, iceberg_gens_list,
     iceberg_full_gens_list, get_full_table_name, iceberg_write_enabled_conf,
-    iceberg_unsupported_mark, _build_tblprops, ctas_partition_transforms, supports_iceberg_v3,
+    iceberg_unsupported_mark, _build_tblprops, _BASE_TBLPROPS_SQL, ctas_partition_transforms,
+    supports_iceberg_v3,
     ICEBERG_V3_UNSUPPORTED_REASON, supports_iceberg_row_lineage_inheritance,
     ICEBERG_ROW_LINEAGE_INHERITANCE_UNSUPPORTED_REASON, row_lineage_df, read_parquet_schema)
 from marks import (iceberg, ignore_order, allow_non_gpu, allow_non_gpu_conditional,
@@ -48,6 +50,28 @@ _BINARY_CTAS_GEN_LISTS = [
         [[bytearray(b"")], [bytearray(b"a"), bytearray(b"")], [], None, [bytearray(b"xyz")]],
         data_type=ArrayType(BinaryType())))]
 ]
+
+
+@iceberg_fast_test
+@iceberg
+@allow_non_gpu("AtomicCreateTableAsSelectExec", "AppendDataExec", "ExecutedCommandExec",
+               "DataWritingCommandExec", "WriteFilesExec")
+def test_iceberg_ctas_empty_struct(spark_tmp_table_factory):
+    exprs = [
+        "if(id > 0, struct(), null)",
+        "if(id > 0, array(struct(), struct()), array())",
+        "map(id, if(id > 0, struct(), null))",
+    ]
+    for expr in exprs:
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"CREATE TABLE {tbl} USING iceberg {_BASE_TBLPROPS_SQL} AS "
+                f"SELECT id, {e} AS c FROM range(3)"),
+            get_full_table_name(spark_tmp_table_factory),
+            ["AtomicCreateTableAsSelectExec", "AppendDataExec", "ExecutedCommandExec",
+             "DataWritingCommandExec", "WriteFilesExec"],
+            "Cannot write a schema with an empty group",
+            conf=iceberg_write_enabled_conf)
 
 
 def _props_to_sql(table_prop: Dict[str, str]) -> str:

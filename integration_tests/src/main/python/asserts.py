@@ -1005,3 +1005,54 @@ def with_cpu_sql(df_fun, table_name, sql, conf=None, debug=False):
         else:
             return spark.sql(sql)
     assert_gpu_and_cpu_are_equal_collect(do_it_all, conf, is_cpu_first=is_cpu_first)
+
+EMPTY_STRUCT_WRITE_EXPRS = [
+    ("top_level", "if(id > 0, struct(), null)"),
+    ("nested_struct", "named_struct('a', id, 'e', if(id > 0, struct(), null))"),
+    ("array_of_empty_struct", "if(id > 0, array(struct(), struct()), array())"),
+    ("array_of_nested_struct",
+     "if(id > 0, array(named_struct('a', id, 'e', struct())), array())"),
+    ("nested_array",
+     "if(id > 0, array(array(named_struct('a', id, 'e', struct()))), array())"),
+    ("map_value", "map(id, if(id > 0, struct(), null))"),
+    ("map_key", "if(id > 0, map(struct(), id), map())"),
+]
+
+
+def assert_gpu_fallback_write_error(write_func, base_target, cpu_fallback_class_name_list,
+                                    error_message, conf={}, setup_func=None):
+    """
+    Verify that both CPU and GPU writes fail with the expected error AND that the GPU write
+    actually fell back to CPU for one of the expected operators.
+    """
+    if isinstance(cpu_fallback_class_name_list, str):
+        cpu_fallback_class_name_list = [cpu_fallback_class_name_list]
+    if setup_func is not None:
+        with_cpu_session(lambda spark: setup_func(spark, base_target + "_cpu"), conf=conf)
+        with_cpu_session(lambda spark: setup_func(spark, base_target + "_gpu"), conf=conf)
+
+    collect_data_or_exception(
+        lambda: with_cpu_session(lambda spark: write_func(spark, base_target + "_cpu"), conf=conf),
+        error_message,
+        expect_exception=True)
+
+    def run_gpu_with_capture(spark):
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCapture()
+        try:
+            collect_data_or_exception(
+                lambda: write_func(spark, base_target + "_gpu"),
+                error_message,
+                expect_exception=True)
+            plans = list(callback.getResultsWithTimeout(10000))
+        finally:
+            callback.endCapture()
+        assert plans, "Expected at least one captured execution plan for GPU fallback write error"
+        assert any(
+            callback.didFallBack(plan, fallback_class)
+            for plan in plans
+            for fallback_class in cpu_fallback_class_name_list
+        ), f"Expected GPU write to fall back to one of {cpu_fallback_class_name_list}, " \
+           f"plans: {[str(p) for p in plans]}"
+
+    with_gpu_session(run_gpu_with_capture, conf=conf)

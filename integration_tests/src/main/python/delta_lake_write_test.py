@@ -16,6 +16,7 @@ import json
 import os
 from contextlib import contextmanager
 from datetime import datetime as _datetime  # data_gen star-import rebinds datetime
+from uuid import uuid4
 import pytz
 import pyspark.sql.functions as f
 import pytest
@@ -88,6 +89,102 @@ delta_part_write_gens = [
 _delta_confs = copy_and_update(writer_confs, delta_writes_enabled_conf,
                                {"spark.sql.legacy.parquet.datetimeRebaseModeInRead": "CORRECTED",
                                 "spark.sql.legacy.parquet.int96RebaseModeInRead": "CORRECTED"})
+
+
+_DELTA_EMPTY_STRUCT_EXPRS = [
+    ("top_level", "if(id > 0, struct(), null)"),
+    ("array_of_empty_struct", "if(id > 0, array(struct(), struct()), array())"),
+    ("map_value", "map(id, if(id > 0, struct(), null))"),
+]
+
+_DELTA_EMPTY_STRUCT_FALLBACK_CLASSES = [
+    "ExecutedCommandExec",
+    "DataWritingCommandExec",
+    "WriteFilesExec",
+    "AtomicCreateTableAsSelectExec",
+    "AppendDataExecV1",
+    "AppendDataExec",
+]
+
+
+_DELTA_EMPTY_STRUCT_ANALYSIS_ERROR = "DELTA_CANNOT_WRITE_EMPTY_SCHEMA"
+_PARQUET_EMPTY_GROUP_ERROR = "Cannot write a schema with an empty group"
+
+
+def _assert_delta_empty_struct_write_error(write_func, base_target, setup_func=None):
+    if setup_func is not None:
+        try:
+            with_cpu_session(
+                lambda spark: setup_func(spark, base_target + "_cpu"), conf=_delta_confs)
+        except Exception as ex:
+            cpu_err = make_exception_info(ex).exconly()
+            check_exception(cpu_err, _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR)
+            collect_data_or_exception(
+                lambda: with_gpu_session(
+                    lambda spark: setup_func(spark, base_target + "_gpu"), conf=_delta_confs),
+                _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR,
+                expect_exception=True)
+            return
+
+    cpu_err = None
+    try:
+        with_cpu_session(lambda spark: write_func(spark, base_target + "_cpu"), conf=_delta_confs)
+    except Exception as ex:
+        cpu_err = make_exception_info(ex).exconly()
+    assert cpu_err is not None, "Expected empty-struct Delta write to fail on CPU"
+
+    if _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR in cpu_err:
+        if setup_func is not None:
+            with_cpu_session(
+                lambda spark: setup_func(spark, base_target + "_gpu"), conf=_delta_confs)
+        collect_data_or_exception(
+            lambda: with_gpu_session(
+                lambda spark: write_func(spark, base_target + "_gpu"), conf=_delta_confs),
+            _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR,
+            expect_exception=True)
+        return
+
+    check_exception(cpu_err, _PARQUET_EMPTY_GROUP_ERROR)
+    assert_gpu_fallback_write_error(
+        write_func,
+        base_target + "_fallback",
+        _DELTA_EMPTY_STRUCT_FALLBACK_CLASSES,
+        _PARQUET_EMPTY_GROUP_ERROR,
+        conf=_delta_confs,
+        setup_func=setup_func)
+
+
+@delta_lake
+@allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow, delta_optimized_write_fallback_allow,
+               "DataWritingCommandExec", "WriteFilesExec")
+def test_delta_write_empty_struct(spark_tmp_path):
+    for name, expr in _DELTA_EMPTY_STRUCT_EXPRS:
+        def write(spark, path, e=expr):
+            # A failed Delta write may leave a log directory. Give each attempt a fresh path.
+            spark.range(3).selectExpr("id", f"{e} AS c").write.format("delta").save(f"{path}/{uuid4()}")
+        _assert_delta_empty_struct_write_error(write, f"{spark_tmp_path}/empty_struct_{name}")
+
+
+@delta_lake
+@allow_non_gpu(*delta_meta_allow, delta_write_fallback_allow, delta_optimized_write_fallback_allow,
+               "CreateTableExec", "DataWritingCommandExec", "WriteFilesExec",
+               "AtomicCreateTableAsSelectExec", "AppendDataExecV1", "AppendDataExec")
+def test_delta_sql_write_empty_struct(spark_tmp_table_factory):
+    for _, expr in _DELTA_EMPTY_STRUCT_EXPRS:
+        _assert_delta_empty_struct_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"CREATE TABLE {tbl} USING delta AS SELECT id, {e} AS c FROM range(3)"),
+            spark_tmp_table_factory.get())
+
+        def setup_insert(spark, tbl, e=expr):
+            schema = spark.range(1).selectExpr("id", f"{e} AS c").schema
+            ddl = ", ".join(f"{field.name} {field.dataType.simpleString()}" for field in schema)
+            spark.sql(f"CREATE TABLE {tbl} ({ddl}) USING delta")
+        _assert_delta_empty_struct_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"INSERT INTO {tbl} SELECT id, {e} AS c FROM range(3)"),
+            spark_tmp_table_factory.get(),
+            setup_func=setup_insert)
 
 
 def _physical_parquet_schema(spark, table):
