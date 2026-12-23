@@ -304,9 +304,21 @@ public class GpuColumnVector extends GpuColumnVectorBase {
       }
     }
 
-    private ai.rapids.cudf.ColumnVector buildOnDevice(int builderIndex) {
+    private void finishColumn(int builderIndex) {
       finishChunk(builderIndex);
       finishGrowingBuilder(builderIndex);
+      // A zero-row Arrow copy never opens a chunk, but every field needs a piece.
+      if (pieces.get(builderIndex).isEmpty()) {
+        StructField field = fields[builderIndex];
+        try (RapidsHostColumnBuilder empty =
+                 new RapidsHostColumnBuilder(convertFrom(field.dataType(), field.nullable()), 0)) {
+          pieces.get(builderIndex).add(empty.build());
+        }
+      }
+    }
+
+    private ai.rapids.cudf.ColumnVector buildOnDevice(int builderIndex) {
+      finishColumn(builderIndex);
       return HostColumnarToGpu.concatenateOnDevice(pieces.get(builderIndex));
     }
 
@@ -355,14 +367,16 @@ public class GpuColumnVector extends GpuColumnVectorBase {
         throw new IllegalStateException("buildHostColumnPieces cannot be called more than once");
       }
       for (int i = 0; i < fields.length; i++) {
-        finishChunk(i);
-        finishGrowingBuilder(i);
+        finishColumn(i);
       }
       HostColumnVector[][] result = new HostColumnVector[fields.length][];
       for (int i = 0; i < fields.length; i++) {
         List<HostColumnVector> colPieces = pieces.get(i);
-        result[i] = colPieces.toArray(new HostColumnVector[0]);
-        colPieces.clear();
+        result[i] = colPieces.toArray(new HostColumnVector[colPieces.size()]);
+      }
+      // Keep ownership in the builder until all the arrays have been allocated.
+      for (int i = 0; i < fields.length; i++) {
+        pieces.get(i).clear();
       }
       hostPiecesReleased = true;
       return result;
@@ -507,10 +521,10 @@ public class GpuColumnVector extends GpuColumnVectorBase {
 
     @Override
     public HostColumnVector[][] buildHostColumnPieces() {
+      HostColumnVector[][] result = new HostColumnVector[builders.length][1];
       HostColumnVector[] cols = buildHostColumns();
-      HostColumnVector[][] result = new HostColumnVector[cols.length][];
       for (int i = 0; i < cols.length; i++) {
-        result[i] = new HostColumnVector[] { cols[i] };
+        result[i][0] = cols[i];
       }
       return result;
     }

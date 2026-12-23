@@ -20,7 +20,8 @@ import java.util.{ArrayList, Optional}
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{DType, HostColumnVector, HostColumnVectorCore, HostMemoryBuffer}
+import ai.rapids.cudf.{ColumnView, DType, HostColumnVector, HostColumnVectorCore,
+  HostMemoryBuffer}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
@@ -37,9 +38,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * data buffer for fixed-width columns is logically sliced (shared memory), but validity and
  * offset buffers are copied to ensure correct semantics for the sliced row range.
  *
- * Memory management uses reference counting: each instance increments the reference count
- * of the host columns on construction and decrements it on close. The host columns are
- * freed when the last reference is closed.
+ * Each range owns one reference to every piece. Splits share the pieces until the last
+ * range is closed.
  *
  * @param columnPieces The underlying host column pieces per column (shared across splits)
  * @param totalHostRows Total row count across each column's pieces
@@ -48,108 +48,83 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * @param dataTypes The Spark data types for each column
  */
 class HostColumnarBatchWithRowRange private (
-    val columnPieces: Array[Array[HostColumnVector]],
+    private val columnPieces: Array[Array[HostColumnVector]],
     val totalHostRows: Int,
     val startRow: Int,
     val numRows: Int,
-    val dataTypes: Array[DataType]) extends AutoCloseable {
+    val dataTypes: Array[DataType],
+    takeOwnership: Boolean = false) extends AutoCloseable {
 
-  require(columnPieces != null, "columnPieces cannot be null")
-  require(columnPieces.length == dataTypes.length,
-    s"columnPieces length (${columnPieces.length}) must match dataTypes length " +
-      s"(${dataTypes.length})")
-  require(totalHostRows >= 0, s"totalHostRows must be non-negative, got $totalHostRows")
-  require(startRow >= 0, s"startRow must be non-negative, got $startRow")
-  require(numRows >= 0, s"numRows must be non-negative, got $numRows")
-
-  // Increment ref count for the host column pieces.
-  columnPieces.foreach(_.foreach(_.incRefCount()))
-
-  /**
-   * Copy the specified row range from host columns to GPU and return a ColumnarBatch.
-   * This is the main entry point for GPU transfer.
-   */
-  def copyToGpu(): ColumnarBatch = {
-    if (columnPieces.isEmpty) {
-      return new ColumnarBatch(Array.empty, numRows)
+  if (!takeOwnership) {
+    var i = 0
+    while (i < columnPieces.length) {
+      val pieces = columnPieces(i)
+      var j = 0
+      while (j < pieces.length) {
+        pieces(j).incRefCount()
+        j += 1
+      }
+      i += 1
     }
+  }
 
-    require(startRow <= totalHostRows,
-      s"startRow=$startRow > totalHostRows=$totalHostRows")
-    require(startRow + numRows <= totalHostRows,
-      s"startRow+numRows=${startRow + numRows} > totalHostRows=$totalHostRows")
+  def copyToGpu(): ColumnarBatch = {
+    val fullBatch = startRow == 0 && numRows == totalHostRows
+    val gpuColumns = new Array[org.apache.spark.sql.vectorized.ColumnVector](columnPieces.length)
+    closeOnExcept(gpuColumns) { _ =>
+      var i = 0
+      while (i < columnPieces.length) {
+        val deviceColumn = if (fullBatch) {
+          HostColumnarBatchWithRowRange.concatenateOnDevice(columnPieces(i))
+        } else {
+          copyColumnRangeToDevice(columnPieces(i))
+        }
+        closeOnExcept(deviceColumn) { col =>
+          gpuColumns(i) = GpuColumnVector.from(col, dataTypes(i))
+        }
+        i += 1
+      }
+      new ColumnarBatch(gpuColumns, numRows)
+    }
+  }
 
-    if (startRow == 0 && numRows == totalHostRows) {
-      copyAllToGpu()
+  private def copyPieceToDevice(
+      piece: HostColumnVector,
+      offset: Int,
+      rows: Int): ai.rapids.cudf.ColumnVector = {
+    if (offset == 0 && rows == piece.getRowCount) {
+      piece.copyToDevice()
     } else {
-      copyRangeToGpu()
+      withResource(sliceHostColumn(piece, offset, rows))(_.copyToDevice())
     }
   }
 
   private def copyColumnRangeToDevice(
-      pieces: Array[HostColumnVector],
-      startRow: Int,
-      numRows: Int): ai.rapids.cudf.ColumnVector = {
-    if (pieces.length == 1 || numRows == 0) {
-      withResource(sliceHostColumn(pieces(0), if (numRows == 0) 0 else startRow, numRows)) {
-        slicedHost => slicedHost.copyToDevice()
-      }
+      pieces: Array[HostColumnVector]): ai.rapids.cudf.ColumnVector = {
+    // Only nonempty splits reach this path. Skip empty pieces at the start of the range.
+    var idx = 0
+    var offset = startRow
+    while (offset >= pieces(idx).getRowCount) {
+      offset -= pieces(idx).getRowCount.toInt
+      idx += 1
+    }
+    if (numRows <= pieces(idx).getRowCount - offset) {
+      copyPieceToDevice(pieces(idx), offset, numRows)
     } else {
-      val rangeEnd = startRow + numRows
-      withResource(new ArrayBuffer[ai.rapids.cudf.ColumnVector]()) { devicePieces =>
-        var pieceStart = 0
-        var idx = 0
-        while (idx < pieces.length && pieceStart < rangeEnd) {
+      withResource(new ArrayBuffer[ColumnView](pieces.length - idx)) { devicePieces =>
+        var remaining = numRows
+        while (remaining > 0) {
           val piece = pieces(idx)
-          val pieceRows = piece.getRowCount.toInt
-          val pieceEnd = pieceStart + pieceRows
-          if (pieceEnd > startRow && pieceRows > 0) {
-            val ovStart = math.max(startRow, pieceStart) - pieceStart
-            val ovEnd = math.min(rangeEnd, pieceEnd) - pieceStart
-            val ovRows = ovEnd - ovStart
-            val devCol = if (ovStart == 0 && ovRows == pieceRows) {
-              piece.copyToDevice()
-            } else {
-              withResource(sliceHostColumn(piece, ovStart, ovRows)) { slicedHost =>
-                slicedHost.copyToDevice()
-              }
-            }
-            devicePieces += devCol
+          val rows = math.min(remaining, piece.getRowCount.toInt - offset)
+          if (rows > 0) {
+            devicePieces += copyPieceToDevice(piece, offset, rows)
+            remaining -= rows
           }
-          pieceStart = pieceEnd
+          offset = 0
           idx += 1
         }
-        if (devicePieces.length == 1) {
-          devicePieces.remove(0)
-        } else {
-          ai.rapids.cudf.ColumnVector.concatenate(devicePieces.toSeq: _*)
-        }
+        ai.rapids.cudf.ColumnVector.concatenate(devicePieces.toArray: _*)
       }
-    }
-  }
-
-  private def copyAllToGpu(): ColumnarBatch = {
-    val gpuColumns = new Array[org.apache.spark.sql.vectorized.ColumnVector](columnPieces.length)
-    closeOnExcept(gpuColumns) { _ =>
-      for (i <- columnPieces.indices) {
-        closeOnExcept(HostColumnarToGpu.concatenateOnDevice(columnPieces(i))) { deviceColumn =>
-          gpuColumns(i) = GpuColumnVector.from(deviceColumn, dataTypes(i))
-        }
-      }
-      new ColumnarBatch(gpuColumns, numRows)
-    }
-  }
-
-  private def copyRangeToGpu(): ColumnarBatch = {
-    // Avoid copying full device columns and then slicing, which can still OOM.
-    val gpuColumns = new Array[org.apache.spark.sql.vectorized.ColumnVector](columnPieces.length)
-    closeOnExcept(gpuColumns) { _ =>
-      for (i <- columnPieces.indices) {
-        closeOnExcept(copyColumnRangeToDevice(columnPieces(i), startRow, numRows)) { deviceColumn =>
-          gpuColumns(i) = GpuColumnVector.from(deviceColumn, dataTypes(i))
-        }
-      }
-      new ColumnarBatch(gpuColumns, numRows)
     }
   }
 
@@ -326,7 +301,7 @@ class HostColumnarBatchWithRowRange private (
    * The host columns will be freed when the last reference is closed.
    */
   override def close(): Unit = {
-    columnPieces.flatten.safeClose()
+    HostColumnarBatchWithRowRange.closePieces(columnPieces)
   }
 
   override def toString: String = {
@@ -336,6 +311,45 @@ class HostColumnarBatchWithRowRange private (
 }
 
 object HostColumnarBatchWithRowRange {
+
+  private[rapids] def concatenateOnDevice(
+      pieces: Array[HostColumnVector]): ai.rapids.cudf.ColumnVector = {
+    require(pieces != null && pieces.nonEmpty, "pieces cannot be null or empty")
+    if (pieces.length == 1) {
+      pieces(0).copyToDevice()
+    } else {
+      withResource(pieces.safeMap(_.copyToDevice())) { onDevice =>
+        ai.rapids.cudf.ColumnVector.concatenate(onDevice: _*)
+      }
+    }
+  }
+
+  private def closePieces(
+      columns: Array[Array[HostColumnVector]],
+      error: Throwable = null): Unit = {
+    var failures: CloseFailures = null
+    var i = 0
+    while (columns != null && i < columns.length) {
+      val pieces = columns(i)
+      var j = 0
+      while (pieces != null && j < pieces.length) {
+        try {
+          pieces(j).safeClose()
+        } catch {
+          case t: Throwable =>
+            if (failures == null) {
+              failures = new CloseFailures(error)
+            }
+            failures.add(t)
+        }
+        j += 1
+      }
+      i += 1
+    }
+    if (failures != null) {
+      failures.finish()
+    }
+  }
 
   /**
    * Split a HostColumnarBatchWithRowRange in half by rows.
@@ -380,7 +394,14 @@ object HostColumnarBatchWithRowRange {
       hostColumns: Array[HostColumnVector],
       numRows: Int,
       dataTypes: Array[DataType]): HostColumnarBatchWithRowRange = {
-    fromPieces(hostColumns.map(Array(_)), numRows, dataTypes)
+    require(hostColumns != null, "hostColumns cannot be null")
+    val pieces = new Array[Array[HostColumnVector]](hostColumns.length)
+    var i = 0
+    while (i < hostColumns.length) {
+      pieces(i) = Array(hostColumns(i))
+      i += 1
+    }
+    fromPieces(pieces, numRows, dataTypes)
   }
 
   /**
@@ -392,15 +413,50 @@ object HostColumnarBatchWithRowRange {
       columnPieces: Array[Array[HostColumnVector]],
       numRows: Int,
       dataTypes: Array[DataType]): HostColumnarBatchWithRowRange = {
-    columnPieces.zipWithIndex.foreach { case (pieces, i) =>
-      require(pieces != null && pieces.nonEmpty,
-        s"columnPieces($i) cannot be null or empty")
-      val colRows = pieces.iterator.map(_.getRowCount).sum
+    validatePieces(columnPieces, numRows, dataTypes)
+    new HostColumnarBatchWithRowRange(columnPieces, numRows, 0, numRows, dataTypes)
+  }
+
+  /** Takes ownership of the builder's pieces, including on validation failure. */
+  private[rapids] def fromOwnedPieces(
+      columnPieces: Array[Array[HostColumnVector]],
+      numRows: Int,
+      dataTypes: Array[DataType]): HostColumnarBatchWithRowRange = {
+    try {
+      validatePieces(columnPieces, numRows, dataTypes)
+      new HostColumnarBatchWithRowRange(columnPieces, numRows, 0, numRows, dataTypes,
+        takeOwnership = true)
+    } catch {
+      case t: Throwable =>
+        closePieces(columnPieces, t)
+        throw t
+    }
+  }
+
+  private def validatePieces(
+      columnPieces: Array[Array[HostColumnVector]],
+      numRows: Int,
+      dataTypes: Array[DataType]): Unit = {
+    require(columnPieces != null, "columnPieces cannot be null")
+    require(dataTypes != null, "dataTypes cannot be null")
+    require(columnPieces.length == dataTypes.length,
+      s"columnPieces length (${columnPieces.length}) must match dataTypes length " +
+        s"(${dataTypes.length})")
+    require(numRows >= 0, s"numRows must be non-negative, got $numRows")
+    var i = 0
+    while (i < columnPieces.length) {
+      val pieces = columnPieces(i)
+      require(pieces != null && pieces.nonEmpty, s"columnPieces($i) cannot be null or empty")
+      var colRows = 0L
+      var j = 0
+      while (j < pieces.length) {
+        require(pieces(j) != null, s"columnPieces($i)($j) cannot be null")
+        colRows += pieces(j).getRowCount
+        j += 1
+      }
       require(colRows == numRows,
         s"numRows ($numRows) must match columnPieces($i) rowCount ($colRows)")
+      i += 1
     }
-    // The caller keeps its own reference to the host pieces and closes it. This instance takes
-    // another one, so the pieces stay valid until it is closed.
-    new HostColumnarBatchWithRowRange(columnPieces, numRows, 0, numRows, dataTypes)
   }
 }

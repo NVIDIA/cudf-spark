@@ -627,7 +627,23 @@ abstract class AbstractGpuCoalesceIterator(
     isLastBatch
   }
 
-  var wasLastBatch: Boolean = false
+  private var wasLastBatch: Boolean = false
+
+  private def nextRetryBatch(isLastBatch: Boolean): ColumnarBatch = {
+    val batch = coalesceBatchIterator.next()
+    if (!coalesceBatchIterator.hasNext) {
+      // Drop the exhausted iterator before decoding the next group of input batches.
+      coalesceBatchIterator = Iterator.empty
+      if (isLastBatch) {
+        GpuColumnVector.tagAsFinalBatch(batch)
+      }
+    } else {
+      wasLastBatch = isLastBatch
+    }
+    numOutputRows += batch.numRows()
+    numOutputBatches += 1
+    batch
+  }
 
   /**
    * Each call to next() will combine batches according to the goal specified.
@@ -648,15 +664,9 @@ abstract class AbstractGpuCoalesceIterator(
   override def next(): ColumnarBatch = withResource(
     new MetricRange(Seq(opTime), excludeMetric = Seq(streamTime))) { _ =>
     if (coalesceBatchIterator.hasNext) {
-      val batch = NvtxIdWithMetrics(concatNvtxId, concatTime) {
-        coalesceBatchIterator.next()
+      NvtxIdWithMetrics(concatNvtxId, concatTime) {
+        nextRetryBatch(wasLastBatch)
       }
-      if (wasLastBatch && !coalesceBatchIterator.hasNext) {
-        GpuColumnVector.tagAsFinalBatch(batch)
-      }
-      numOutputRows += batch.numRows()
-      numOutputBatches += 1
-      batch
     } else {
       // reset batch state
       batchInitialized = false
@@ -668,17 +678,7 @@ abstract class AbstractGpuCoalesceIterator(
           goal match {
             case _: SplittableGoal if supportsRetryIterator =>
               coalesceBatchIterator = getCoalesceRetryIterator
-              val batch = coalesceBatchIterator.next()
-              if (isLastBatch) {
-                if (!coalesceBatchIterator.hasNext) {
-                  GpuColumnVector.tagAsFinalBatch(batch)
-                } else {
-                  wasLastBatch = true // but couldn't mark this one because there are leftovers
-                }
-              }
-              numOutputRows += batch.numRows()
-              numOutputBatches += 1
-              batch
+              nextRetryBatch(isLastBatch)
             case _ =>
               val singleBatch = concatAllAndPutOnGPU()
               if (isLastBatch) {

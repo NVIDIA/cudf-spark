@@ -93,17 +93,12 @@ object HostColumnarToGpu extends Logging {
   /** Copies the host pieces of a column to the GPU and concatenates them there. */
   def concatenateOnDevice(
       pieces: java.util.List[HostColumnVector]): ai.rapids.cudf.ColumnVector = {
-    concatenateOnDevice(pieces.toArray(new Array[HostColumnVector](pieces.size())))
-  }
-
-  private[rapids] def concatenateOnDevice(
-      pieces: Array[HostColumnVector]): ai.rapids.cudf.ColumnVector = {
-    if (pieces.length == 1) {
-      pieces(0).copyToDevice()
+    require(pieces != null && !pieces.isEmpty, "pieces cannot be null or empty")
+    if (pieces.size() == 1) {
+      pieces.get(0).copyToDevice()
     } else {
-      withResource(pieces.safeMap(_.copyToDevice())) { onDevice =>
-        ai.rapids.cudf.ColumnVector.concatenate(onDevice: _*)
-      }
+      HostColumnarBatchWithRowRange.concatenateOnDevice(
+        pieces.toArray(new Array[HostColumnVector](pieces.size())))
     }
   }
 
@@ -262,7 +257,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
 
   var batchBuilder: GpuColumnVector.GpuColumnarBatchBuilderBase = _
   var totalRows = 0
-  private val dataTypes: Array[DataType] = schema.fields.map(_.dataType)
+  private val dataTypes = GpuColumnVector.extractTypes(schema)
 
   // Arrow vectors of these types are copied in bulk, see HostColumnarToGpu.arrowBulkCopy
   private def arrowTypesSupported(schema: StructType): Boolean = {
@@ -348,9 +343,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
     val hostPieces = RmmRapidsRetryIterator.withRetryNoSplit {
       batchBuilder.buildHostColumnPieces()
     }
-    val hostBatch = withResource(hostPieces.flatten) { _ =>
-      HostColumnarBatchWithRowRange.fromPieces(hostPieces, totalRows, dataTypes)
-    }
+    val hostBatch = HostColumnarBatchWithRowRange.fromOwnedPieces(hostPieces, totalRows, dataTypes)
     closeOnExcept(hostBatch) { batch =>
       GpuSemaphore.acquireIfNecessary(TaskContext.get())
       batch
