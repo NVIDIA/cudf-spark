@@ -58,8 +58,9 @@ case class GpuDriverlessBroadcastHashJoinExec(
       .asInstanceOf[GpuDriverlessBroadcastHashJoinExec]
     // The saved broadcast is not a child, so the normal traversal leaves its expression IDs
     // unchanged. Normalize it too so independently reconstructed joins can share their work.
-    canonical.copy(fallbackBroadcast = canonical.fallbackBroadcast.canonicalized
-      .asInstanceOf[GpuBroadcastExchangeExec])
+    // It is transient, so it is null when a task canonicalizes a subquery that holds this join.
+    canonical.copy(fallbackBroadcast = Option(canonical.fallbackBroadcast)
+      .map(_.canonicalized.asInstanceOf[GpuBroadcastExchangeExec]).orNull)
   }
 
   override def requiredChildDistribution: Seq[Distribution] =
