@@ -266,9 +266,12 @@ private[rapids] object GpuCollectionExpressionOverrides {
       ExprChecks.binaryProject(
         TypeSig.BOOLEAN,
         TypeSig.BOOLEAN,
-        ("array", TypeSig.ARRAY.nested(TypeSig.commonCudfTypes + TypeSig.NULL),
-          TypeSig.ARRAY.nested(TypeSig.all)),
-        ("key", TypeSig.commonCudfTypes, TypeSig.all)),
+        ("array", TypeSig.ARRAY.nested(TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 + TypeSig.NULL
+            + TypeSig.ARRAY + TypeSig.STRUCT + TypeSig.BINARY),
+          TypeSig.ARRAY.nested(TypeSig.orderable)),
+        ("key", (TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 + TypeSig.NULL +
+            TypeSig.ARRAY + TypeSig.STRUCT + TypeSig.BINARY).nested(),
+          TypeSig.orderable)),
       ArrayContainsRuleMeta),
     expr[ArrayPosition](
       "Returns the (1-based) index of the first matching element of the array as long, " +
