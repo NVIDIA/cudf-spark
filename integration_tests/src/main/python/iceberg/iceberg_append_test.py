@@ -313,10 +313,7 @@ def test_iceberg_v3_write_default_evolution(spark_tmp_table_factory):
         is_not_utc(), "ProjectExec", "Cast", "AnsiCast")),
     pytest.param("timestamptz", marks=allow_non_gpu_conditional(
         is_not_utc(), "ProjectExec", "Cast", "AnsiCast")),
-    pytest.param("binary", marks=pytest.mark.skipif(
-        is_iceberg_remote_catalog(),
-        reason="Remote catalogs can fail on binary initial defaults. "
-               "See https://github.com/NVIDIA/cudf-spark/issues/17078.")),
+    "binary",
     "struct"])
 @allow_non_gpu("LocalTableScanExec")
 def test_iceberg_write_default_types(spark_tmp_table_factory, default_type):
@@ -395,9 +392,6 @@ def test_iceberg_write_default_types(spark_tmp_table_factory, default_type):
 
 @iceberg
 @pytest.mark.skipif(not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
-@pytest.mark.skipif(is_iceberg_remote_catalog(),
-                    reason="Remote catalogs can fail on binary/fixed initial defaults. "
-                           "See https://github.com/NVIDIA/cudf-spark/issues/17078.")
 @allow_non_gpu("LocalTableScanExec", "BatchScanExec", "ColumnarToRowExec")
 def test_iceberg_append_initial_only_default(spark_tmp_table_factory):
     base = get_full_table_name(spark_tmp_table_factory)
@@ -433,7 +427,6 @@ def test_iceberg_append_initial_only_default(spark_tmp_table_factory):
 
 @iceberg
 @ignore_order(local=True)
-@pytest.mark.skipif(is_iceberg_remote_catalog(), reason="Remote catalogs can fail on fixed defaults (#17078)")
 @pytest.mark.skipif(not supports_iceberg_v3, reason=ICEBERG_V3_UNSUPPORTED_REASON)
 @allow_non_gpu("AppendDataExec")
 def test_iceberg_append_write_only_default_fallback(spark_tmp_table_factory):
