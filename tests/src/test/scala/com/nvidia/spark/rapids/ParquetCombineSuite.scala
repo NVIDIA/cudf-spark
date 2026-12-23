@@ -395,6 +395,15 @@ class ParquetCombineSuite extends RmmSparkRetrySuiteBase {
     }
   }
 
+  test("combining is disabled when corrupt files are ignored") {
+    withResource(new Reader(ordered = true)) { reader =>
+      assert(reader.canUseCombine)
+    }
+    withResource(new Reader(ordered = true, ignoreCorrupt = true)) { reader =>
+      assert(!reader.canUseCombine)
+    }
+  }
+
   for (ignoreCorrupt <- Seq(false, true);
       mode <- Seq("threshold-zero", "input-file");
       rows <- Seq(Int.MaxValue.toLong, Int.MaxValue.toLong + 1)) {

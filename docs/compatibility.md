@@ -527,13 +527,10 @@ differ on malformed pages as follows:
   prefix/suffix counts, `DELTA_LENGTH_BYTE_ARRAY` pages with fewer lengths than declared values,
   and `PLAIN` `BINARY` negative or out-of-page lengths are rejected during GPU decoding with a
   `CudfException` instead of `ParquetDecodingException`. With `spark.sql.files.ignoreCorruptFiles=true`,
-  the GPU reader skips the corrupt chunk and remaining content in that file (retaining valid files
-  in separate partitions or under `PERFILE`, as well as any earlier row-group chunks already
-  emitted before the corrupt chunk), whereas the CPU reader may retain rows already decoded from
-  earlier valid pages within the same row group. However, when a valid file and a corrupt file
-  share a partition under `MULTITHREADED` or `COALESCING` with combine mode enabled, combine mode
-  can merge both files into a single buffer and drop the valid file's rows as well
-  ([#17620](https://github.com/NVIDIA/cudf-spark/issues/17620)).
+  the GPU reader disables multi-file combine mode and skips the corrupt chunk and remaining content
+  in that file (retaining valid files across partitions and within the same partition, as well as
+  any earlier row-group chunks already emitted before the corrupt chunk), whereas the CPU reader
+  may retain rows already decoded from earlier valid pages within the same row group.
 - `RLE` / bit-packed pages: fastparquet releases before 2026.9.0 can write a bit-packed run that
   declares more groups than are needed to encode a nullable page when the value count is a multiple
   of eight (fastparquet writes NaN as null by default). Spark 4.0.5+, 4.1.4+, and 4.2.1+ still

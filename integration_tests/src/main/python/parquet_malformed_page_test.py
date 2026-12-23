@@ -390,10 +390,13 @@ def test_cpu_rejects_malformed_parquet_skip_path(spark_tmp_path, case_name):
         "spark.sql.parquet.filterPushdown": "true",
         "spark.hadoop.parquet.filter.columnindex.enabled": "true",
     }
-    with pytest.raises(Exception, match="ParquetDecodingException"):
+    with pytest.raises(Exception, match="ParquetDecodingException") as exc_info:
         with_cpu_session(
             lambda spark: spark.read.parquet(data_path).filter("id >= 10").collect(),
             conf=_cpu_read_conf(extra=extra))
+    if case_name == "skip_plain_int32_short_page":
+        assert "Failed to skip" in str(exc_info.value), (
+            f"Expected column-index skip error for {case_name}, got: {exc_info.value}")
 
 
 @pytest.mark.spark_job_timeout(seconds=READ_TIMEOUT_SECONDS)
@@ -485,7 +488,7 @@ def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
 
     # FilePartitionShims.splitFiles orders files by byte length descending; straddling
     # the malformed file's length guarantees [valid_large, malformed, valid_small] order
-    # within the single partition so PERFILE must advance past the corrupt middle file.
+    # within the single partition so each reader must advance past the corrupt middle file.
     large_len = _file_length(valid_large_path)
     malformed_len = _file_length(malformed_path)
     small_len = _file_length(valid_small_path)
@@ -519,7 +522,6 @@ def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
     expected_valid = sorted(
         _expected_valid_values(case_name) * 4 + _expected_valid_small_values(case_name)
     )
-    expect_combine_drop = defect is None and reader_type in ("MULTITHREADED", "COALESCING")
 
     if _has_spark_parquet_page_hardening():
         cpu_rows = with_cpu_session(
@@ -546,17 +548,6 @@ def test_ignore_corrupt_files_same_partition_preserves_valid_file_rows(
             pytest.fail(
                 f"Known GPU defect for {case_name} under same-partition ignoreCorruptFiles=true "
                 "appears fixed; remove it from known defects")
-
-    if expect_combine_drop:
-        if gpu_rows == []:
-            pytest.xfail(
-                "MULTITHREADED/COALESCING combine mode drops valid file rows in the same "
-                "partition under ignoreCorruptFiles=true; "
-                "see https://github.com/NVIDIA/cudf-spark/issues/17620")
-        if sorted(row["value"] for row in gpu_rows) == expected_valid:
-            pytest.fail(
-                f"Known combine-mode defect for {case_name} ({reader_type}) under same-partition "
-                "ignoreCorruptFiles=true appears fixed; remove the #17620 xfail")
 
     assert sorted(row["value"] for row in gpu_rows) == expected_valid
 
