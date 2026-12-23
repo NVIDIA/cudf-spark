@@ -210,7 +210,8 @@ def finish_phase(plan, report, snapshot):
                 and all(isinstance(t, str) and TARGET_RE.fullmatch(t) and t in requested for t in raw_skipped)
                 and len(raw_skipped) == len(set(raw_skipped))):
             omitted = report.get("skipped_targets_omitted", 0)
-            suffix = f" (+{omitted} more)" if type(omitted) is int and 0 < omitted <= MAX_TARGETS else ""
+            max_omitted = len(requested) - len(raw_skipped)
+            suffix = f" (+{omitted} more)" if type(omitted) is int and 0 < omitted <= max_omitted else ""
             print(f"Databricks targeted pytest skipped (not executed): {', '.join(raw_skipped)}{suffix}", flush=True)
         expected = ["databricks", "upstream"] if mode == "CI_PART1" else ["databricks"]
         targeted_skipped_ok = (

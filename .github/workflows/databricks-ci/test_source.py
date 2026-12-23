@@ -3,8 +3,9 @@
 
 """Exercise trusted revision selection and workload results using GitHub API snapshots."""
 
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
 from copy import deepcopy
+import io
 import json
 import os
 from pathlib import Path
@@ -1163,8 +1164,23 @@ def test_impact_zero():
                 '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_two"/>'
                 '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
             )
-            self.assertEqual(run_collect(same_file_xml, same_file_targets, reduced="false"), 0)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(run_collect(same_file_xml, same_file_targets, reduced="false"), 0)
+            self.assertIn("alpha_test.py::test_one", buf.getvalue())
+            self.assertIn("skipping full-shard fallback", buf.getvalue())
             self.assertEqual(run_collect(same_file_xml, same_file_targets, reduced="true"), 0)
+            # Mixed cross-file: alpha_test.py partially skipped (satisfied), sub/beta_test.py zero-execution -> exit 42 naming only beta.
+            mixed_cross_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_two"/>'
+                '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"><skipped/></testcase>'
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(run_collect(mixed_cross_xml, same_file_targets, reduced="false"), 42)
+            self.assertIn("zero executed targets in file(s) (sub/beta_test.py): sub/beta_test.py", buf.getvalue())
+            self.assertNotIn("alpha_test.py::test_one", buf.getvalue())
             # Parametrized partial skip -> None (no fallback).
             param_skip_xml = (
                 '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one[0]"><skipped/></testcase>'

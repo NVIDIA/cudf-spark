@@ -582,12 +582,23 @@ sys.exit(int(sys.argv[1]))
                                 self.assertEqual(render.call_args.args[0]["targets"], tlist)
                         # Controller logs valid requested skipped_targets and ignores spoofed/unrequested entries.
                         buf = io.StringIO()
+                        tlist_multi = [*tlist, f"{tlist[0].split('::', 1)[0]}::test_b", f"{tlist[0].split('::', 1)[0]}::test_c"]
+                        env_multi = workload.attempt_env("aws2", "17.3", "4.0.0", mode, reduced, self.tmp, targets=tlist_multi)
+                        env_multi["DATABRICKS_CLUSTER_ID"] = "owned"
                         with redirect_stdout(buf), \
                                 patch.object(workload, "workspace_api"), patch.object(workload, "command_context"), \
                                 patch.object(workload, "run_driver") as remote:
                             remote.return_value = (
+                                {"ok": True, "exit": 0, "stage": "complete", "junit": [3, 3, 0] if reduced else [4, 3, 0],
+                                 "ready": ["databricks"], "skipped_targets": list(tlist), "skipped_targets_omitted": 2,
+                                 **({"targeted_skipped_ok": True} if reduced else {})},
+                                empty,
+                            )
+                            self.assertEqual(workload.run_workload("test", env_multi, "owned", self.tmp, source), 0)
+                            # Impossible omission count exceeding remaining requested targets is ignored.
+                            remote.return_value = (
                                 {"ok": True, "exit": 0, "stage": "complete", "junit": [2, 1, 0],
-                                 "ready": ["databricks"], "skipped_targets": list(tlist), "skipped_targets_omitted": 2},
+                                 "ready": ["databricks"], "skipped_targets": list(tlist), "skipped_targets_omitted": 5},
                                 empty,
                             )
                             self.assertEqual(workload.run_workload("test", env, "owned", self.tmp, source), 0)
@@ -604,6 +615,7 @@ sys.exit(int(sys.argv[1]))
                                 self.assertEqual(workload.run_workload("test", env, "owned", self.tmp, source), 0)
                         logged = buf.getvalue()
                         self.assertIn(f"Databricks targeted pytest skipped (not executed): {tlist[0]} (+2 more)", logged)
+                        self.assertNotIn("(+5 more)", logged)
                         self.assertNotIn("spoof", logged)
                         self.assertNotIn("other_test.py::test_x", logged)
             # Reject invalid target configurations in attempt_env and driver.run_phase.
@@ -743,6 +755,9 @@ sys.exit(int(sys.argv[1]))
             ("partial-failure",
              '<testsuite><testcase classname="get_json_test" name="test_ran"/>'
              '<testcase classname="get_json_test" name="test_db_skip"><failure/></testcase></testsuite>'),
+            ("partial-error",
+             '<testsuite><testcase classname="get_json_test" name="test_ran"/>'
+             '<testcase classname="get_json_test" name="test_db_skip"><error/></testcase></testsuite>'),
             ("partial-missing",
              '<testsuite><testcase classname="get_json_test" name="test_ran"/></testsuite>'),
         ):
