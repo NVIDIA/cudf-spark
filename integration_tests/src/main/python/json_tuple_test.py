@@ -148,3 +148,28 @@ def test_json_tuple_null_field_names(fields, batch_size):
         exist_classes='GpuGenerateExec',
         conf={'spark.rapids.sql.batchSizeBytes': str(batch_size)},
         require_non_empty=True)
+
+@pytest.mark.parametrize('fields', ['"a", "b"', '"b"'], ids=['a-and-b', 'b-only'])
+def test_json_tuple_lone_surrogate_invalidates_tuple(fields):
+    # Spark writes every requested scalar string in a tuple row. A lone or broken surrogate in
+    # any requested scalar string nulls the whole row, even when a later duplicate supplies a
+    # valid value. Strings nested in arrays or objects keep their JSON escapes, so those
+    # siblings survive, and unrequested fields have no effect.
+    data = [
+        (r'{"a":"\uD800","b":1}',),
+        (r'{"a":"\uD800","a":2,"b":1}',),
+        (r'{"b":1,"a":"\uDC00"}',),
+        (r'{"a":null,"b":1}',),
+        (r'{"a":["\uD800"],"b":1}',),
+        (r'{"a":{"x":"\uDC00"},"b":1}',),
+        (r'{"a":2,"b":"\uD800"}',),
+        (r'{"a":"\uD83D\uDE00","b":1}',),
+        (r'{"a":"\uD800\uDC00","b":1}',),
+        (r'{"a":1,"b":2,"a":"\uD800"}',),
+    ] * 8
+    schema = StructType([StructField("j", StringType())])
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.createDataFrame(data, schema=schema).selectExpr(
+            'j', 'json_tuple(j, {})'.format(fields)),
+        exist_classes='GpuGenerateExec',
+        require_non_empty=True)
