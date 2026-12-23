@@ -1366,6 +1366,8 @@
         <scala.plugin.version>4.9.10</scala.plugin.version>
         <maven.install.plugin.version>3.1.1</maven.install.plugin.version>
         <maven.jar.plugin.version>3.3.0</maven.jar.plugin.version>
+        <jython.version>2.7.3</jython.version>
+        <deprecation.audit.rawReport>${project.build.directory}/nvidia-deprecation-audit.json</deprecation.audit.rawReport>
         <withResource.audit.rawReport>${project.build.directory}/with-resource-nesting-audit.json</withResource.audit.rawReport>
         <withResource.audit.summary>${project.build.directory}/with-resource-nesting-summary.md</withResource.audit.summary>
         <withResource.audit.annotations>${project.build.directory}/with-resource-nesting-annotations.txt</withResource.audit.annotations>
@@ -1867,7 +1869,7 @@ This will force full Scala code rebuild in downstream modules.
                     <dependency>
                         <groupId>org.python</groupId>
                         <artifactId>jython-standalone</artifactId>
-                        <version>2.7.3</version>
+                        <version>${jython.version}</version>
                     </dependency>
                     <dependency>
                         <groupId>net.sourceforge.pmd</groupId>
@@ -1995,6 +1997,18 @@ This will force full Scala code rebuild in downstream modules.
                             <arg>-Wconf:cat=unused-privates:e</arg>
                             <arg>-Wunused:imports,locals,patvars,privates</arg>
                             --><!-- #endif scala-2.13 -->
+                            <!-- Wconf arguments are prepended, so keep these last to take
+                                 precedence over the general Scala 2.13 deprecation rule.
+                                 NVIDIA-owned APIs are updated in lockstep with this project, but
+                                 their replacement artifacts are not available before deprecation
+                                 annotations land. Keep these diagnostics visible without letting
+                                 fatal-warning policies break the update window. cudf-spark-private
+                                 does not have a single artifact-specific namespace, so cover its
+                                 NVIDIA-owned package roots and its one Spark-package bridge. -->
+                            <arg>-Wconf:cat=deprecation&amp;origin=ai\.rapids\.cudf\..*:iv</arg>
+                            <arg>-Wconf:cat=deprecation&amp;origin=com\.nvidia\.spark\.rapids\..*:iv</arg>
+                            <arg>-Wconf:cat=deprecation&amp;origin=org\.apache\.spark\.sql\.rapids\..*:iv</arg>
+                            <arg>-Wconf:cat=deprecation&amp;origin=org\.apache\.spark\.sql\.execution\.aggregate\.PartialAggUtils([.$].*|$):iv</arg>
                         </args>
                         <addJavacArgs>${scala.javac.args}</addJavacArgs>
                         <!-- #if scala-2.13 --><!--
@@ -2243,10 +2257,59 @@ This will force full Scala code rebuild in downstream modules.
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.6.1</version>
+                <!-- parent-pom only executions -->
+                <inherited>false</inherited>
+                <executions>
+                    <execution>
+                        <!-- check_deprecation_policy.py in scalastyle-all-modules reads the Scala
+                             compiler from the local repository. The root project verifies before any
+                             module resolves it, so fetch it here for clean repositories. -->
+                        <id>fetch-deprecation-policy-compiler</id>
+                        <phase>package</phase>
+                        <goals><goal>get</goal></goals>
+                        <configuration>
+                            <skip>${maven.scalastyle.skip}</skip>
+                            <artifact>org.scala-lang:scala-compiler:${scala.version}</artifact>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-antrun-plugin</artifactId>
                 <!-- parent-pom only executions -->
                 <inherited>false</inherited>
                 <executions>
+                    <!-- Encode option hyphens so this block remains a valid generated XML comment. -->
+                    <!-- #if scala-2.12 -->
+                    <execution>
+                        <id>nvidia-deprecation-audit</id>
+                        <phase>none</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target>
+                                <java classname="org.python.util.jython"
+                                      classpathref="maven.plugin.classpath"
+                                      fork="true" failonerror="true" dir="${project.basedir}">
+                                    <arg value="-B"/>
+                                    <arg value="scripts/tests/test_deprecation_audit.py"/>
+                                </java>
+                                <java classname="org.python.util.jython"
+                                      classpathref="maven.plugin.classpath"
+                                      fork="true" failonerror="true" dir="${project.basedir}">
+                                    <arg value="-B"/>
+                                    <arg value="scripts/deprecation_audit.py"/>
+                                    <arg value="&#45;&#45;repo-root"/>
+                                    <arg value="${project.basedir}"/>
+                                    <arg value="&#45;&#45;raw-report"/>
+                                    <arg value="${deprecation.audit.rawReport}"/>
+                                </java>
+                            </target>
+                        </configuration>
+                    </execution>
+                    <!-- #endif scala-2.12 -->
                     <execution>
                         <id>forbid-legacy-rapids-conf-keys</id>
                         <phase>process-sources</phase>
@@ -2349,6 +2412,17 @@ This will force full Scala code rebuild in downstream modules.
                                     <arg value="-B"/>
                                     <arg value="dist/scripts/tests/test_root_safe_provider_selection.py"/>
                                 </exec>
+                                <java classname="org.python.util.jython"
+                                      classpathref="maven.plugin.classpath"
+                                      fork="true" failonerror="true"
+                                      dir="${spark.rapids.source.basedir}">
+                                    <arg value="-B"/>
+                                    <arg value="scripts/check_deprecation_policy.py"/>
+                                    <arg value="--pom"/>
+                                    <arg value="${project.basedir}/pom.xml"/>
+                                    <arg value="--maven-repo"/>
+                                    <arg value="${settings.localRepository}"/>
+                                </java>
                             </target>
                         </configuration>
                     </execution>
