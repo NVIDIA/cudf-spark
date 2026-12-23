@@ -414,6 +414,20 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
     .checkValue(v => v > 0, "Batch size must be positive")
     .createWithDefault(1 * 1024 * 1024 * 1024) // 1 GiB is the default
 
+  val COALESCE_BATCHES_YIELD_BEFORE_LOOKAHEAD =
+    conf("spark.cudf.sql.coalesceBatches.yieldBeforeLookahead")
+    .doc("Lets a GpuCoalesceBatches node return a batch when its accumulated batch " +
+      "size reaches or exceeds its TargetSize goal, without probing the next upstream batch. " +
+      "This can help when fetching the next batch involves CPU work or blocking I/O, " +
+      "such as text decompression or waiting for background reads, and a downstream " +
+      "operator releases the GPU semaphore between batches, as file writes and " +
+      "shuffle partitioning do. A batch returned this way is not marked as the last " +
+      "of its partition when EOF is unknown, which can add work for downstream " +
+      "key batching. Other batching goals are unchanged.")
+      .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val HISTORY_METRICS_PROVIDER = conf("spark.cudf.sql.history.metrics.provider")
     .doc("Selects the driver-side history metrics provider by name. The default 'none' uses " +
       "the built-in no-op store. The local SQLite provider is bundled; other providers " +
