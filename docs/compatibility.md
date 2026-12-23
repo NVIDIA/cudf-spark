@@ -466,6 +466,21 @@ For decimal targets, decimal payloads use Spark's HALF_UP rounding and return SQ
 final target overflow. Other source representations, including integer, string, boolean, and
 floating-point values, are converted by Spark through the CPU bridge.
 
+For timestamp targets, values stored as Variant timestamps stay on the GPU. `parse_json` stores
+timestamps as strings; these are converted on the GPU with the plugin's string to timestamp cast in
+the session time zone, which matches Spark's `try_variant_get` for the formats Spark reads, with
+two exceptions that come from that cast: strings in the earliest second Spark can hold, which
+starts at `-290308-12-21T19:59:05Z`
+([NVIDIA/cudf-spark-jni#5598](https://github.com/NVIDIA/cudf-spark-jni/issues/5598)), and strings
+with a DEL character (0x7F) before the time zone, which Spark returns as null and the GPU reads as
+if the DEL were not there. Strings use the bridge when
+`spark.rapids.sql.castStringToTimestamp.enabled` is false, or when the GPU cast does not support
+the session time zone, such as a fixed offset that is not a whole number of hours (`+05:30`) or a
+zone id that Java does not parse (`+8:00`). Booleans, objects, arrays and UUIDs are null, as in
+Spark. Values stored as TIMESTAMP_NTZ or DATE, which Spark shifts by the session time zone,
+numbers, which Spark reads as seconds, binaries, nanosecond timestamps and TIME values use the
+bridge.
+
 SQL-null parents stay on the GPU for every target, and missing paths and encoded Variant
 nulls do for every target except decimal. For decimal targets, a missing path or encoded
 Variant null uses the bridge, so that malformed object field ids raise Spark's error.
@@ -500,6 +515,45 @@ values occurring before the transition between the Julian and Gregorian calendar
 
 When writing `spark.sql.legacy.parquet.datetimeRebaseModeInWrite` is currently ignored as described
 [here](https://github.com/NVIDIA/cudf-spark/issues/144).
+
+Starting with Spark 3.5.10, 4.0.5, 4.1.4, and 4.2.1, the CPU vectorized reader rejects malformed
+Parquet data pages across `DELTA_BINARY_PACKED`, `RLE`/bit-packed, `DELTA_BYTE_ARRAY`,
+`DELTA_LENGTH_BYTE_ARRAY`, and `PLAIN` encodings with `ParquetDecodingException` (Spark 4.0.5+,
+4.1.4+, and 4.2.1+ still accept legacy fastparquet extra bit-packed groups within available page
+bytes and `RLE` runs exceeding `pageValueCount`). The GPU reader uses libcudf decoders, which
+differ on malformed pages as follows:
+
+- `DELTA_BINARY_PACKED` invalid headers, `DELTA_BYTE_ARRAY` invalid prefix lengths or mismatched
+  prefix/suffix counts, `DELTA_LENGTH_BYTE_ARRAY` pages with fewer lengths than declared values,
+  and `PLAIN` `BINARY` negative or out-of-page lengths are rejected during GPU decoding with a
+  `CudfException` instead of `ParquetDecodingException`. With `spark.sql.files.ignoreCorruptFiles=true`,
+  the GPU reader skips the corrupt chunk and remaining content in that file (retaining valid files
+  in separate partitions or under `PERFILE`, as well as any earlier row-group chunks already
+  emitted before the corrupt chunk), whereas the CPU reader may retain rows already decoded from
+  earlier valid pages within the same row group. However, when a valid file and a corrupt file
+  share a partition under `MULTITHREADED` or `COALESCING` with combine mode enabled, combine mode
+  can merge both files into a single buffer and drop the valid file's rows as well
+  ([#17620](https://github.com/NVIDIA/cudf-spark/issues/17620)).
+- `RLE` / bit-packed pages: fastparquet releases before 2026.9.0 can write a bit-packed run that
+  declares more groups than are needed to encode a nullable page when the value count is a multiple
+  of eight (fastparquet writes NaN as null by default). Spark 4.0.5+, 4.1.4+, and 4.2.1+ still
+  accept these legacy fastparquet extra groups within available page bytes and `RLE` runs exceeding
+  `pageValueCount`, while rejecting overflowing or out-of-bytes bit-packed group counts and
+  truncated varints (`SPARK-59832`); Spark 3.5.10 rejects legacy fastparquet files too, whereas the
+  non-vectorized reader accepts them. The GPU reader currently accepts overflowing/out-of-bytes
+  bit-packed group counts and oversized `RLE` runs as well (returning rows under both
+  `ignoreCorruptFiles=false` and `true`). In addition, a truncated `RLE` varint header can hang GPU
+  decoding ([#17613](https://github.com/NVIDIA/cudf-spark/issues/17613)).
+- `DELTA_LENGTH_BYTE_ARRAY` negative or oversized value lengths are not rejected during GPU
+  decoding: oversized lengths silently return rows, while negative lengths can fail downstream in
+  `ColumnarToRow` with `NegativeArraySizeException` (bypassing `ignoreCorruptFiles=true`) or return
+  corrupted bytes when filtered out before `ColumnarToRow`
+  ([#17615](https://github.com/NVIDIA/cudf-spark/issues/17615)).
+- Truncated `PLAIN` fixed-width pages (fewer bytes than declared values or skip distance) silently
+  return rows on the GPU ([#17614](https://github.com/NVIDIA/cudf-spark/issues/17614)).
+
+Set [`spark.cudf.sql.format.parquet.read.enabled`](additional-functionality/advanced_configs.md#sql.format.parquet.read.enabled)
+to `false` to preserve Spark's CPU behavior for affected files.
 
 The plugin supports reading and writing `uncompressed`, `snappy`, `gzip` and `zstd` Parquet files.
 At this point, the plugin cannot fall back to the CPU when reading an unsupported compression
@@ -806,6 +860,18 @@ will only be GPU-accelerated if the time zone used by the JVM is UTC.
 
 ### Window Functions
 
+With ANSI mode enabled, `SUM` of `BIGINT` values currently falls back to CPU for `ROWS` frames
+with finite lower and upper bounds that can contain more than one row. Spark checks
+each addition in frame order, so an intermediate `BIGINT` overflow must raise an error
+even if later values bring the final sum back into range. Single-row frames and
+non-ANSI sums remain eligible for GPU execution. Other non-running frames that stay on GPU
+(such as half-unbounded `ROWS` with positive upper or finite lower bounds, full-unbounded
+frames, and bounded `RANGE` frames) do not yet preserve this intermediate overflow check
+(tracked in cudf-spark issue #17072).
+This fallback also applies when an optimizer projects small Decimal values into `BIGINT`
+attributes before a bounded `ROWS` window, while an inline `SUM(UnscaledValue(...))` for
+Decimal precision at most 8 remains GPU eligible.
+
 Because of ordering differences between the CPU and the GPU window functions especially row based
 window functions like `row_number`, `lead`, and `lag` can produce different results if the ordering
 includes both `-0.0` and `0.0`, or if the ordering is ambiguous. Spark can produce different results
@@ -907,8 +973,14 @@ on the GPU without requiring any additional settings.
 - `MM-dd-yyyy`
 - `MMyyyy`
 
-With `CORRECTED`, timestamp parsing also supports `yyyy-MM-dd` followed by a space or
-the quoted literal `'T'`, then `HH:mm:ss`, optionally followed by `.SSS` and an offset
+With `CORRECTED`, timestamp parsing also supports the hourless AM/PM formats `a`
+and `mm:ss a`. The `a` format parses AM as midnight and PM as noon. The
+`mm:ss a` format preserves the parsed minute and second while applying the same
+missing-hour default. Under `LEGACY` and `EXCEPTION`, both formats fall back to
+CPU even when incompatible date formats are enabled.
+
+`CORRECTED` timestamp parsing also supports `yyyy-MM-dd` followed by a space or the
+quoted literal `'T'`, then `HH:mm:ss`, optionally followed by `.SSS` and an offset
 pattern `X`, `XX`, or `XXX`. For example, `yyyy-MM-dd HH:mm:ss.SSS` and
 `yyyy-MM-dd'T'HH:mm:ss.SSSXXX` run on the GPU without enabling incompatible formats.
 `SSS` accepts one to three fractional digits. `X` accepts `+08` or `+0830`, `XX`
@@ -921,15 +993,21 @@ parsing formats fall back to CPU under `LEGACY` and `EXCEPTION`, including when
 incompatible formats are enabled.
 
 Under `CORRECTED` and `EXCEPTION`, `date_format` and `from_unixtime` also support
-`yyyy-MM-dd HH:mm:ss.SSS`, `yyyy-MM-dd'T'HH:mm:ss`, and
-`yyyy-MM-dd'T'HH:mm:ss.SSS` without enabling incompatible formats. Formatting
-with `X`, `XX`, or `XXX` still falls back to CPU.
+`a`, `mm:ss a`, `yyyy-MM-dd HH:mm:ss.SSS`, `yyyy-MM-dd'T'HH:mm:ss`, and
+`yyyy-MM-dd'T'HH:mm:ss.SSS` without enabling incompatible formats. Formatting with
+`X`, `XX`, or `XXX` still falls back to CPU.
 
 Valid Spark date/time formats that do not appear in the list above may also be supported but have not been
 extensively tested and may produce different results compared to the CPU. Known issues include:
 
 - Valid dates and timestamps followed by trailing characters (including whitespace) may be parsed to non-null
   values on GPU where Spark would treat the data as invalid and return null
+- Twelve-hour formats using `hh` support valid hour values from `01` through `12`, with
+  `12 AM` representing midnight and `12 PM` representing noon. Invalid values such as `00`
+  and `13` may be parsed to non-null values on GPU where Spark returns null.
+- When a twelve-hour format requires `a`, missing or unrecognized AM/PM text may be accepted
+  on GPU where Spark returns null. Other invalid date or time fields in the same input, such
+  as February 30, minute 60, or second 60, may also be normalized instead of returning null.
 
 To attempt to use other formats on the GPU, set
 [`spark.cudf.sql.incompatibleDateFormats.enabled`](additional-functionality/advanced_configs.md#sql.incompatibleDateFormats.enabled)

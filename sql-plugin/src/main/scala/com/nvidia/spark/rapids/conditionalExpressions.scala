@@ -329,6 +329,9 @@ case class GpuCaseWhen(
     branches.exists(_._2.asInstanceOf[GpuExpression].hasSideEffects) ||
       elseValue.exists(_.asInstanceOf[GpuExpression].hasSideEffects)
 
+  override protected def selfSplitRetryable: Boolean =
+    !(haveSideEffects && branches.drop(1).exists(b => !b._1.deterministic))
+
   override def nullable: Boolean = {
     // Result is nullable if any of the branch is nullable, or if the else value is nullable
     branches.exists(_._2.nullable) || elseValue.forall(_.nullable)

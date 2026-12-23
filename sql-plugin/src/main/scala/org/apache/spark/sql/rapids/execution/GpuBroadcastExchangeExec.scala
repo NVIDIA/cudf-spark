@@ -52,6 +52,7 @@ import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, Exchange}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.rapids.GpuBroadcastCleanerListener
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -59,10 +60,9 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * Class that is used to broadcast results (a contiguous host batch) to executors.
  *
  * This is instantiated in the driver, serialized to an output stream provided by Spark
- * to broadcast, and deserialized on the executor. Both the driver's and executor's copies
- * are cleaned via GC. Because Spark closes `AutoCloseable` broadcast results after spilling
- * to disk, this class does not subclass `AutoCloseable`. Instead we implement a `closeInternal`
- * method only to be triggered via GC.
+ * to broadcast, and deserialized on the executor. Because Spark closes `AutoCloseable` broadcast
+ * results after spilling to disk, this class does not subclass `AutoCloseable`. Instead
+ * `closeInternal` frees a copy, at the points its own doc lists.
  *
  * @param data host data populated for a broadcast that has column, otherwise it is null.
  *             It is transient because we want the executor to deserialize its `data` from Spark's
@@ -89,11 +89,25 @@ class SerializeConcatHostBuffersDeserializeBatch(
   // `doWriteObject` needs the monitor while Spark holds its memory manager lock.
   // Lock order: `materializeLock`, then this object's monitor.
   @transient private lazy val materializeLock = new Object
+  // Set by `closeInternal` as it detaches the fields. Read under this object's monitor, so that
+  // a reader fails instead of answering with no columns from the detached fields.
+  @transient private var closed = false
 
-  private def maybeGpuBatch: Option[SpillableColumnarBatch] = Option(batchInternal)
+  // Called holding this object's monitor.
+  private def checkOpen(): Unit = {
+    if (closed) {
+      throw new IllegalStateException("attempting to use a closed broadcast")
+    }
+  }
+
+  private def maybeGpuBatch: Option[SpillableColumnarBatch] = {
+    checkOpen()
+    Option(batchInternal)
+  }
 
   // Visible to tests in this package.
   private[execution] def hashBuildCache: HashBuildCache = this.synchronized {
+    checkOpen()
     if (hashBuildCacheInternal == null) {
       hashBuildCacheInternal = new HashBuildCache
     }
@@ -167,6 +181,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
    */
   private def withHostData[T](body: BroadcastHostData => T): T = {
     val held = this.synchronized {
+      checkOpen()
       if (data == null) null else data.incRefCount()
     }
     withResource(held)(body)
@@ -296,10 +311,22 @@ class SerializeConcatHostBuffersDeserializeBatch(
 
   def dataSize: Long = dataLen
 
+  /** The bytes of the GPU batch and of the host copy that this holds, 0 for each it lacks. */
+  private[rapids] def heldBytes: (Long, Long) = this.synchronized {
+    val gpuBytes = if (batchInternal == null) 0L else batchInternal.sizeInBytes
+    (gpuBytes, if (data == null) 0L else dataLen)
+  }
+
   /**
-   * This method is meant to only be called from `finalize` and it is not a regular
-   * AutoCloseable.close because we do not want Spark to close `batchInternal` when it spills
-   * the broadcast block's host torrent data.
+   * Frees the GPU batch, the cached hash tables and the host copy, and makes later reads of them
+   * throw, through `batch`, `hashBuildCache`, `hostBatch` and `doWriteObject`. What a reader took
+   * before, such as a reference to the host copy or a ColumnarBatch of the GPU batch, stays its
+   * own, and `numRows` and `dataSize` stay readable. It is not a regular AutoCloseable.close
+   * because we do not want Spark to close `batchInternal` when it spills the broadcast block's
+   * host torrent data. Its callers are
+   * `finalize`, `GpuBroadcastHelper.asRDD` when the task that deserialized its own copy
+   * completes, and `GpuBroadcastReleaser` once Spark's ContextCleaner has cleaned the broadcast,
+   * when no plan can read it again.
    *
    * Reference: https://github.com/NVIDIA/spark-rapids/issues/8602
    *
@@ -310,6 +337,7 @@ class SerializeConcatHostBuffersDeserializeBatch(
     // build cache waits for builds in flight, which must not stall `batch` or `doWriteObject`.
     val detached = materializeLock.synchronized {
       this.synchronized {
+        closed = true
         val held = Seq(hashBuildCacheInternal, data, batchInternal)
         data = null
         batchInternal = null
@@ -654,6 +682,10 @@ abstract class GpuBroadcastExchangeExecBase(
         NvtxIdWithMetrics(NvtxRegistry.BROADCAST, broadcastTime) {
           // Broadcast the relation
           sparkContext.broadcast(broadcastResult)
+      }
+      // an empty relation holds no GPU memory
+      if (broadcastResult.isInstanceOf[SerializeConcatHostBuffersDeserializeBatch]) {
+        GpuBroadcastCleanerListener.register(broadcasted.id)
       }
       broadcasted
     }

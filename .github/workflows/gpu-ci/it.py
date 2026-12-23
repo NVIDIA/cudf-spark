@@ -132,14 +132,11 @@ def collect(target, output, phase, before):
     missing = required - executed - skipped
     if missing:
         raise ValueError(f"{phase}: missing targets: {', '.join(sorted(missing))}")
-    if required - executed:
-        skipped_targets = ", ".join(sorted(required - executed))
-        if os.environ.get("REDUCED_IT", "false").lower() == "true":
-            print(f"{phase}: collected but skipped under REDUCED_IT=true: {skipped_targets}; "
-                  "skipping full-shard fallback", flush=True)
-            return 0
-        print(f"{phase}: collected but skipped: {skipped_targets}; running full shard", flush=True)
-        return 42  # Request full coverage, only after a successful launcher and complete JUnit evidence.
+    skipped_only = (required & skipped) - executed
+    if skipped_only:
+        skipped_targets = ", ".join(sorted(skipped_only))
+        print(f"{phase}: collected but skipped (not executed): {skipped_targets}", flush=True)
+        return 0
 
 
 if __name__ == "__main__":

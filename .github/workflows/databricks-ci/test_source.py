@@ -3,8 +3,9 @@
 
 """Exercise trusted revision selection and workload results using GitHub API snapshots."""
 
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
 from copy import deepcopy
+import io
 import json
 import os
 from pathlib import Path
@@ -1149,13 +1150,50 @@ def test_impact_zero():
                 '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
             )
             self.assertIsNone(run_collect(ok_xml, valid))
-            # Collected-but-skipped target -> exit 42 when REDUCED_IT=false, exit 0 (no fallback) when REDUCED_IT=true.
+            # Collected-but-skipped targets (partial or all-skipped) log skipped targets and return 0 (never fall back),
+            # regardless of REDUCED_IT.
             skip_xml = (
                 '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
                 '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
             )
-            self.assertEqual(run_collect(skip_xml, valid, reduced="false"), 42)
-            self.assertEqual(run_collect(skip_xml, valid, reduced="true"), 0)
+            all_skip_targets_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"><skipped/></testcase>'
+            )
+            for label, xml, expected_skipped in (
+                ("partial", skip_xml, "alpha_test.py::test_one"),
+                ("all-skipped", all_skip_targets_xml, "alpha_test.py::test_one, sub/beta_test.py"),
+            ):
+                for reduced in ("false", "true"):
+                    with self.subTest(skipped_case=label, reduced=reduced):
+                        buf = io.StringIO()
+                        with redirect_stdout(buf):
+                            self.assertEqual(run_collect(xml, valid, reduced=reduced), 0)
+                        self.assertIn(f"collected but skipped (not executed): {expected_skipped}", buf.getvalue())
+            # Parametrized partial skip -> None (no skipped-only target).
+            param_skip_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one[0]"><skipped/></testcase>'
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one[1]"/>'
+            )
+            self.assertIsNone(run_collect(param_skip_xml, ["alpha_test.py::test_one"], reduced="false"))
+            # Partial skip with failure, error, or missing target still hard-fails even with REDUCED_IT=true.
+            for reduced in ("false", "true"):
+                with self.subTest(partial_fail=reduced):
+                    with self.assertRaisesRegex(ValueError, "missing targets"):
+                        run_collect(
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_two"/>',
+                            ["alpha_test.py::test_one", "alpha_test.py::test_two", "alpha_test.py::test_missing"],
+                            reduced=reduced,
+                        )
+                    with self.assertRaisesRegex(ValueError, "failed"):
+                        run_collect(
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_two"/>'
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_bad"><failure/></testcase>',
+                            ["alpha_test.py::test_one", "alpha_test.py::test_two", "alpha_test.py::test_bad"],
+                            reduced=reduced,
+                        )
             # Missing target, failure, error, and full-shard all-skipped still hard-fail even with REDUCED_IT=true.
             for reduced in ("false", "true"):
                 with self.subTest(reduced=reduced):
@@ -1757,6 +1795,174 @@ def test_impact_zero():
         })
         merge_protected = self.make_merge(no_excl_base, head_protected)
         self.assertTrue(db_select(self.root, no_excl_base, head_protected, merge_protected, "Protected edit")["run"])
+
+    def test_shared_spark_suites_target_their_own_settings_on_every_standalone_shim(self):
+        # Use the real wrappers so a missing settings override or companion fails with the suite name.
+        repo = source.HERE.parents[2]
+        package = "org.apache.spark.sql.rapids.suites"
+        base = self.init_catalog_repo()
+        rules = json.loads((repo / select_impact.RULES_PATH).read_text())
+        helper_tests = json.loads((repo / select_impact.DB_RULES_PATH).read_text())["helper_tests"]
+        cluster_impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
+        for root in rules["ut_rules"]["shared_suite_roots"]:
+            directory = repo / root / package.replace(".", "/")
+            wrappers = {str(p.relative_to(repo)): p.read_text() for p in directory.glob("*Suite.scala")}
+            self.assertTrue(wrappers, root)
+            seed = self.commit_from(base, {
+                **wrappers,
+                ".github/workflows/databricks-ci/test_source.py": Path(__file__).read_text(),
+            })
+            for path, wrapper in wrappers.items():
+                with self.subTest(suite=path):
+                    changed = re.sub(r"(strictGpuValidation\s*=\s*)(true|false)",
+                                     lambda m: m[1] + ("false" if m[2] == "true" else "true"), wrapper)
+                    self.assertNotEqual(changed, wrapper)
+                    edited = self.commit_from(seed, {path: changed})
+                    # cpu-ci.sh db-tests checks the literal helper paths independently of DB cluster impact.
+                    self.assertEqual(self.git("--literal-pathspecs", "diff", "--name-only",
+                                              seed, edited, "--", *helper_tests), path)
+                    self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
+                    self.assertEqual(self.plan(seed, edited), {
+                        "unit": [f"{package}.{Path(path).stem}"], "integration": {},
+                    })
+
+    def test_versioned_shared_spark_suites_target_their_own_settings(self):
+        # Avoid literal full suite names here because affected_suites greps the repo
+        # for external refs.
+        repo = source.HERE.parents[2]
+        package = "org.apache.spark.sql.rapids.suites"
+        base = self.init_catalog_repo()
+        helper_tests = json.loads((repo / select_impact.DB_RULES_PATH).read_text())["helper_tests"]
+        cluster_impact = runpy.run_path(str(source.HERE / "select-impact.py"))["cluster_impact"]
+        wrappers = {
+            p.relative_to(repo).as_posix(): p.read_text()
+            for p in sorted((repo / "tests/src/test").glob(
+                "spark*/scala*/org/apache/spark/sql/rapids/suites/*Suite.scala"))
+            if "with SharedSuite" in p.read_text()
+        }
+        shim_dirs = {Path(path).parts[3] for path in wrappers}
+        self.assertTrue({"spark340", "spark420"} <= shim_dirs, sorted(shim_dirs))
+        expected_shims = {
+            ("spark340", "Rapids" + "FileMetadataStructRowIndex" + "Suite"): [
+                ["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"],
+            ],
+            ("spark420", "Rapids" + "SimpleMetricView" + "Suite"): [
+                ["2.13", "420"],
+            ],
+        }
+        self.assertTrue(
+            set(expected_shims) <= {(Path(p).parts[3], Path(p).stem) for p in wrappers},
+            sorted(wrappers))
+        seed = self.commit_from(base, {
+            **wrappers,
+            ".github/workflows/databricks-ci/test_source.py": Path(__file__).read_text(),
+        })
+        for path, wrapper in wrappers.items():
+            with self.subTest(suite=path):
+                changed = re.sub(r"(strictGpuValidation\s*=\s*)(true|false)",
+                                 lambda m: m[1] + ("false" if m[2] == "true" else "true"), wrapper)
+                self.assertNotEqual(changed, wrapper)
+                edited = self.commit_from(seed, {path: changed})
+                self.assertEqual(self.git("--literal-pathspecs", "diff", "--name-only",
+                                          seed, edited, "--", *helper_tests), path)
+                self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
+                result = self.plan(seed, edited)
+                self.assertEqual(
+                    {k: v for k, v in result.items() if k != "unit_shims"},
+                    {"unit": [f"{package}.{Path(path).stem}"], "integration": {}},
+                )
+                key = (Path(path).parts[3], Path(path).stem)
+                self.assertIn(key, expected_shims, f"Missing expected unit_shims mapping for {path}")
+                self.assertEqual(result["unit_shims"], expected_shims[key])
+
+    def test_ut_shared_and_versioned_companions(self):
+        base = self.init_catalog_repo()
+        package = "org.apache.spark.sql.rapids.suites"
+
+        def wrapper(name, parent, targets=()):
+            selector = ""
+            if targets:
+                selector = (f'/*** spark-rapids-shim-json-lines\n{{"spark":{json.dumps(targets)},'
+                            '"carryForward":"all"}\nspark-rapids-shim-json-lines ***/\n')
+            return (f"{selector}package {package}\n"
+                    f"class {name} extends {parent} with RapidsSQLTestsTrait with SharedSuite {{\n"
+                    f"  override protected def suiteSettings = {name}\n"
+                    '  test("sample") { assert(true) }\n'
+                    "}\n"
+                    f"object {name} extends SuiteTestSettings[{name}](strictGpuValidation = true) {{\n"
+                    '  suite.exclude("old case")\n'
+                    "}\n")
+
+        path = "tests/src/test/{}/scala/org/apache/spark/sql/rapids/suites/{}.scala"
+        shared = path.format("oss-spark", "SharedFooSuite")
+        metric = path.format("spark420", "MetricFooSuite")
+        alias = path.format("spark340", "AliasFooSuite")
+        files = {
+            shared: wrapper("SharedFooSuite", "FooSuite"),
+            metric: wrapper("MetricFooSuite", "FooSuite", ["420"]),
+            alias: wrapper("AliasFooSuite", "FooShim.Upstream", ["340", "350", "400", "420"]),
+        }
+        seed = self.commit_from(base, files)
+        edit = {p: s.replace("old case", "new case") for p, s in files.items()}
+        for p, shims in (
+            (shared, []),
+            (metric, [["2.13", "420"]]),
+            (alias, [["2.12", "340"], ["2.12", "356"], ["2.13", "350"], ["2.13", "401"], ["2.13", "420"]]),
+        ):
+            with self.subTest(path=p):
+                expected = {"unit": [f"{package}.{Path(p).stem}"], "integration": {}}
+                if shims:
+                    expected["unit_shims"] = shims
+                for change in (edit[p], files[p].replace("assert(true)", "assert(1 == 1)")):
+                    self.assertEqual(self.plan(seed, self.commit_from(seed, {p: change})), expected)
+
+        # SharedSuite narrows suiteSettings to SuiteTestSettings[_]; matching explicit
+        # return types still target the suite.
+        for decl in (
+            "override protected def suiteSettings: SuiteTestSettings[_] = SharedFooSuite",
+            "override protected def suiteSettings: SuiteTestSettings[SharedFooSuite] = SharedFooSuite",
+        ):
+            with self.subTest(declaration=decl):
+                typed = files[shared].replace(
+                    "override protected def suiteSettings = SharedFooSuite", decl)
+                expected = {"unit": [f"{package}.SharedFooSuite"], "integration": {}}
+                self.assertEqual(self.plan(seed, self.commit_from(seed, {shared: typed})), expected)
+
+        full_ut = {"unit": None, "integration": {}}
+        for label, changes in (
+            ("different scopes", {shared: edit[shared], metric: edit[metric]}),
+            ("test POM", {shared: edit[shared], "tests/pom.xml": "<project/>"}),
+            ("shared helper", {shared: edit[shared], "tests/src/test/oss-spark/scala/Helpers.scala": "object Helpers"}),
+            ("wrong owner", {shared: files[shared].replace("[SharedFooSuite]", "[OtherSuite]")}),
+            ("wrong settings", {shared: files[shared].replace("= SharedFooSuite", "= OtherSuite")}),
+            ("wrong return type", {shared: files[shared].replace(
+                "override protected def suiteSettings = SharedFooSuite",
+                "override protected def suiteSettings: SuiteTestSettings[OtherSuite] = SharedFooSuite")}),
+            ("backend return type", {shared: files[shared].replace(
+                "override protected def suiteSettings = SharedFooSuite",
+                "override protected def suiteSettings: BackendTestSettings = SharedFooSuite")}),
+            ("missing mixin", {shared: files[shared].replace(" with SharedSuite", "")}),
+            ("extra object", {shared: files[shared] + "object Extra\n"}),
+            ("missing companion", {shared: files[shared].split("object SharedFooSuite")[0]}),
+        ):
+            with self.subTest(fallback=label):
+                self.assertEqual(self.plan(seed, self.commit_from(seed, changes)), full_ut)
+        # Versioned SharedSuite wrappers need their own SuiteTestSettings companion too:
+        # dropping it (or adding a companion-less wrapper) fails safe to full UT on that shim.
+        new_metric = path.format("spark420", "NewMetricFooSuite")
+        versioned_full_ut = {"unit": None, "integration": {}, "unit_shims": [["2.13", "420"]]}
+        for label, changes in (
+            ("versioned missing companion",
+             {metric: files[metric].split("object MetricFooSuite")[0]}),
+            ("versioned new missing companion",
+             {new_metric: wrapper("NewMetricFooSuite", "FooSuite", ["420"])
+                 .split("object NewMetricFooSuite")[0]}),
+        ):
+            with self.subTest(fallback=label):
+                self.assertEqual(self.plan(seed, self.commit_from(seed, changes)), versioned_full_ut)
+        self.assertEqual(self.plan(seed, self.commit_from(seed, {
+            shared: edit[shared], "sql-plugin/src/main/scala/Prod.scala": "object Prod",
+        })), self.full)
 
     def test_ut_versioned_uniform_shim_autosparkut_and_rapids_test_settings(self):
         base = self.init_catalog_repo()

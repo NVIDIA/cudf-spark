@@ -17,6 +17,7 @@ package org.apache.spark.sql.rapids
 
 import java.io.{IOException, OutputStream}
 import java.net.URI
+import java.util.Collections
 import java.util.concurrent.{ExecutorService, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
@@ -27,14 +28,17 @@ import com.nvidia.spark.rapids.{ColumnarOutputWriter, ColumnarOutputWriterFactor
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
+import com.nvidia.spark.rapids.fileio.FileIOConfig
 import com.nvidia.spark.rapids.io.async.{AsyncOutputStream, HostMemoryThrottle, ThrottlingExecutor, TrafficController}
 import com.nvidia.spark.rapids.jni.{CpuRetryOOM, GpuRetryOOM, GpuSplitAndRetryOOM}
+import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
 import com.nvidia.spark.rapids.spill.SpillFramework
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path}
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.mapred.TaskAttemptContext
+import org.apache.hadoop.mapreduce.{TaskAttemptContext => MRTaskAttemptContext}
 import org.apache.hadoop.util.Progressable
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.any
@@ -44,7 +48,9 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.SparkConf
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.io.FileCommitProtocol
+import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, ExprId, SortOrder}
@@ -54,6 +60,7 @@ import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{DataType, DoubleType, FloatType, IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.util.SerializableConfiguration
 
 class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
   private var mockJobDescription: GpuWriteJobDescription = _
@@ -81,7 +88,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
           None,
           false,
           false,
-          mockJobDescription.fileIO) {
+          mockJobDescription.newFileIO(context)) {
 
     // this writer (for tests) doesn't do anything and passes through the
     // batch passed to it when asked to transform, which is done to
@@ -152,7 +159,7 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
       false,
       Seq.empty,
       debugPath,
-      rapidsFileIO = mockJobDescription.fileIO) {
+      rapidsFileIO = mockJobDescription.newFileIO(mockTaskAttemptContext)) {
     override val tableWriter: TableWriter = mock[TableWriter]
     override def getOutputStream: OutputStream = nextWriterStream
     override def path(): String = null
@@ -1419,6 +1426,149 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     assert(interrupted)
     assert(delegate.bytesWritten == 0)
     assertClosedOnWriterThread(delegate, pool)
+  }
+
+  test("dynamic partition writer initializes FileIO lazily on write and isolates per attempt") {
+    val sharedConf = new Configuration(false)
+    sharedConf.set("rapids.test.key", "original")
+
+    val config = mock[Broadcast[FileIOConfig]]
+    when(config.value).thenReturn(new FileIOConfig(
+      "HadoopFileIO", Collections.emptyList[(String, String)]().iterator()))
+
+    val writerFileIOs = ArrayBuffer.empty[RapidsFileIO]
+    val factory = mock[ColumnarOutputWriterFactory]
+    when(factory.newInstance(any(), any(), any(), any(), any(), any())).thenAnswer { call =>
+      writerFileIOs += call.getArgument[RapidsFileIO](5)
+      val outWriter = mock[ColumnarOutputWriter]
+      when(outWriter.writeSpillableAndClose(any())).thenAnswer { writeCall =>
+        writeCall.getArgument[SpillableColumnarBatch](0).close()
+        1L
+      }
+      outWriter
+    }
+
+    val partCol = AttributeReference("p", IntegerType, nullable = false)(ExprId(0))
+    val dataCol = AttributeReference("v", StringType, nullable = false)(ExprId(1))
+    val loadedConfs = ArrayBuffer.empty[Configuration]
+    val createdFileIOs = ArrayBuffer.empty[RapidsFileIO]
+    val description = new GpuWriteJobDescription(
+      uuid = "test-job-uuid",
+      serializableHadoopConf = new SerializableConfiguration(sharedConf),
+      broadcastedFileIOConfig = config,
+      outputWriterFactory = factory,
+      allColumns = Seq(partCol, dataCol),
+      dataColumns = Seq(dataCol),
+      partitionColumns = Seq(partCol),
+      bucketSpec = None,
+      path = "/tmp/unused",
+      customPartitionLocations = Map.empty,
+      maxRecordsPerFile = 0L,
+      timeZoneId = "UTC",
+      statsTrackers = Seq.empty,
+      concurrentWriterPartitionFlushSize = 0L) {
+      override def newFileIO(context: MRTaskAttemptContext): RapidsFileIO = {
+        loadedConfs += context.getConfiguration
+        val io = spy(super.newFileIO(context))
+        createdFileIOs += io
+        io
+      }
+    }
+
+    val committer = mock[FileCommitProtocol]
+    when(committer.commitTask(any[MRTaskAttemptContext]())).thenReturn(new TaskCommitMessage(None))
+
+    GpuFileFormatWriter.executeTask(
+      description, "20260101000000", 0, 0, 0, committer, Iterator.empty, None, None, Seq.empty)
+    assert(createdFileIOs.isEmpty)
+    assert(loadedConfs.isEmpty)
+    assert(writerFileIOs.isEmpty)
+
+    for ((stageId, attemptNum) <- Seq((0, 1), (0, 2))) {
+      val batch = buildBatchWithPartitionedCol(1, 2)
+      try {
+        GpuFileFormatWriter.executeTask(
+          description,
+          "20260101000000",
+          stageId,
+          0,
+          attemptNum,
+          committer,
+          Iterator.single(batch),
+          None,
+          None,
+          Seq.empty)
+      } finally {
+        verifyClosed(Seq(batch))
+      }
+    }
+
+    val ctxCaptor = ArgumentCaptor.forClass(classOf[MRTaskAttemptContext])
+    verify(committer, times(3)).setupTask(ctxCaptor.capture())
+    val contexts = ctxCaptor.getAllValues
+
+    assert(createdFileIOs.size == 2)
+    assert(createdFileIOs(0) ne createdFileIOs(1))
+    assert(writerFileIOs.size == 4)
+    assert(writerFileIOs(0) eq createdFileIOs(0))
+    assert(writerFileIOs(1) eq createdFileIOs(0))
+    assert(writerFileIOs(2) eq createdFileIOs(1))
+    assert(writerFileIOs(3) eq createdFileIOs(1))
+
+    assert(loadedConfs.size == 2)
+    assert(loadedConfs(0) ne loadedConfs(1))
+
+    val firstCtx = contexts.get(1)
+    val secondCtx = contexts.get(2)
+    assert(firstCtx.getTaskAttemptID.getTaskID == secondCtx.getTaskAttemptID.getTaskID)
+    assert(firstCtx.getTaskAttemptID != secondCtx.getTaskAttemptID)
+
+    for (((ctx, loadedConf), io) <- Seq(
+        ((firstCtx, loadedConfs(0)), createdFileIOs(0)),
+        ((secondCtx, loadedConfs(1)), createdFileIOs(1)))) {
+      val taskConf = ctx.getConfiguration
+      val attempt = ctx.getTaskAttemptID
+      assert(loadedConf eq taskConf)
+      assert(taskConf ne sharedConf)
+      assert(taskConf.get("rapids.test.key") == "original")
+      assert(taskConf.get("mapreduce.job.id") == attempt.getJobID.toString)
+      assert(taskConf.get("mapreduce.task.id") == attempt.getTaskID.toString)
+      assert(taskConf.get("mapreduce.task.attempt.id") == attempt.toString)
+      verify(io, times(1)).close()
+    }
+
+    assert(sharedConf.get("rapids.test.key") == "original")
+    assert(sharedConf.get("mapreduce.job.id") == null)
+    assert(sharedConf.get("mapreduce.task.id") == null)
+    assert(sharedConf.get("mapreduce.task.attempt.id") == null)
+    assert(sharedConf.get("mapreduce.task.ismap") == null)
+    assert(sharedConf.get("mapreduce.task.partition") == null)
+  }
+
+  test("task completion listener closes FileIO when writer construction fails") {
+    resetMocks()
+    val fileIO = mock[RapidsFileIO]
+    when(mockJobDescription.dataColumns).thenReturn(Seq.empty)
+    when(mockJobDescription.newFileIO(mockTaskAttemptContext)).thenReturn(fileIO)
+    val failure = new RuntimeException("writer construction failed")
+    when(mockOutputWriterFactory.newInstance(any(), any(), any(), any(), any(), any()))
+      .thenThrow(failure)
+
+    val tc = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
+    TrampolineUtil.setTaskContext(tc)
+    try {
+      val thrown = intercept[RuntimeException] {
+        new GpuSingleDirectoryDataWriter(
+          mockJobDescription, mockTaskAttemptContext, mockCommitter, None)
+      }
+      assert(thrown eq failure)
+      verify(mockJobDescription, times(1)).newFileIO(mockTaskAttemptContext)
+      verify(fileIO, never()).close()
+      tc.markTaskComplete()
+      verify(fileIO, times(1)).close()
+    } finally {
+      TrampolineUtil.unsetTaskContext()
+    }
   }
 }
 

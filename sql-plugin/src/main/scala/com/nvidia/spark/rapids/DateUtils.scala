@@ -26,7 +26,8 @@ import com.nvidia.spark.rapids.shims.DateTimeUtilsShims
 
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.localDateToDays
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{CorrectedTimeParserPolicy, GpuToTimestamp, LegacyTimeParserPolicy}
+import org.apache.spark.sql.rapids.{CorrectedTimeParserPolicy, ExceptionTimeParserPolicy,
+  GpuToTimestamp, LegacyTimeParserPolicy}
 
 /**
  * Class for helper functions for Date
@@ -48,7 +49,7 @@ object DateUtils {
 
   val conversionMap = Map(
     "MM" -> "%m", "LL" -> "%m", "dd" -> "%d", "mm" -> "%M", "ss" -> "%S",
-    "HH" -> "%H", "a" -> "%p",
+    "HH" -> "%H", "hh" -> "%I", "a" -> "%p",
     "yy" -> "%y", "yyyy" -> "%Y", "SSS" -> "%3f", "SSSSSS" -> "%6f")
 
   val ONE_SECOND_MICROSECONDS = 1000000
@@ -138,11 +139,8 @@ object DateUtils {
    * %f 6-digit microsecond: 000000-999999
    *
    * cuDF issue https://github.com/rapidsai/cudf/issues/4160 (closed 2020-02)
-   * previously blocked the following; "a" -> "%p" is now supported.
+   * previously blocked the following; "a" -> "%p" and "hh" -> "%I" are now supported.
    * Not yet mapped to cuDF specifiers:
-   * "hh" -> "%I" (12-hour clock) — NOTE: "hh" is not in
-   *   unsupportedWord, so it silently passes through as a literal
-   *   instead of being rejected. This is a pre-existing gap.
    * "DDD" -> "%j" (day of year) — blocked by unsupportedWord
    *
    * @param format Java time format string
@@ -280,7 +278,14 @@ object DateUtils {
         } else {
           GpuToTimestamp.CORRECTED_FORMATTING_FORMATS
         }
-        if (!compatibleFormats.contains(formatToConvert) && !meta.conf.incompatDateFormats) {
+        val unsupportedExceptionFormat = parseString &&
+          GpuOverrides.getTimeParserPolicy == ExceptionTimeParserPolicy &&
+          GpuToTimestamp.CORRECTED_ONLY_PARSING_FORMATS.contains(formatToConvert)
+        if (unsupportedExceptionFormat) {
+          meta.willNotWorkOnGpu(
+            s"EXCEPTION parsing format '$sparkFormat' is not supported on the GPU.")
+        } else if (!compatibleFormats.contains(formatToConvert) &&
+            !meta.conf.incompatDateFormats) {
           meta.willNotWorkOnGpu(s"CORRECTED format '$sparkFormat' on the GPU is not guaranteed " +
             s"to produce the same results as Spark on CPU. Set " +
             s"${RapidsConf.INCOMPATIBLE_DATE_FORMATS.key}=true to force onto GPU.")

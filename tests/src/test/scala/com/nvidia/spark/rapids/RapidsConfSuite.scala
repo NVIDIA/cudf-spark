@@ -24,6 +24,26 @@ import org.apache.spark.sql.internal.SQLConf
 
 class RapidsConfSuite extends AnyFunSuite {
 
+  test("Codec workspace accounting defaults on and accepts canonical and legacy switches") {
+    val entry = RapidsConf.SHUFFLE_MULTITHREADED_CODEC_WORKSPACE_ACCOUNTING_ENABLED
+    assert(entry.isInternal)
+    val help = new ByteArrayOutputStream()
+    Console.withOut(help) {
+      entry.help(asTable = true)
+    }
+    assert(help.size() == 0)
+    val key = "spark.cudf.shuffle.multiThreaded.codecWorkspaceAccounting.enabled"
+    val legacy = "spark.rapids.shuffle.multiThreaded.codecWorkspaceAccounting.enabled"
+    assert(new RapidsConf(Map.empty[String, String])
+      .shuffleMultiThreadedCodecWorkspaceAccountingEnabled)
+    assert(!new RapidsConf(Map(key -> "false"))
+      .shuffleMultiThreadedCodecWorkspaceAccountingEnabled)
+    assert(!new RapidsConf(Map(legacy -> "false"))
+      .shuffleMultiThreadedCodecWorkspaceAccountingEnabled)
+    assert(new RapidsConf(Map(key -> "true", legacy -> "false"))
+      .shuffleMultiThreadedCodecWorkspaceAccountingEnabled)
+  }
+
   for (strategy <- Seq("INNER_SORT_WITH_POST", "inner_sort_with_post", "Inner_Sort_With_Post")) {
     test(s"join strategy $strategy aliases INNER_HASH_WITH_POST") {
       val key = RapidsConf.JOIN_STRATEGY.key
@@ -80,5 +100,25 @@ class RapidsConfSuite extends AnyFunSuite {
       .createWithDefault(false)
 
     assertResult(ConfVersionInfo.UNKNOWN_VERSION)(entry.versionInfo.sinceVersion)
+  }
+
+  test("native expressions opt-in config supports canonical and legacy keys") {
+    assertResult("spark.cudf.sql.expression.native.enabled")(
+      RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key)
+    assertResult("spark.rapids.sql.expression.native.enabled")(
+      RapidsConf.ENABLE_NATIVE_EXPRESSIONS.legacyKey)
+    assert(!new RapidsConf(Map.empty[String, String]).isNativeExpressionsEnabled)
+
+    assert(new RapidsConf(
+      Map("spark.cudf.sql.expression.native.enabled" -> "true")).isNativeExpressionsEnabled)
+    assert(new RapidsConf(
+      Map("spark.rapids.sql.expression.native.enabled" -> "true")).isNativeExpressionsEnabled)
+
+    val sqlConf = new SQLConf()
+    assert(!RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(sqlConf))
+    sqlConf.setConfString("spark.rapids.sql.expression.native.enabled", "true")
+    assert(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(sqlConf))
+    sqlConf.setConfString("spark.cudf.sql.expression.native.enabled", "false")
+    assert(!RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(sqlConf))
   }
 }

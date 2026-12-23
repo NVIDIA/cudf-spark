@@ -290,6 +290,17 @@ trait GpuExpression extends Expression {
       childrenAllRetryable
     }
   }
+
+  protected def selfSplitRetryable: Boolean = true
+
+  /**
+   * true means this expression can safely be split by rows during OOM split-retry without
+   * changing evaluation results compared to an unsplit batch.
+   */
+  lazy val splitRetryable: Boolean = retryable && selfSplitRetryable && children.forall {
+    case c: GpuExpression => c.splitRetryable
+    case _ => true
+  }
 }
 
 abstract class GpuLeafExpression extends GpuExpression with ShimExpression {

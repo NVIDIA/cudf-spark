@@ -117,8 +117,7 @@ object DriverlessBroadcastStage {
         case build: BroadcastExchangeExec => build.unsetTagValue(eligible)
         case _ =>
       }
-      val conf = new RapidsConf(original.conf)
-      val eligibility = DriverlessBroadcastEligibility.analyze(converted, conf)
+      val eligibility = DriverlessBroadcastEligibility.analyze(converted, original.conf)
       if (eligibility.reasons.nonEmpty) return
       // Equivalent exchanges may share a token only when every visible consumer can use
       // the GPU build. CPU joins and subqueries still require a real broadcast payload.
