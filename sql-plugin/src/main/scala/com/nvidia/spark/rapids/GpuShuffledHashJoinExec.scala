@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{Distribution, Partitioning,
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec
 import org.apache.spark.sql.rapids.GpuOr
-import org.apache.spark.sql.rapids.execution.{GpuHashJoin, GpuSubPartitionHashJoin, JoinTypeChecks}
+import org.apache.spark.sql.rapids.execution.{GpuHashJoin, GpuSubPartitionHashJoin, JoinOutputColumns, JoinTypeChecks}
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -173,14 +173,15 @@ case class GpuShuffledHashJoinExec(
     left: SparkPlan,
     right: SparkPlan,
     readOption: CoalesceReadOption,
-    override val isSkewJoin: Boolean)(
-    cpuLeftKeys: Seq[Expression],
-    cpuRightKeys: Seq[Expression]) extends ShimBinaryExecNode with GpuHashJoin
+    override val isSkewJoin: Boolean,
+    override val gatherOutputColumns: JoinOutputColumns = JoinOutputColumns())(
+    val cpuLeftKeys: Seq[Expression],
+    val cpuRightKeys: Seq[Expression]) extends ShimBinaryExecNode with GpuHashJoin
   with GpuSubPartitionHashJoin {
 
   override def otherCopyArgs: Seq[AnyRef] = cpuLeftKeys :: cpuRightKeys :: Nil
 
-  override def outputPartitioning: Partitioning = joinType match {
+  override protected def fullOutputPartitioning: Partitioning = joinType match {
     case _: InnerLike =>
       PartitioningCollection(Seq(left.outputPartitioning, right.outputPartitioning))
     case LeftOuter => left.outputPartitioning
@@ -266,6 +267,7 @@ case class GpuShuffledHashJoinExec(
 
     val realTarget = realTargetBatchSize()
     val joinOptions = RapidsConf.getJoinOptions(conf, realTarget)
+      .copy(outputColumns = gatherOutputColumns)
 
     streamedPlan.executeColumnar().zipPartitions(buildPlan.executeColumnar()) {
       (streamIter, buildIter) => {

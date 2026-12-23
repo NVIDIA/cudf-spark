@@ -378,7 +378,8 @@ object GpuShuffledSizedHashJoinExec {
   }
 }
 
-abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] extends GpuJoinExec {
+abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable]
+    extends GpuHashJoinOutput {
   import GpuShuffledSizedHashJoinExec._
 
   def left: SparkPlan
@@ -417,13 +418,6 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
     Seq(GpuHashPartitioning.getDistribution(cpuLeftKeys),
       GpuHashPartitioning.getDistribution(cpuRightKeys))
 
-  override def output: Seq[Attribute] = joinType match {
-    case _: InnerLike | LeftOuter | RightOuter | FullOuter =>
-      GpuHashJoin.output(joinType, left.output, right.output)
-    case x =>
-      throw new IllegalArgumentException(s"unsupported join type: $x")
-  }
-
   override def doExecute(): RDD[InternalRow] = {
     throw new IllegalStateException(s"${this.getClass} does not support row-based execution")
   }
@@ -439,6 +433,7 @@ abstract class GpuShuffledSizedHashJoinExec[HOST_BATCH_TYPE <: AutoCloseable] ex
     val localCondition = condition
     val localGpuBatchSizeBytes = gpuBatchSizeBytes
     val localJoinOptions = RapidsConf.getJoinOptions(conf, localGpuBatchSizeBytes)
+      .copy(outputColumns = gatherOutputColumns)
     val localMetrics = allMetrics.withDefaultValue(NoopMetric)
     val localReadOption = readOption
     left.executeColumnar().zipPartitions(right.executeColumnar()) { case (leftIter, rightIter) =>
@@ -800,7 +795,8 @@ case class GpuShuffledSymmetricHashJoinExec(
                                              override val gpuBatchSizeBytes: Long,
                                              override val partitionNumAmplification: Double,
                                              override val readOption: CoalesceReadOption,
-                                             override val isSkewJoin: Boolean)(
+                                             override val isSkewJoin: Boolean,
+    override val gatherOutputColumns: JoinOutputColumns = JoinOutputColumns())(
     override val cpuLeftKeys: Seq[Expression],
     override val cpuRightKeys: Seq[Expression])
     extends GpuShuffledSizedHashJoinExec[SpillableHostConcatResult] {
@@ -819,7 +815,7 @@ case class GpuShuffledSymmetricHashJoinExec(
     new SpillableColumnarBatchSymmetricJoinSizer(startWithLeftSide)
   }
 
-  override def outputPartitioning: Partitioning = joinType match {
+  override protected def fullOutputPartitioning: Partitioning = joinType match {
     case _: InnerLike =>
       PartitioningCollection(Seq(left.outputPartitioning, right.outputPartitioning))
     case FullOuter =>
@@ -1132,10 +1128,11 @@ case class GpuShuffledAsymmetricHashJoinExec(
                                               override val gpuBatchSizeBytes: Long,
                                               override val partitionNumAmplification: Double,
                                               override val readOption: CoalesceReadOption,
-                                              override val isSkewJoin: Boolean)(
+                                              override val isSkewJoin: Boolean,
+    override val gatherOutputColumns: JoinOutputColumns = JoinOutputColumns())(
     override val cpuLeftKeys: Seq[Expression],
     override val cpuRightKeys: Seq[Expression],
-    magnificationThreshold: Integer) extends GpuShuffledSizedHashJoinExec[ColumnarBatch] {
+    val magnificationThreshold: Integer) extends GpuShuffledSizedHashJoinExec[ColumnarBatch] {
   import GpuShuffledAsymmetricHashJoinExec._
   import GpuShuffledSizedHashJoinExec.JoinSizer
 
@@ -1151,7 +1148,7 @@ case class GpuShuffledAsymmetricHashJoinExec(
     new SpillableColumnarBatchAsymmetricJoinSizer(magnificationThreshold)
   }
 
-  override def outputPartitioning: Partitioning = joinType match {
+  override protected def fullOutputPartitioning: Partitioning = joinType match {
     case LeftOuter => left.outputPartitioning
     case RightOuter => right.outputPartitioning
     case x =>
