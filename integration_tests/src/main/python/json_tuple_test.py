@@ -128,7 +128,8 @@ def test_json_tuple_with_slash_backslash():
 ], ids=['null-first', 'null-middle', 'null-last', 'multiple-nulls',
         'null-only', 'all-null', 'valid-duplicates'])
 @pytest.mark.parametrize('batch_size', [1024, 1024 * 1024])
-def test_json_tuple_null_field_names(fields, batch_size):
+@pytest.mark.parametrize('native', [False, True])
+def test_json_tuple_null_field_names(fields, batch_size, native):
     # SQL NULL must not match the empty key; preserve every requested output position.
     # Duplicate keys also retain json_tuple's last-non-null matching policy.
     data = [
@@ -139,12 +140,17 @@ def test_json_tuple_null_field_names(fields, batch_size):
         ('{"":null,"k":null}',),
         ('{}',),
         ('not json',),
+        (r'{"":"\uD800","k":1,"":"ok"}',),
+        (r'{"k":2,"":"\uDC00"}',),
+        (r'{"skip":"\uD800","k":3,"":"ok"}',),
         ('{"":{"nested":1},"k":[1,2]}',),
     ] * 32
     schema = StructType([StructField('j', StringType())])
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         lambda spark: spark.createDataFrame(data, schema).selectExpr(
             'j', 'json_tuple(j, {})'.format(fields)),
-        exist_classes='GpuGenerateExec',
-        conf={'spark.rapids.sql.batchSizeBytes': str(batch_size)},
+        exist_classes='GpuGenerateExec,' + ('GpuNativeJsonTuple' if native else 'GpuJsonTuple'),
+        non_exist_classes='GpuCpuBridgeExpression',
+        conf={'spark.rapids.sql.batchSizeBytes': str(batch_size),
+              'spark.cudf.sql.expression.native.enabled': str(native).lower()},
         require_non_empty=True)

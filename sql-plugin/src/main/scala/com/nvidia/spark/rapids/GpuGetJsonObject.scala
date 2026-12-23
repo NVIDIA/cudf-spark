@@ -129,8 +129,8 @@ class GpuGetJsonObjectMeta(
 }
 
 case class GpuMultiGetJsonObject(json: Expression,
-                                 paths: Seq[Option[List[PathInstruction]]],
-                                 output: StructType)(targetBatchSize: Long)
+                                 rawPaths: Seq[String],
+                                 output: StructType)(val targetBatchSize: Long)
   extends GpuExpression with ShimExpression {
 
   override def otherCopyArgs: Seq[AnyRef] =
@@ -142,6 +142,10 @@ case class GpuMultiGetJsonObject(json: Expression,
   override def nullable: Boolean = false
 
   override def prettyName: String = "multi_get_json_object"
+
+  lazy val paths: Seq[Option[List[PathInstruction]]] = rawPaths.map { path =>
+    GpuGetJsonObject.pathForJni(GpuGetJsonObject.parseJsonPath(path))
+  }
 
   lazy private val jniInstructions = paths.map { p =>
     p.map(JsonPathParser.convertToJniObject)
@@ -253,15 +257,12 @@ class GetJsonObjectCombiner(private val exp: GpuGetJsonObject) extends GpuExpres
         (id, k.e)
     }.sortBy(_._1).map {
       case (id, e: GpuGetJsonObject) =>
-        val parsedPath = extractLit(e.path).flatMap { s =>
-          import GpuGetJsonObject._
-          val str = s.value match {
-            case u: UTF8String => u.toString
-            case _ => null.asInstanceOf[String]
-          }
-          pathForJni(parseJsonPath(str))
-        }
-        (StructField(fieldName(id), e.dataType, e.nullable), parsedPath)
+        // Keep original spelling for native parsing. Re-quoting dot names changes
+        // the meaning of apostrophes and (before SPARK-46761) question marks.
+        // The empty path selects nothing, just like a null literal.
+        val path = extractLit(e.path).flatMap(l => Option(l.value))
+          .map(_.toString).getOrElse("")
+        (StructField(fieldName(id), e.dataType, e.nullable), path)
     }
     val dt = StructType(fieldsNPaths.map(_._1))
     val conf = SQLConf.get

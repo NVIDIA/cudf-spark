@@ -26,7 +26,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Multiply, NamedExpression}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.functions.{bround, col, lit, round}
+import org.apache.spark.sql.functions.{bround, col, get_json_object, lit, round}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuBRound, GpuDecimalMultiply, GpuMultiply, GpuRound}
 import org.apache.spark.sql.types._
@@ -53,6 +53,133 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       case f: GpuFilterExec => collectExpressions[GpuNativeExpression](Seq(f.condition)).size
     }.sum
   }.sum
+
+  private def jsonExpressions(plan: SparkPlan) = {
+    val expressions = collectWithSubqueries(plan) {
+      case node => node.expressions
+    }.flatten
+    assert(collectExpressions[GpuCpuBridgeExpression](expressions).isEmpty)
+    expressions
+  }
+
+  for (enabled <- Seq(false, true)) {
+    val jsonConf = nativeConf(enabled, extra = Map(
+      RapidsConf.ENABLE_TIERED_PROJECT.key -> "true",
+      RapidsConf.ENABLE_COMBINED_EXPRESSIONS.key -> "true",
+      RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "256"))
+
+    testSparkResultsAreEqualWithCapture(s"JSON single path (native=$enabled)", spark => {
+      import spark.implicits._
+      Seq("""{"?":"yes"}""", "{}", null, "{bad").toDF("j").repartition(2)
+    }, conf = jsonConf, repart = 0, sort = true)(
+      df => df.select(get_json_object(col("j"), "$['?']"))) { (_, plan) =>
+      val expressions = jsonExpressions(plan)
+      assert(collectExpressions[GpuGetJsonObject](expressions).nonEmpty)
+      val ops = collectExpressions[GpuNativeExpression](expressions).map(_.op)
+      assert(ops == (if (enabled) Seq(GetJsonObjectNativeOp) else Seq.empty))
+    }
+
+    for (fields <- Seq("'a', 'b'", "'b'", "'a', 'x.y', '', CAST(NULL AS STRING)")) {
+      testSparkResultsAreEqualWithCapture(s"json_tuple ($fields, native=$enabled)", spark => {
+        import spark.implicits._
+        val high = "\\" + "uD800"
+        val low = "\\" + "uDC00"
+        // Spark writes scalar strings raw but keeps nested strings JSON-escaped.
+        Seq("""{"a":1,"a":2,"a":null,"x.y":"literal","":3}""", null, "{}",
+          """{"a":4,"x":{"y":"nested"}}""",
+          s"""{"a":"$high","b":1}""", s"""{"a":"$high","a":2,"b":1}""",
+          s"""{"b":1,"a":"$high"}""", s"""{"a":"$low","b":1}""",
+          s"""{"a":["$high"],"b":1}""", s"""{"a":{"x":"$low"},"b":1}""",
+          s"""{"a":2,"b":"$low"}""", s"""{"a":"$high$low","b":1}""",
+          """{"a":null,"b":1}""").toDF("j").repartition(2)
+      }, conf = jsonConf, repart = 0, sort = true)(
+        df => df.selectExpr("j", s"json_tuple(j, $fields)")) { (_, plan) =>
+        val tuples = collectExpressions[GpuJsonTupleBase](jsonExpressions(plan))
+        assert(tuples.size == 1)
+        assert(tuples.head.isInstanceOf[GpuNativeJsonTuple] == enabled)
+        if (enabled) assert(tuples.head.children.size == 1)
+      }
+    }
+  }
+
+  for (combine <- Seq(true, false)) {
+    val paths = Seq("$.a[0]", "$.*", "$[", "$[2147483648]", "$['?']", "$.?", "$.a'b",
+      "$.['a?b']", "$['a?b']")
+    val conf = nativeConf(true, extra = Map(
+      RapidsConf.ENABLE_TIERED_PROJECT.key -> "true",
+      RapidsConf.ENABLE_COMBINED_EXPRESSIONS.key -> "true",
+      (RapidsConf.ENABLE_COMBINED_EXPR_PREFIX + "GpuGetJsonObject") -> combine.toString,
+      RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "256"))
+    testSparkResultsAreEqualWithCapture(s"JSON mixed paths (combine=$combine)", spark => {
+      import spark.implicits._
+      Seq("""{"a":[1],"a'b":"ok","?":2,"a?b":4}""", "[3]", null, "{}").toDF("j").repartition(2)
+    }, conf = conf, repart = 0, sort = true)(
+      df => df.select(paths.map(p => get_json_object(col("j"), p)): _*)) { (_, plan) =>
+      val wrappers = collectExpressions[GpuNativeExpression](jsonExpressions(plan))
+      assert(wrappers.size == paths.size)
+      if (combine) {
+        assert(wrappers.forall(_.op == MultiGetJsonObjectNativeOp))
+        val multi = wrappers.head.child.asInstanceOf[GpuMultiGetJsonObject]
+        assert(multi.rawPaths.toSet == paths.toSet && multi.targetBatchSize == 256L)
+      } else {
+        assert(wrappers.forall(_.op == GetJsonObjectNativeOp))
+      }
+    }
+  }
+
+  testSparkResultsAreEqualWithCapture("Native JSON expands invalid UTF-8 and handles surrogates",
+      spark => {
+        import spark.implicits._
+        // The invalid bytes expand to three-byte replacement characters on output.
+        val bad = """{"a":"""".getBytes("UTF-8") ++ Array.fill[Byte](96)(-1) ++
+          """","b":1}""".getBytes("UTF-8")
+        val lone = ("""{"a":"\""" + """uD800","b":2}""").getBytes("UTF-8")
+        Seq(bad, lone).toDF("bytes").repartition(1)
+      }, conf = nativeConf(true, extra = Map(RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "64")),
+      repart = 0, sort = true)(
+    df => df.selectExpr("get_json_object(cast(bytes as string), '$.a')",
+      "get_json_object(cast(bytes as string), '$.b')")) { (_, plan) =>
+    val ops = collectExpressions[GpuNativeExpression](jsonExpressions(plan)).map(_.op)
+    assert(ops == Seq.fill(2)(MultiGetJsonObjectNativeOp))
+  }
+
+  test("Native JSON evaluates combined paths once across projection tiers") {
+    val sqlConf = new SQLConf()
+    Seq(RapidsConf.ENABLE_TIERED_PROJECT, RapidsConf.ENABLE_COMBINED_EXPRESSIONS,
+      RapidsConf.ENABLE_NATIVE_EXPRESSIONS).foreach(c => sqlConf.setConfString(c.key, "true"))
+    SQLConf.withExistingConf(sqlConf) {
+      val json = AttributeReference("j", StringType)()
+      val exprs = List.tabulate(16)(i => s"$$.f$i").map { p =>
+        GpuAlias(GpuGetJsonObject(json, GpuLiteral(p))(None, 0), p)()
+      }
+      val wrapped = GpuNativeExpressionPlanner.wrapProjectList(exprs, new RapidsConf(sqlConf))
+      val tiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(wrapped, Seq(json), sqlConf)
+      val ops = collectExpressions[GpuNativeExpression](tiers.exprTiers.flatten).map(_.op)
+      assert(ops == Seq(MultiGetJsonObjectNativeOp))
+    }
+  }
+
+  test("Native JSON preserves verification, null paths and side effects") {
+    val conf = new RapidsConf(Map(RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key -> "true"))
+    val ref = GpuBoundReference(0, StringType, true)(NamedExpression.newExprId, "j")
+    val path = GpuLiteral(null, StringType)
+    val get = GpuGetJsonObject(ref, path)(None, 0)
+    val wrapped = GpuNativeExpressionPlanner.wrapExpression(get, conf)
+      .asInstanceOf[GpuNativeExpression]
+    assert(wrapped.hasSideEffects == get.hasSideEffects && wrapped.nullable)
+    assert(GpuNativeExpressionPlanner.wrapGenerator(
+      GpuJsonTuple(Seq(ref, ref)), conf).isInstanceOf[GpuJsonTuple])
+    withGpuSparkSession(_ => {
+      val verify = GpuGetJsonObject(ref, path)(Some("verify"), 1)
+      assert(GpuNativeExpressionPlanner.wrapExpression(verify, conf) eq verify)
+      withResource(new ColumnarBatch(Array(GpuColumnVector.from(
+          ColumnVector.fromStrings("{}"), StringType)), 1)) { batch =>
+        withResource(wrapped.columnarEval(batch)) { result =>
+          assert(result.getBase.getNullCount == 1L)
+        }
+      }
+    }, conf = nativeConf(true))
+  }
 
   test("GpuNativeExpressionPlanner wraps Project/Filter and bypasses Project AST and AST-JIT") {
     val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, LongType)())
