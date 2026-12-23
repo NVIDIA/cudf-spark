@@ -300,6 +300,8 @@ abstract class AbstractGpuCoalesceIterator(
     OpNameNvtxMap.get(s"$opName: collect").getOrElse(NvtxRegistry.GPU_COALESCE_ITERATOR),
     inputIter, streamTime)
 
+  private val concatNvtxId =
+    OpNameNvtxMap.get(s"$opName concat").getOrElse(NvtxRegistry.CONCAT_PENDING)
   private var batchInitialized: Boolean = false
 
   /**
@@ -307,6 +309,8 @@ abstract class AbstractGpuCoalesceIterator(
    * and so might retry and split given OOMs
    */
   private var coalesceBatchIterator: Iterator[ColumnarBatch] = Iterator.empty
+
+  protected def hasPendingCoalesceBatches: Boolean = coalesceBatchIterator.hasNext
 
   /**
    * This is defined iff `goal` is `RequireSingleBatchWithFilter` and we have
@@ -623,7 +627,23 @@ abstract class AbstractGpuCoalesceIterator(
     isLastBatch
   }
 
-  var wasLastBatch: Boolean = false
+  private var wasLastBatch: Boolean = false
+
+  private def nextRetryBatch(isLastBatch: Boolean): ColumnarBatch = {
+    val batch = coalesceBatchIterator.next()
+    if (!coalesceBatchIterator.hasNext) {
+      // Drop the exhausted iterator before decoding the next group of input batches.
+      coalesceBatchIterator = Iterator.empty
+      if (isLastBatch) {
+        GpuColumnVector.tagAsFinalBatch(batch)
+      }
+    } else {
+      wasLastBatch = isLastBatch
+    }
+    numOutputRows += batch.numRows()
+    numOutputBatches += 1
+    batch
+  }
 
   /**
    * Each call to next() will combine batches according to the goal specified.
@@ -644,46 +664,21 @@ abstract class AbstractGpuCoalesceIterator(
   override def next(): ColumnarBatch = withResource(
     new MetricRange(Seq(opTime), excludeMetric = Seq(streamTime))) { _ =>
     if (coalesceBatchIterator.hasNext) {
-      val batch = coalesceBatchIterator.next()
-      if (wasLastBatch) {
-        // if the coalesce iterator is empty, and nothing is left on deck
-        if (!hasNext) {
-          GpuColumnVector.tagAsFinalBatch(batch)
-        } // else, we already marked `wasLastBatch`, will check it again
-          // next time.
+      NvtxIdWithMetrics(concatNvtxId, concatTime) {
+        nextRetryBatch(wasLastBatch)
       }
-      numOutputRows += batch.numRows()
-      numOutputBatches += 1
-      batch
     } else {
       // reset batch state
       batchInitialized = false
       batchRowLimit = 0
 
       try {
-        val isLastBatch = if (!coalesceBatchIterator.hasNext) {
-          populateCandidateBatches()
-        } else {
-          wasLastBatch
-        }
-
-        NvtxIdWithMetrics(
-            OpNameNvtxMap.get(s"$opName concat").getOrElse(NvtxRegistry.CONCAT_PENDING),
-            concatTime) {
+        val isLastBatch = populateCandidateBatches()
+        NvtxIdWithMetrics(concatNvtxId, concatTime) {
           goal match {
             case _: SplittableGoal if supportsRetryIterator =>
               coalesceBatchIterator = getCoalesceRetryIterator
-              val batch = coalesceBatchIterator.next()
-              if (isLastBatch) {
-                if (!hasNext) {
-                  GpuColumnVector.tagAsFinalBatch(batch)
-                } else {
-                  wasLastBatch = true // but couldn't mark this one because there are leftovers
-                }
-              }
-              numOutputRows += batch.numRows()
-              numOutputBatches += 1
-              batch
+              nextRetryBatch(isLastBatch)
             case _ =>
               val singleBatch = concatAllAndPutOnGPU()
               if (isLastBatch) {

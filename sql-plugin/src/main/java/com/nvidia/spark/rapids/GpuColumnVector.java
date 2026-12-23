@@ -164,6 +164,13 @@ public class GpuColumnVector extends GpuColumnVectorBase {
     /** Try to build a ColumnarBatch, it can be called multiple times in case of failures */
     public abstract ColumnarBatch tryBuild(int rows);
 
+    /**
+     * Finishes the host columns for each schema field and transfers ownership to the caller.
+     * Each field has one or more pieces covering the batch's rows in order. Safe to retry if
+     * building a column fails before ownership is transferred.
+     */
+    public abstract HostColumnVector[][] buildHostColumnPieces();
+
     public ColumnarBatch build(int rows) {
       return build(rows, this::buildAndPutOnDevice);
     }
@@ -225,6 +232,7 @@ public class GpuColumnVector extends GpuColumnVectorBase {
     private final RapidsHostColumnBuilder[] growingBuilders;
     private final long[] lastChunkBytes;
     private final long chunkLimit;
+    private boolean hostPiecesReleased = false;
 
     /**
      * A collection of builders for building up columnar data from Arrow data.
@@ -296,9 +304,21 @@ public class GpuColumnVector extends GpuColumnVectorBase {
       }
     }
 
-    private ai.rapids.cudf.ColumnVector buildOnDevice(int builderIndex) {
+    private void finishColumn(int builderIndex) {
       finishChunk(builderIndex);
       finishGrowingBuilder(builderIndex);
+      // A zero-row Arrow copy never opens a chunk, but every field needs a piece.
+      if (pieces.get(builderIndex).isEmpty()) {
+        StructField field = fields[builderIndex];
+        try (RapidsHostColumnBuilder empty =
+                 new RapidsHostColumnBuilder(convertFrom(field.dataType(), field.nullable()), 0)) {
+          pieces.get(builderIndex).add(empty.build());
+        }
+      }
+    }
+
+    private ai.rapids.cudf.ColumnVector buildOnDevice(int builderIndex) {
+      finishColumn(builderIndex);
       return HostColumnarToGpu.concatenateOnDevice(pieces.get(builderIndex));
     }
 
@@ -339,6 +359,27 @@ public class GpuColumnVector extends GpuColumnVectorBase {
     public ColumnarBatch tryBuild(int rows) {
       // The host pieces are kept until close, so a failed build can be retried.
       return build(rows, this::buildOnDevice);
+    }
+
+    @Override
+    public HostColumnVector[][] buildHostColumnPieces() {
+      if (hostPiecesReleased) {
+        throw new IllegalStateException("buildHostColumnPieces cannot be called more than once");
+      }
+      for (int i = 0; i < fields.length; i++) {
+        finishColumn(i);
+      }
+      HostColumnVector[][] result = new HostColumnVector[fields.length][];
+      for (int i = 0; i < fields.length; i++) {
+        List<HostColumnVector> colPieces = pieces.get(i);
+        result[i] = colPieces.toArray(new HostColumnVector[colPieces.size()]);
+      }
+      // Keep ownership in the builder until all the arrays have been allocated.
+      for (int i = 0; i < fields.length; i++) {
+        pieces.get(i).clear();
+      }
+      hostPiecesReleased = true;
+      return result;
     }
 
     @Override
@@ -475,6 +516,16 @@ public class GpuColumnVector extends GpuColumnVectorBase {
       }
       HostColumnVector[] result = wipHostColumns;
       wipHostColumns = null;
+      return result;
+    }
+
+    @Override
+    public HostColumnVector[][] buildHostColumnPieces() {
+      HostColumnVector[][] result = new HostColumnVector[builders.length][1];
+      HostColumnVector[] cols = buildHostColumns();
+      for (int i = 0; i < cols.length; i++) {
+        result[i][0] = cols[i];
+      }
       return result;
     }
 
