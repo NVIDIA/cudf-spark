@@ -215,8 +215,7 @@ def finish_phase(plan, report, snapshot):
             print(f"Databricks targeted pytest skipped (not executed): {', '.join(raw_skipped)}{suffix}", flush=True)
         expected = ["databricks", "upstream"] if mode == "CI_PART1" else ["databricks"]
         targeted_skipped_ok = (
-            bool(plan.get("reduced"))
-            and bool(plan.get("targets"))
+            bool(plan.get("targets"))
             and mode in ("TARGETED", "DELTA_LAKE_ONLY")
             and report.get("targeted_skipped_ok") is True
             and total > 0

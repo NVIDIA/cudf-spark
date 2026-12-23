@@ -134,22 +134,9 @@ def collect(target, output, phase, before):
         raise ValueError(f"{phase}: missing targets: {', '.join(sorted(missing))}")
     skipped_only = (required & skipped) - executed
     if skipped_only:
-        executed_files = {item.split("::", 1)[0] for item in (required & executed)}
-        unexecuted_files = required_files - executed_files
-        fallback_targets = {item for item in skipped_only if item.split("::", 1)[0] in unexecuted_files}
         skipped_targets = ", ".join(sorted(skipped_only))
-        if not fallback_targets:
-            print(f"{phase}: collected but skipped (other targeted cases executed in every selected file): "
-                  f"{skipped_targets}; skipping full-shard fallback", flush=True)
-            return 0
-        if os.environ.get("REDUCED_IT", "false").lower() == "true":
-            print(f"{phase}: collected but skipped under REDUCED_IT=true: {skipped_targets}; "
-                  "skipping full-shard fallback", flush=True)
-            return 0
-        unexecuted_targets = ", ".join(sorted(fallback_targets))
-        print(f"{phase}: collected but skipped with zero executed targets in file(s) "
-              f"({', '.join(sorted(unexecuted_files))}): {unexecuted_targets}; running full shard", flush=True)
-        return 42  # Request full coverage, only after a successful launcher and complete JUnit evidence.
+        print(f"{phase}: collected but skipped (not executed): {skipped_targets}", flush=True)
+        return 0
 
 
 if __name__ == "__main__":

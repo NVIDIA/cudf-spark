@@ -18,11 +18,8 @@ shim files (`carryForward=none` on both base and merge) or single-DBR
 `delta-lake/delta-spark<shim>/` modules narrow to that DBR; all other selected
 changes run both test parts (`CI_PART1`, `CI_PART2`).
 `[reduced-it]` changes the tests, not selection (targeted runs require every
-requested target to be collected with zero failures and at least one requested
-target executed per selected file, logging partial skips without fallback;
-non-`[reduced-it]` runs fall back in-place only to the part(s) owning
-zero-execution files, while `[reduced-it]` runs accept collected-but-skipped
-files via `targeted_skipped_ok`);
+requested target to be collected with zero failures and Spark readiness
+confirmed, logging skipped targets without falling back to full parts);
 `[skip ci]` wins. A verified no-impact change needs no cluster.
 Each runtime/part job in **GPU CI** runs its own workload and
 shows its build and test logs. Failed or missing results block the **GPU CI gate**.

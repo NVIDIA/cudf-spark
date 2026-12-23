@@ -71,13 +71,11 @@
 - IT consumes the [standalone Spark archive](../../actions/spark-archive-cache/AGENTS.md).
   Never restore an AMD64 Maven cache on ARM64.
 - Impact rules take priority over `[reduced-it]`: if impact selection needs no IT, IT workers
-  are skipped; if specific IT targets are selected, `it.py` requires every requested target to
-  be collected with zero failures and at least one requested target executed per selected file
-  (logging partial skips in passing files without triggering full-shard fallback). Under
-  `[reduced-it]`, `it.sh` passes `REDUCED_IT=true` through and `it.py` also lets zero-execution
-  collected-but-skipped files pass without forcing a full-shard fallback (while still failing
-  on test failures or missing/uncollected targets). On Databricks, `[databricks]` forces
-  `run=True` while still following path/mode/runtime/target rules.
+  are skipped; if specific IT targets are selected, `it.sh` passes `REDUCED_IT` through and
+  `it.py` requires every requested target to be collected with zero failures, logging
+  collected-but-skipped targets without falling back to the full shard (while still failing
+  on test failures, errors, empty reports, or missing/uncollected targets). On Databricks,
+  `[databricks]` forces `run=True` while still following path/mode/runtime/target rules.
 - When migrating Scala 2.12 tests from Spark 3.3.0 to 3.4.0 (before Blossom CI is deprecated),
   update [gpu-ci-suites.json](../../gpu-ci-suites.json) (`it-212-{1,2}` shim `330 -> 340`) and
   [releases.json](../../actions/spark-archive-cache/releases.json) together (`3.4.0` is already
