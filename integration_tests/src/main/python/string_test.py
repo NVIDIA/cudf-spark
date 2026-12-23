@@ -168,25 +168,28 @@ def test_substring_index(data_gen,delim):
                 f.substring_index(f.col('a'), delim, -4)))
 
 
-@allow_non_gpu('SubstringIndex')
+@allow_non_gpu('SubstringIndex', 'ProjectExec')
 @pytest.mark.parametrize('data_gen', [mk_str_gen('([ABC]{0,3}_?){0,7}')], ids=idfn)
 def test_unsupported_fallback_substring_index(data_gen):
     delim_gen = StringGen(pattern="_")
     num_gen = IntegerGen(min_val=0, max_val=10, special_cases=[])
 
-    def assert_gpu_did_fallback(sql_text):
-        assert_gpu_fallback_collect(lambda spark:
-            gen_df(spark, [("a", data_gen),
-                           ("delim", delim_gen),
-                           ("num", num_gen)], length=10).selectExpr(sql_text),
-            "SubstringIndex")
+    def assert_gpu_did_fallback(sql_text, *, dynamic_count):
+        # A dynamic count can be Int.MinValue, so only a Spark row project is safe.
+        # A literal zero still allows a GPU project to bridge the dynamic delimiter.
+        row_project = "ProjectExec"
+        bridged_project = "GpuProjectExec,GpuCpuBridgeExpression"
+        columns = [("a", data_gen), ("delim", delim_gen), ("num", num_gen)]
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            lambda spark: gen_df(spark, columns, length=10).selectExpr(sql_text),
+            exist_classes="SubstringIndex," + (row_project if dynamic_count else bridged_project),
+            non_exist_classes=bridged_project if dynamic_count else row_project,
+            conf={"spark.rapids.sql.expression.cpuBridge.enabled": True})
 
-    assert_gpu_did_fallback("SUBSTRING_INDEX(a, '_', num)")
-    assert_gpu_did_fallback("SUBSTRING_INDEX(a, delim, 0)")
-    assert_gpu_did_fallback("SUBSTRING_INDEX(a, delim, num)")
-    assert_gpu_did_fallback("SUBSTRING_INDEX('a_b', '_', num)")
-    assert_gpu_did_fallback("SUBSTRING_INDEX('a_b', delim, 0)")
-    assert_gpu_did_fallback("SUBSTRING_INDEX('a_b', delim, num)")
+    for value in ("a", "'a_b'"):
+        assert_gpu_did_fallback(f"SUBSTRING_INDEX({value}, '_', num)", dynamic_count=True)
+        assert_gpu_did_fallback(f"SUBSTRING_INDEX({value}, delim, 0)", dynamic_count=False)
+        assert_gpu_did_fallback(f"SUBSTRING_INDEX({value}, delim, num)", dynamic_count=True)
 
 
 # ONLY LITERAL WIDTH AND PAD ARE SUPPORTED

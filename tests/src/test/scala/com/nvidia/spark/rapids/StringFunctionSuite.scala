@@ -239,13 +239,13 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
     withGpuSparkSession(spark => {
       val df = joined(spark)
       val adaptive = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
-      assert(PlanUtils.findOperators(adaptive,
+      assert(TestUtils.findOperator(adaptive,
         _.isInstanceOf[SortMergeJoinExec]).nonEmpty)
       assert(df.collect().toSet == expected)
       val finalPlan = adaptive.executedPlan
-      assert(PlanUtils.findOperators(finalPlan,
+      assert(TestUtils.findOperator(finalPlan,
         _.isInstanceOf[BroadcastHashJoinExec]).nonEmpty, finalPlan)
-      assert(PlanUtils.findOperators(finalPlan, _.isInstanceOf[QueryStageExec]).nonEmpty)
+      assert(TestUtils.findOperator(finalPlan, _.isInstanceOf[QueryStageExec]).nonEmpty)
       assertRowPlan(finalPlan)
       assert(!GpuOverrides.probablyGpuPlan(adaptive, new RapidsConf(adaptive.conf)))
     }, conf)
@@ -254,7 +254,7 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
   private val minCountOnThirdRow = "substring_index(if(id < 2, null, 'a'), 'a', -2147483648)"
 
   private def assertRowPlan(plan: SparkPlan): Unit = {
-    assert(PlanUtils.findOperators(plan, _.isInstanceOf[GpuExec]).isEmpty,
+    assert(TestUtils.findOperator(plan, _.isInstanceOf[GpuExec]).isEmpty,
       s"Expected Spark row execution, got:\n$plan")
   }
 
