@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.sql.Timestamp
 
-import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, HostColumnVector, Rmm}
+import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, HostColumnVector, NullPolicy, Rmm}
 import org.apache.spark
 
 import org.apache.spark.SparkConf
@@ -34,10 +34,12 @@ import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, ObjectHashAg
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfMergeM2, GpuAggregateExpression,
-  GpuAggregateFunction, GpuCheckOverflowAfterSum}
+import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfCollectList, CudfCollectSet,
+  CudfMergeLists, CudfMergeM2, CudfMergeSets, GpuAggregateExpression, GpuAggregateFunction,
+  GpuCheckOverflowAfterSum}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
-import org.apache.spark.sql.types.{BooleanType, DataType, DataTypes, Decimal, DecimalType, IntegerType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DataTypes, Decimal,
+  DecimalType, IntegerType, LongType, MapType, StringType}
 
 class HashAggregatesSuite extends SparkQueryCompareTestSuite {
   test("merge M2 reduction result") {
@@ -65,6 +67,88 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
         }
       }
     }
+  }
+
+  test("collect_list and collect_set empty and all-null reductions") {
+    import Arm.withResource
+
+    // A previous suite in a persistent worker may have shut down RMM's tracking adaptor.
+    withGpuSparkSession(_ => ())
+    val allocatedBefore = Rmm.getTotalBytesAllocated
+
+    def assertListScalar(scalar: ai.rapids.cudf.Scalar,
+        expectedRows: Long, expectedNulls: Long): Unit = {
+      withResource(scalar) { _ =>
+        assert(scalar.isValid)
+        withResource(scalar.getListAsColumnView) { view =>
+          assert(view.getRowCount == expectedRows)
+          assert(view.getNullCount == expectedNulls)
+        }
+      }
+    }
+
+    val intElementType = new HostColumnVector.BasicType(true, DType.INT32)
+    val intListType = new HostColumnVector.ListType(true, intElementType)
+    val mapStructType = new HostColumnVector.StructType(false,
+      new HostColumnVector.BasicType(false, DType.STRING),
+      new HostColumnVector.BasicType(true, DType.INT64))
+    val mapType = new HostColumnVector.ListType(true, mapStructType)
+    val mapListType = new HostColumnVector.ListType(true, mapType)
+
+    // Empty input produces a valid empty list scalar for either null policy.
+    Seq(NullPolicy.EXCLUDE, NullPolicy.INCLUDE).foreach { nullPolicy =>
+      withResource(CudfColumnVector.empty(intElementType)) { col =>
+        val list = new CudfCollectList(ArrayType(IntegerType), nullPolicy)
+          .reductionAggregate(col)
+        assertListScalar(list, 0L, 0L)
+        val set = new CudfCollectSet(ArrayType(IntegerType), nullPolicy)
+          .reductionAggregate(col)
+        assertListScalar(set, 0L, 0L)
+      }
+    }
+
+    // EXCLUDE drops the all-null rows into an empty list; INCLUDE keeps them as nulls.
+    withResource(CudfColumnVector.fromBoxedInts(null, null, null)) { col =>
+      val excluded = new CudfCollectList(ArrayType(IntegerType), NullPolicy.EXCLUDE)
+        .reductionAggregate(col)
+      assertListScalar(excluded, 0L, 0L)
+      val included = new CudfCollectList(ArrayType(IntegerType), NullPolicy.INCLUDE)
+        .reductionAggregate(col)
+      assertListScalar(included, 3L, 3L)
+      val excludedSet = new CudfCollectSet(ArrayType(IntegerType), NullPolicy.EXCLUDE)
+        .reductionAggregate(col)
+      assertListScalar(excludedSet, 0L, 0L)
+      val includedSet = new CudfCollectSet(ArrayType(IntegerType), NullPolicy.INCLUDE)
+        .reductionAggregate(col)
+      assertListScalar(includedSet, 1L, 1L)
+    }
+
+    // MAP is list<struct<key, value>> in cuDF; empty and all-null maps collect to [].
+    withResource(CudfColumnVector.empty(mapType)) { col =>
+      val scalar = new CudfCollectList(ArrayType(MapType(StringType, LongType)),
+        NullPolicy.EXCLUDE).reductionAggregate(col)
+      assertListScalar(scalar, 0L, 0L)
+    }
+    withResource(CudfColumnVector.fromLists(mapType, null, null)) { col =>
+      val scalar = new CudfCollectList(ArrayType(MapType(StringType, LongType)),
+        NullPolicy.EXCLUDE).reductionAggregate(col)
+      assertListScalar(scalar, 0L, 0L)
+    }
+
+    // Both merge reductions produce a valid [] for an empty buffer.
+    withResource(CudfColumnVector.empty(intListType)) { col =>
+      val list = new CudfMergeLists(ArrayType(IntegerType)).reductionAggregate(col)
+      assertListScalar(list, 0L, 0L)
+      val set = new CudfMergeSets(ArrayType(IntegerType)).reductionAggregate(col)
+      assertListScalar(set, 0L, 0L)
+    }
+    withResource(CudfColumnVector.empty(mapListType)) { col =>
+      val scalar = new CudfMergeLists(ArrayType(MapType(StringType, LongType)))
+        .reductionAggregate(col)
+      assertListScalar(scalar, 0L, 0L)
+    }
+
+    assert(Rmm.getTotalBytesAllocated == allocatedBefore)
   }
 
   test("decimal sum overflow check keeps empty, null, and ANSI behavior") {

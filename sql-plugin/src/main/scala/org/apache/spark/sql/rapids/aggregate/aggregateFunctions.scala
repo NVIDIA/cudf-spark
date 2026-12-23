@@ -81,7 +81,10 @@ class CudfCollectSet(
   override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
     (col: cudf.ColumnVector) => {
       val rowCount = Math.toIntExact(col.getRowCount)
-      if (nullPolicy == NullPolicy.INCLUDE && rowCount > 0) {
+      if (rowCount == 0 ||
+          (nullPolicy == NullPolicy.EXCLUDE && col.getNullCount == rowCount)) {
+        GpuScalar.from(new GenericArrayData(Array.empty[Any]), dataType)
+      } else if (nullPolicy == NullPolicy.INCLUDE) {
         // cuDF reduction collectSet currently drops nulls for some INCLUDE cases. Use the
         // group-by implementation for single-group reductions to preserve Spark's null semantics.
         withResource(Scalar.fromInt(0)) { keyScalar =>
@@ -102,14 +105,18 @@ class CudfCollectSet(
 class CudfMergeSets(override val dataType: DataType) extends CudfAggregate {
   override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
     (col: cudf.ColumnVector) => {
-      val mergeSets = dataType match {
-        case ArrayType(FloatType | DoubleType, _) =>
-          ReductionAggregation.mergeSets(
-            NullEquality.EQUAL, TypeUtilsShims.collectSetFloatNanEquality)
-        case _: DataType =>
-          ReductionAggregation.mergeSets(NullEquality.EQUAL, NaNEquality.ALL_EQUAL)
+      if (col.getRowCount == 0) {
+        GpuScalar.from(new GenericArrayData(Array.empty[Any]), dataType)
+      } else {
+        val mergeSets = dataType match {
+          case ArrayType(FloatType | DoubleType, _) =>
+            ReductionAggregation.mergeSets(
+              NullEquality.EQUAL, TypeUtilsShims.collectSetFloatNanEquality)
+          case _: DataType =>
+            ReductionAggregation.mergeSets(NullEquality.EQUAL, NaNEquality.ALL_EQUAL)
+        }
+        col.reduce(mergeSets, DType.LIST)
       }
-      col.reduce(mergeSets, DType.LIST)
     }
   override lazy val groupByAggregate: GroupByAggregation = dataType match {
     case ArrayType(FloatType | DoubleType, _) =>
@@ -1820,12 +1827,39 @@ case class GpuNthValue(child: Expression, offset: Expression, ignoreNulls: Boole
   }
 }
 
+/**
+ * A list column that is asserted to contain no nulls. Used by collect_list/collect_set with
+ * `ignoreNulls = false` and FILTER, where rejected rows are turned into empty arrays so the
+ * merge aggregate never sees a null list element container.
+ */
+case class GpuNonNullableList(child: Expression) extends GpuUnaryExpression {
+  override def dataType: DataType = child.dataType
+  override def nullable: Boolean = false
+
+  override protected def doColumnar(input: GpuColumnVector): ColumnVector = {
+    val base = input.getBase
+    if (!base.hasValidityVector) {
+      base.incRefCount()
+    } else {
+      assert(base.getNullCount == 0, "Expected list column without nulls")
+      withResource(base.getListOffsetsView) { offsets =>
+        withResource(base.getChildColumnView(0)) { childView =>
+          withResource(childView.copyToColumnVector()) { childCol =>
+            childCol.makeListFromOffsets(base.getRowCount, offsets)
+          }
+        }
+      }
+    }
+  }
+}
+
 trait GpuCollectBase
   extends GpuAggregateFunction
   with GpuDeterministicFirstLastCollectShim
   with GpuAggregateWindowFunction {
 
   def child: Expression
+  def ignoreNulls: Boolean
   protected def arrayContainsNull: Boolean = false
 
   /**
@@ -1854,6 +1888,35 @@ trait GpuCollectBase
 
   protected final lazy val outputBuf: AttributeReference =
     AttributeReference("inputBuf", bufferDataType)()
+
+  override def filteredInputProjection(filter: Expression): Seq[Expression] = {
+    if (ignoreNulls) {
+      super.filteredInputProjection(filter)
+    } else {
+      // With ignoreNulls = false rejected rows must still produce a (empty) list so the
+      // merge aggregate sees a non-null container; nulls are tracked inside the list.
+      val singleElem = GpuCreateArray(inputProjection, useStringTypeWhenEmpty = false)
+      val emptyArray =
+        GpuLiteral.create(new GenericArrayData(Array.empty[Any]), bufferDataType)
+      Seq(GpuNonNullableList(GpuIf(filter, singleElem, emptyArray)))
+    }
+  }
+
+  override lazy val filteredUpdateAggregates: Seq[CudfAggregate] = {
+    if (ignoreNulls) {
+      updateAggregates
+    } else {
+      mergeAggregates
+    }
+  }
+
+  override lazy val filteredPostUpdate: Seq[Expression] = {
+    if (ignoreNulls) {
+      postUpdate
+    } else {
+      mergeAggregates.map(_.attr)
+    }
+  }
 }
 
 /**
