@@ -20,13 +20,16 @@ import scala.util.Random
 
 import com.nvidia.spark.rapids.VersionUtils
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ArrayIntersect, CollectionExpressionsSuite,
   ElementAt, Literal, MapFromEntries, Shuffle}
+import org.apache.spark.sql.nvidia.DFUDFShims
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.utils.{RapidsTestsTrait, SharedSuite, SuiteTestSettings}
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DoubleType,
-  FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DecimalType,
+  DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField,
+  StructType}
 
 /**
  * RAPIDS GPU tests for collection expressions (array, map operations).
@@ -90,6 +93,34 @@ class RapidsCollectionExpressionsSuite
       checkLookup(ElementAt(m0, Literal("b")), "2")
       checkLookup(ElementAt(m0, Literal("c")), null)
     }
+  }
+
+  testRapids("elementAt preserves a default equal to the index when rewriting children") {
+    val df = _spark.range(1).selectExpr("array(CAST(id AS INT)) AS a")
+    val array = df.queryExecution.analyzed.output.head
+    val lookup = ElementAt(array, Literal(42), Some(Literal(42)), failOnError = false)
+    val result = df.select(DFUDFShims.exprToColumn(lookup))
+    assert(result.collect().toSeq == Seq(Row(42)))
+    ExecutionPlanCaptureCallback.assertContains(result, "GpuElementAt")
+  }
+
+  testRapids("elementAt treats an untyped null default as no default") {
+    val df = _spark.range(1).selectExpr("array(CAST(id AS STRING)) AS a")
+    val array = df.queryExecution.analyzed.output.head
+    def lookup(index: Int) = DFUDFShims.exprToColumn(
+      ElementAt(array, Literal(index), Some(Literal(null)), failOnError = false))
+    val result = df.select(lookup(1), lookup(2))
+    assert(result.collect().toSeq == Seq(Row("0", null)))
+    ExecutionPlanCaptureCallback.assertContains(result, "GpuElementAt")
+  }
+
+  testRapids("elementAt falls back for a default with a different decimal scale") {
+    val df = _spark.range(1).selectExpr("array(CAST(id AS DECIMAL(10, 2))) AS a")
+    val array = df.queryExecution.analyzed.output.head
+    val default = Literal.create(BigDecimal("4.000"), DecimalType(11, 3))
+    val lookup = ElementAt(array, Literal(2), Some(default), failOnError = false)
+    val result = df.select(DFUDFShims.exprToColumn(lookup))
+    ExecutionPlanCaptureCallback.assertDidFallBack(result, "ElementAt")
   }
 
   // GPU-specific test for "Array Intersect"

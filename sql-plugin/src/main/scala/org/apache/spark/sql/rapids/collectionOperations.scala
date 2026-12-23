@@ -32,7 +32,7 @@ import com.nvidia.spark.rapids.shims.{ArraySetOpsShims, GetSequenceSize, NullInt
 
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.expressions.{ArraySort, ElementAt, ExpectsInputTypes, Expression,
-  ImplicitCastInputTypes, LambdaFunction, NamedExpression, RowOrdering, Sequence,
+  ImplicitCastInputTypes, LambdaFunction, Literal, NamedExpression, RowOrdering, Sequence,
   TimeZoneAwareExpression}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.{GenericArrayData, TypeUtils}
@@ -457,6 +457,9 @@ object GpuElementAtMeta {
               TypeEnum.STRING, TypeEnum.DECIMAL), "Unsupported as array index."),
           TypeSig.all)),
       (in, conf, p, r) => new BinaryExprMeta[ElementAt](in, conf, p, r) {
+        // extractListElement already returns null for out-of-bounds indices.
+        private val default = in.defaultValueOutOfBound.filter(_.value != null)
+
         override def tagExprForGpu(): Unit = {
           // To distinguish the supported nested type between Array and Map
           val checks = in.left.dataType match {
@@ -471,7 +474,13 @@ object GpuElementAtMeta {
                     TypeSig.NULL + TypeSig.DECIMAL_128 + TypeSig.MAP + TypeSig.BINARY),
                   TypeSig.MAP.nested(TypeSig.all)),
                 ("key", TypeSig.commonCudfTypes + TypeSig.DECIMAL_128, TypeSig.all))
-            case _: ArrayType =>
+            case ArrayType(elementType, _) =>
+              default.foreach { lit =>
+                if (!lit.dataType.sameType(elementType)) {
+                  willNotWorkOnGpu(s"Default type ${lit.dataType} does not match " +
+                    s"array element type $elementType")
+                }
+              }
               // Match exactly with the checks for GetArrayItem
               ExprChecks.binaryProject(
                 (TypeSig.commonCudfTypes + TypeSig.ARRAY + TypeSig.STRUCT + TypeSig.NULL +
@@ -492,10 +501,24 @@ object GpuElementAtMeta {
           } else {
             in.failOnError
           }
-          val default = in.defaultValueOutOfBound.map(lit => GpuLiteral(lit.value, lit.dataType))
-          GpuElementAt(lhs, rhs, failOnError, default)(in.origin)
+          val gpuDefault = default.map(lit => GpuLiteral(lit.value, lit.dataType))
+          GpuElementAt(lhs, rhs, failOnError, gpuDefault)(in.origin)
         }
       })
+  }
+}
+
+object GpuElementAt {
+  // SPARK-57335 fixed abs(Int.MinValue) overflowing on the CPU. Probe once so that
+  // runtimes with a backport also get the correct behavior.
+  private lazy val sparkThrowsOnMinIndex: Boolean = {
+    try {
+      ElementAt(Literal(Array("a")), Literal(Int.MinValue), Some(Literal("")),
+        failOnError = false).eval()
+      false
+    } catch {
+      case _: ArrayIndexOutOfBoundsException => true
+    }
   }
 }
 
@@ -509,9 +532,18 @@ case class GpuElementAt(
 
   override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
 
+  override def withNewChildrenInternal(
+      newLeft: Expression,
+      newRight: Expression): GpuElementAt = {
+    copy(left = newLeft, right = newRight)(origin)
+  }
+
+  private def throwsOnMinIndex: Boolean =
+    !failOnError && defaultValueOutOfBound.isDefined && GpuElementAt.sparkThrowsOnMinIndex
+
   override def hasSideEffects: Boolean = super.hasSideEffects || failOnError || {
     right match {
-      case GpuLiteral(index: Int, _) if index != 0 => false
+      case GpuLiteral(index: Int, _) if index != 0 => index == Int.MinValue && throwsOnMinIndex
       case _ => true
     }
   }
@@ -610,6 +642,10 @@ case class GpuElementAt(
               if (hasValidEntryCV.contains(zeroS)) {
                 throw RapidsErrorUtils.sqlArrayIndexNotStartAtOneError()
               }
+              if (throwsOnMinIndex &&
+                  withResource(Scalar.fromInt(Int.MinValue))(hasValidEntryCV.contains(_))) {
+                throw new ArrayIndexOutOfBoundsException(Int.MinValue)
+              }
             }
             val zeroBasedIndices = withResource(Scalar.fromInt(1)) { oneS =>
               indices.sub(oneS, indices.getType)
@@ -675,6 +711,8 @@ case class GpuElementAt(
             // convert to zero-based index if it is positive
             val idx = if (index == 0) {
               throw RapidsErrorUtils.sqlArrayIndexNotStartAtOneError()
+            } else if (index == Int.MinValue && throwsOnMinIndex) {
+              throw new ArrayIndexOutOfBoundsException(index)
             } else if (index > 0) {
               index - 1
             } else {
