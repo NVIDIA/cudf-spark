@@ -101,17 +101,17 @@ Start with libcudf column APIs before writing custom kernels. Use custom CUDA ke
 ### Memory Allocation
 
 - All device allocations must go through the active RMM memory resource.
-- Use libcudf factories or RMM types such as `rmm::device_uvector<T>` and `rmm::device_buffer`; avoid direct calls to `cudaMalloc`, `cudaMallocAsync`, or other ad hoc device allocators.
+- Use libcudf factories, RMM types such as `rmm::device_uvector<T>` and `rmm::device_buffer`, or a memory resource for allocation; avoid direct calls to `cudaMalloc`, `cudaMallocAsync`, or other ad hoc device allocators.
 - Use the output MR for returned columns when the API exposes one; use `cudf::get_current_device_resource_ref()` for short-lived temporary buffers.
-- Use RMM pinned memory for large host buffers. Small CPU-only metadata may use normal C++ containers.
+- Use pinned memory for large host buffers. Small CPU-only metadata may use normal C++ containers.
 
-Example allocating CUB scratch buffers through RMM:
+Example allocating CUB scratch buffers through the current device's memory resource:
 
 ```cpp
 size_t temp_storage_bytes = 0;
-cub::DeviceScan::InclusiveSum(nullptr, temp_storage_bytes, in, out, n, stream.value());
+cub::DeviceScan::InclusiveSum(nullptr, temp_storage_bytes, in, out, n, stream.get());
 rmm::device_buffer temp_storage(temp_storage_bytes, stream, cudf::get_current_device_resource_ref());
-cub::DeviceScan::InclusiveSum(temp_storage.data(), temp_storage_bytes, in, out, n, stream.value());
+cub::DeviceScan::InclusiveSum(temp_storage.data(), temp_storage_bytes, in, out, n, stream.get());
 ```
 
 ### Stream and MR Plumbing
@@ -119,21 +119,24 @@ cub::DeviceScan::InclusiveSum(temp_storage.data(), temp_storage_bytes, in, out, 
 Top-level native functions should accept stream and MR as the last two parameters, with defaults:
 
 ```cpp
+#include <cuda/memory_resource>
+#include <cuda/stream>
+
 std::unique_ptr<cudf::column> my_op(
     cudf::column_view const& input,
-    rmm::cuda_stream_view stream      = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+    cuda::stream_ref stream                                = cudf::get_default_stream(),
+    cuda::mr::resource_ref<cuda::mr::device_accessible> mr = cudf::get_current_device_resource_ref());
 ```
 
-Use the passed-in `mr` for the returned column and `cudf::get_current_device_resource_ref()` for short-lived temporaries. Propagate `stream` to every libcudf call, Thrust call, and kernel launch — do not introduce `rmm::cuda_stream_default` inside the implementation.
+Use the passed-in `mr` for the returned column and `cudf::get_current_device_resource_ref()` for short-lived temporaries. Propagate `stream` to every libcudf call, Thrust call, and kernel launch — do not introduce `cuda::stream_ref{cudaStreamDefault}` inside the implementation.
 
 ### Kernel Launch Discipline
 
 Always check kernel launches; silent launch failures cause downstream corruption.
 
 ```cpp
-my_kernel<<<grid, block, 0, stream.value()>>>(args);
-CUDF_CHECK_CUDA(stream.value());
+my_kernel<<<grid, block, 0, stream.get()>>>(args);
+CUDF_CHECK_CUDA(stream.get());
 ```
 
 Prefer `cuda::std::` (e.g. `cuda::std::min`, `cuda::std::sqrt`, `cuda::std::numeric_limits<T>`) over `std::` inside `__device__` and `CUDF_HOST_DEVICE` code.
