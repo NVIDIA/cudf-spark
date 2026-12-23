@@ -1339,11 +1339,11 @@ def test_parquet_read_nano_as_longs_31x(std_input_path):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.read.parquet(data_path))
 
-# Spark 5 enables nanosecond timestamp types by default when spark.testing is set. These tests
+# Spark 4.3+ enables nanosecond timestamp types by default when spark.testing is set. These tests
 # verify the legacy rejection behavior, so keep the preview feature disabled there.
 legacy_parquet_nanos_error_conf = copy_and_update(
     original_parquet_file_reader_conf,
-    {'spark.sql.timestampNanosTypes.enabled': False} if is_spark_500_or_later() else {})
+    {'spark.sql.timestampNanosTypes.enabled': False} if is_spark_430_or_later() else {})
 
 @pytest.mark.skipif(is_before_spark_320(), reason='Spark 3.1.x supports reading timestamps in nanos')
 def test_parquet_read_nano_as_longs_false(std_input_path):
@@ -2670,3 +2670,23 @@ def test_parquet_unknown_type_annotation_map_physical(spark_tmp_path, reader_con
         return df
 
     assert_gpu_and_cpu_are_equal_collect(read_and_check_schema, conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="Empty-file schema inference requires Spark 4.3+")
+@pytest.mark.parametrize('v1_enabled_list', ['', 'parquet'])
+def test_parquet_schema_inference_with_zero_length_file(spark_tmp_path, v1_enabled_list):
+    data_path = spark_tmp_path + '/zero_length_schema'
+
+    def setup(spark):
+        spark.range(3).coalesce(1).write.parquet(data_path)
+        jvm = spark._jvm
+        empty_path = jvm.org.apache.hadoop.fs.Path(data_path + '/empty.parquet')
+        fs = empty_path.getFileSystem(spark.sparkContext._jsc.hadoopConfiguration())
+        fs.create(empty_path).close()
+        assert spark.read.parquet(data_path).count() == 3
+
+    with_cpu_session(setup)
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.read.parquet(data_path),
+        exist_classes='GpuFileSourceScanExec' if v1_enabled_list else 'GpuBatchScanExec',
+        conf={'spark.sql.sources.useV1SourceList': v1_enabled_list})

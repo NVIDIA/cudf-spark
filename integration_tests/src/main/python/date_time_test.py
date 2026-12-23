@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
 import pytest
 from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_collect, assert_gpu_and_cpu_error, assert_gpu_and_cpu_are_equal_sql
 from conftest import is_utc, get_test_tz, is_databricks_runtime, spark_jvm
@@ -22,7 +21,7 @@ from dateutil import tz
 from marks import allow_non_gpu, approximate_float, disable_ansi_mode, ignore_order, incompat, tz_sensitive_test
 from pyspark.sql.types import *
 from spark_session import with_cpu_session, is_before_spark_340, is_before_spark_350, is_before_spark_400, \
-    is_spark_420_or_later, is_spark_500_or_later
+    is_spark_420_or_later, is_spark_430_or_later
 import pyspark.sql.functions as f
 from timezones import all_timezones, fixed_offset_timezones, fixed_offset_timezones_iana, variable_offset_timezones, variable_offset_timezones_iana
 
@@ -31,8 +30,8 @@ non_utc_tz_allow = ['TruncTimestamp', 'MonthsBetween'] if not is_utc() else []
 # Others work in all supported time zones
 
 def timestamp_overflow_error_message(expected):
-    if is_spark_500_or_later():
-        return re.compile('overflow', re.IGNORECASE)
+    if is_spark_430_or_later():
+        return 'DATETIME_OVERFLOW'
     return expected
 
 # the last time that is configured to be supported by the GPU transition rules
@@ -1312,17 +1311,64 @@ def test_timestamp_seconds_long_overflow():
         conf={},
         error_message=timestamp_overflow_error_message('long overflow'))
 
-# For Decimal(20, 7) case, the data is both 'Overflow' and 'Rounding necessary', this case is to verify
-# that 'Rounding necessary' check is before 'Overflow' check. So we should make sure that every decimal
-# value in test data is 'Rounding necessary' by setting full_precision=True to avoid leading and trailing zeros.
-# Otherwise, the test data will bypass the 'Rounding necessary' check and throw an 'Overflow' error.
+# Before Spark 4.3, Decimal(20, 7) also checks that rounding takes precedence over overflow.
+# Keep generated nonzero values inexact at microsecond scale with full_precision=True.
 @pytest.mark.parametrize('data_gen', [DecimalGen(7, 7, full_precision=True), DecimalGen(20, 7, full_precision=True)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
 def test_timestamp_seconds_rounding_necessary(data_gen):
+    def rounding_input(spark):
+        df = unary_op_df(spark, data_gen)
+        if is_spark_430_or_later() and data_gen.precision == 20:
+            # SPARK-57577 reports overflow for out-of-range decimals even if rounding is
+            # also necessary. Keep this random input within range so the error does not
+            # depend on which partition fails first; exact boundary cases are covered below.
+            df = df.where("abs(a) < cast('9223372036854' as decimal(20,7))")
+        return df.selectExpr("timestamp_seconds(a)").collect()
+
     assert_gpu_and_cpu_error(
-        lambda spark : unary_op_df(spark, data_gen).selectExpr("timestamp_seconds(a)").collect(),
+        rounding_input,
         conf={},
         error_message='Rounding necessary')
+
+@pytest.mark.parametrize('value,overflows', [
+    ('9223372036854.7758071', True),
+    ('-9223372036854.7758081', True),
+    ('9999999999999.9999999', True),
+    ('-9999999999999.9999999', True),
+    ('9223372036854.7758069', False),
+    ('-9223372036854.7758079', False),
+])
+@allow_non_gpu(*non_utc_allow)
+def test_timestamp_seconds_decimal_rounding_overflow_priority(value, overflows):
+    message = timestamp_overflow_error_message('Overflow') \
+        if is_spark_430_or_later() and overflows else 'Rounding necessary'
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.createDataFrame([(Decimal(value),)], 'a decimal(20,7)')
+            .selectExpr("timestamp_seconds(a)").collect(),
+        conf={}, error_message=message)
+
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="DATETIME_OVERFLOW SQLSTATE 22008 for timestamp_seconds requires Spark 4.3+")
+@allow_non_gpu(*non_utc_allow)
+def test_timestamp_seconds_decimal_overflow_sqlstate():
+    script = """
+        BEGIN
+          DECLARE EXIT HANDLER FOR SQLSTATE '22008'
+            SELECT 42 AS caught;
+          SELECT timestamp_seconds(
+            CAST(9223372036854.7758071BD + id AS DECIMAL(20,7)))
+          FROM range(1);
+        END
+    """
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: spark.sql(script))
+
+@allow_non_gpu(*non_utc_allow)
+def test_timestamp_seconds_decimal_exact_long_boundaries():
+    values = [(Decimal(value),) for value in (
+        '9223372036854.7758070', '-9223372036854.7758080', '0.0000010', '-0.0000010')]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(values, 'a decimal(20,7)')
+            .selectExpr("cast(timestamp_seconds(a) as long)"))
 
 @pytest.mark.parametrize('data_gen', [DecimalGen(19, 6), DecimalGen(20, 6)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
@@ -1464,3 +1510,16 @@ def test_date_trunc_long_min_value_overflow_column_format():
             "from values ('YEAR'), ('MILLISECOND') as t(fmt)".format(
                 _LONG_MIN_TIMESTAMP_MICROS)).collect()
     assert_gpu_and_cpu_error(run, conf={}, error_message='ArithmeticException')
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="Nanosecond timestamp types require Spark 4.3+")
+@pytest.mark.parametrize('timestamp_type', ['TIMESTAMP_LTZ(9)', 'TIMESTAMP_NTZ(9)'])
+@allow_non_gpu('ProjectExec')
+def test_nanosecond_timestamp_fallback(timestamp_type):
+    # The nanos value stays inside the CPU expression; only its string result crosses to Python.
+    # This also verifies that unsupported nanos values never reach CudfUnsafeRow's fast path.
+    assert_gpu_fallback_collect(
+        lambda spark: spark.range(3).selectExpr(
+            f"CAST(CAST(timestamp_nanos(id * 1000 + 1) AS {timestamp_type}) AS STRING)"),
+        cpu_fallback_class_name='ProjectExec',
+        conf={'spark.sql.timestampNanosTypes.enabled': 'true'})

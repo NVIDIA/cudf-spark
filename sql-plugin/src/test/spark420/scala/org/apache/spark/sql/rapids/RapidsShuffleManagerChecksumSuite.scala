@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"sameMinor"}
+{"spark":["420","430"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids
 
@@ -27,8 +27,8 @@ import org.scalatestplus.mockito.MockitoSugar.mock
 import org.apache.spark.{HashPartitioner, Partition, SparkConf, SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.serializer.Serializer
-import org.apache.spark.shuffle.ShuffleManager
 import org.apache.spark.shuffle.api.ShuffleDriverComponents
+import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -164,7 +164,7 @@ class RapidsShuffleManagerChecksumSuite extends AnyFunSuite with FQSuiteName {
     val env = mock[SparkEnv]
     when(env.conf).thenReturn(conf)
     when(env.blockManager).thenReturn(blockManager)
-    when(env.shuffleManager).thenReturn(mock[ShuffleManager])
+    ShuffleManagerTestShim.stubManager(env, mock[SortShuffleManager])
     SparkEnv.set(env)
     try {
       f

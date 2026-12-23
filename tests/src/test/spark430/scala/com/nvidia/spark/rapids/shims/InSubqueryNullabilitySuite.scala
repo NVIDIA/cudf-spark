@@ -1,0 +1,50 @@
+/*
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["430"],"carryForward":"sameMinor"}
+{"spark":["500"],"carryForward":"none"}
+spark-rapids-shim-json-lines ***/
+package com.nvidia.spark.rapids.shims
+
+import com.nvidia.spark.rapids.{GpuBoundReference, GpuInSubqueryExec}
+import org.mockito.Mockito.when
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatestplus.mockito.MockitoSugar.mock
+
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, ExprId}
+import org.apache.spark.sql.execution.{BaseSubqueryExec, InSubqueryExec}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.IntegerType
+
+class InSubqueryNullabilitySuite extends AnyFunSuite {
+  for (legacy <- Seq(false, true); lhsNullable <- Seq(false, true);
+      rhsNullable <- Seq(false, true)) {
+    test(s"scalar IN nullability: legacy=$legacy lhs=$lhsNullable rhs=$rhsNullable") {
+      val conf = new SQLConf()
+      conf.setConf(SQLConf.LEGACY_IN_SUBQUERY_NULLABILITY, legacy)
+      SQLConf.withExistingConf(conf) {
+        val plan = mock[BaseSubqueryExec]
+        when(plan.output).thenReturn(Seq(AttributeReference("rhs", IntegerType, rhsNullable)()))
+        val cpuChild = AttributeReference("lhs", IntegerType, lhsNullable)()
+        val gpuChild = GpuBoundReference(0, IntegerType, lhsNullable)(ExprId(1), "lhs")
+        val cpu = InSubqueryExec(cpuChild, plan, ExprId(0))
+        val gpu = GpuInSubqueryExec(gpuChild, plan, ExprId(0), false, null, null)
+        assert(gpu.nullable == cpu.nullable)
+      }
+    }
+  }
+}

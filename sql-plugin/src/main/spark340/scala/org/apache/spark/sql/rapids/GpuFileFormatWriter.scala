@@ -182,15 +182,20 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
       // No need to sort again when execute `WriteFiles`
 
       // build `WriteFilesSpec` for `WriteFiles`
-      val concurrentOutputWriterSpecFunc = (plan: SparkPlan) => {
-        // Using Internal method: simple SortOrder expressions for file writing
-        val orderingExpr = GpuBindReferences.bindReferencesNoMetrics(requiredOrdering
-          .map(attr => SortOrder(attr, Ascending)), outputSpec.outputColumns)
-        // this sort plan does not execute, only use its output
-        val sortPlan = createSortPlan(plan, orderingExpr, useStableSort, statsTrackers)
-        val batchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sparkSession.sessionState.conf)
-        GpuWriteFiles.createConcurrentOutputWriterSpec(sparkSession, sortColumns,
-          sortPlan.output, batchSize, orderingExpr)
+      val concurrentOutputWriterSpecFunc = if (orderingMatched) {
+        // SPARK-58444: an already ordered input can use a single dynamic partition writer.
+        (_: SparkPlan) => None
+      } else {
+        (plan: SparkPlan) => {
+          // Using Internal method: simple SortOrder expressions for file writing
+          val orderingExpr = GpuBindReferences.bindReferencesNoMetrics(requiredOrdering
+            .map(attr => SortOrder(attr, Ascending)), outputSpec.outputColumns)
+          // this sort plan does not execute, only use its output
+          val sortPlan = createSortPlan(plan, orderingExpr, useStableSort, statsTrackers)
+          val batchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sparkSession.sessionState.conf)
+          GpuWriteFiles.createConcurrentOutputWriterSpec(sparkSession, sortColumns,
+            sortPlan.output, batchSize, orderingExpr)
+        }
       }
       val writeSpec = GpuWriteFilesSpec(
         description = description,

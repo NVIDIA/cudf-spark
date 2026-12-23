@@ -87,7 +87,7 @@ class TimestampConditionalSuite extends SparkQueryCompareTestSuite {
             s"$function rejects selected Long overflow in $kind, sign=$sign, ANSI=$ansi",
             e => Iterator.iterate(e: Throwable)(_.getCause).takeWhile(_ != null).exists {
               cause => cause.isInstanceOf[ArithmeticException] && {
-                if (cmpSparkVersion(5, 0, 0) >= 0) {
+                if (cmpSparkVersion(4, 3, 0) >= 0) {
                   cause.getMessage.toLowerCase(Locale.ROOT).contains("overflow")
                 } else {
                   cause.getMessage.contains("long overflow")

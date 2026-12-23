@@ -38,7 +38,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParserShim, GpuJsonUtils, JSONOptions,
-  JSONOptionsInRead}
+  JSONOptionsInRead, JsonOptionsShim}
 import org.apache.spark.sql.catalyst.util.PermissiveMode
 import org.apache.spark.sql.connector.read.{PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.execution.QueryExecutionException
@@ -82,6 +82,11 @@ object GpuJsonScan {
   def tagSupportOptions(op: JsonReaderType,
                         options: JSONOptionsInRead,
                         meta: RapidsMeta[_, _, _]): Unit = {
+    // This whole-document option changes row cardinality even when every column is pruned.
+    if (JsonOptionsShim.isEmbeddedArrayRead(options)) {
+      meta.willNotWorkOnGpu(s"$op does not support explodeEmbeddedArray")
+    }
+
     if (options.multiLine) {
       meta.willNotWorkOnGpu(s"$op does not support multiLine")
     }

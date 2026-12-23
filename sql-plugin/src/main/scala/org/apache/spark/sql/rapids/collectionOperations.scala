@@ -562,8 +562,11 @@ case class GpuElementAt(left: Expression, right: Expression, failOnError: Boolea
             // raised if no valid entry (An entry is valid when both the array row and its index
             // are not null), the same with what Spark does.
             withResource(array.countElements()) { numElements =>
-              val hasLargerIndices = withResource(indices.abs()) { absIndices =>
-                absIndices.greaterThan(numElements)
+              // abs(Int.MinValue) overflows at INT32 width and would hide an invalid index.
+              val hasLargerIndices = withResource(indices.castTo(DType.INT64)) { longIndices =>
+                withResource(longIndices.abs()) { absIndices =>
+                  absIndices.greaterThan(numElements)
+                }
               }
               withResource(hasLargerIndices) { _ =>
                 if (BoolUtils.isAnyValidTrue(hasLargerIndices)) {
@@ -637,7 +640,7 @@ case class GpuElementAt(left: Expression, right: Expression, failOnError: Boolea
               withResource(array.countElements()) { numElementsCV =>
                 withResource(numElementsCV.min) { minScalar =>
                   val minNumElements = minScalar.getInt
-                  if (math.abs(index) > minNumElements) {
+                  if (math.abs(index.toLong) > minNumElements) {
                     throw RapidsErrorUtils.invalidArrayIndexError(index, minNumElements, true)
                   }
                 }

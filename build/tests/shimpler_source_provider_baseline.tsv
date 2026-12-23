@@ -23,10 +23,11 @@
 400db173,410db183	src/main/java/com/nvidia/spark/rapids/shims/FileScanPartitionsHelper.java	sql-plugin/src/main/spark400db173/java/com/nvidia/spark/rapids/shims/FileScanPartitionsHelper.java
 400db173	src/main/java/com/nvidia/spark/rapids/shims/QueryStageRowCountHelper.java	sql-plugin/src/main/spark400db173/java/com/nvidia/spark/rapids/shims/QueryStageRowCountHelper.java
 500	src/main/java/com/nvidia/spark/rapids/spark500/RapidsShuffleManager.java	sql-plugin/src/main/spark500/java/com/nvidia/spark/rapids/spark500/RapidsShuffleManager.java
-500	src/main/java/org/apache/spark/shuffle/RapidsBlockingShuffleManagerBase.java	sql-plugin/src/main/spark500/java/org/apache/spark/shuffle/RapidsBlockingShuffleManagerBase.java
+500	src/main/java/org/apache/spark/shuffle/RapidsBlockingShuffleManagerBase.java	sql-plugin/src/main/spark430/java/org/apache/spark/shuffle/RapidsBlockingShuffleManagerBase.java
 400db173,410db183	src/main/scala/com/nvidia/spark/rapids/DatabricksShimServiceProvider.scala	sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/DatabricksShimServiceProvider.scala
 359,413,410db183,500	src/main/scala/com/nvidia/spark/rapids/GpuDeltaWrite.scala	sql-plugin/src/main/spark350/scala/com/nvidia/spark/rapids/GpuDeltaWrite.scala
-359,413,500	src/main/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala
+359,413	src/main/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala
+500	src/main/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala	sql-plugin/src/main/spark430/scala/com/nvidia/spark/rapids/GpuInSubqueryExec.scala
 359,413,410db183,500	src/main/scala/com/nvidia/spark/rapids/GpuMergeRowsExecMeta.scala	sql-plugin/src/main/spark350/scala/com/nvidia/spark/rapids/GpuMergeRowsExecMeta.scala
 413,400db173,410db183,500	src/main/scala/com/nvidia/spark/rapids/GpuVariantGet.scala	sql-plugin/src/main/spark400/scala/com/nvidia/spark/rapids/GpuVariantGet.scala
 359	src/main/scala/com/nvidia/spark/rapids/RapidsShuffleManager.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/RapidsShuffleManager.scala
@@ -61,7 +62,7 @@
 359	src/main/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala
 400db173,410db183	src/main/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala	sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala
 413	src/main/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala	sql-plugin/src/main/spark400/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala
-500	src/main/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala	sql-plugin/src/main/spark500/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala
+500	src/main/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala	sql-plugin/src/main/spark430/scala/com/nvidia/spark/rapids/shims/CudfUnsafeRow.scala
 359	src/main/scala/com/nvidia/spark/rapids/shims/DateTimeUtilsShims.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/shims/DateTimeUtilsShims.scala
 413,400db173,410db183,500	src/main/scala/com/nvidia/spark/rapids/shims/DateTimeUtilsShims.scala	sql-plugin/src/main/spark400/scala/com/nvidia/spark/rapids/shims/DateTimeUtilsShims.scala
 359	src/main/scala/com/nvidia/spark/rapids/shims/DayTimeIntervalShims.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/shims/DayTimeIntervalShims.scala
@@ -105,7 +106,7 @@
 500	src/main/scala/com/nvidia/spark/rapids/shims/GpuGroupPartitionsExec.scala	sql-plugin/src/main/spark420/scala/com/nvidia/spark/rapids/shims/GpuGroupPartitionsExec.scala
 500	src/main/scala/com/nvidia/spark/rapids/shims/GpuGroupPartitionsShims.scala	sql-plugin/src/main/spark500/scala/com/nvidia/spark/rapids/shims/GpuGroupPartitionsShims.scala
 359,413,400db173,410db183	src/main/scala/com/nvidia/spark/rapids/shims/GpuHashPartitioning.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/shims/GpuHashPartitioning.scala
-500	src/main/scala/com/nvidia/spark/rapids/shims/GpuHashPartitioning.scala	sql-plugin/src/main/spark500/scala/com/nvidia/spark/rapids/shims/GpuHashPartitioning.scala
+500	src/main/scala/com/nvidia/spark/rapids/shims/GpuHashPartitioning.scala	sql-plugin/src/main/spark430/scala/com/nvidia/spark/rapids/shims/GpuHashPartitioning.scala
 359,413,400db173,410db183,500	src/main/scala/com/nvidia/spark/rapids/shims/GpuInsertIntoHiveTable.scala	sql-plugin/src/main/spark340/scala/com/nvidia/spark/rapids/shims/GpuInsertIntoHiveTable.scala
 359,413,400db173,410db183,500	src/main/scala/com/nvidia/spark/rapids/shims/GpuIntervalUtils.scala	sql-plugin/src/main/spark350/scala/com/nvidia/spark/rapids/shims/GpuIntervalUtils.scala
 359,413,400db173,410db183,500	src/main/scala/com/nvidia/spark/rapids/shims/GpuKnownNullable.scala	sql-plugin/src/main/spark340/scala/com/nvidia/spark/rapids/shims/GpuKnownNullable.scala
@@ -120,7 +121,7 @@
 413,400db173,410db183,500	src/main/scala/com/nvidia/spark/rapids/shims/GpuOrcDataReader.scala	sql-plugin/src/main/spark400/scala/com/nvidia/spark/rapids/shims/GpuOrcDataReader.scala
 413,410db183,500	src/main/scala/com/nvidia/spark/rapids/shims/GpuPartitionerAwareUnionRDD.scala	sql-plugin/src/main/spark410db183/scala/com/nvidia/spark/rapids/shims/GpuPartitionerAwareUnionRDD.scala
 359,413,400db173,410db183	src/main/scala/com/nvidia/spark/rapids/shims/GpuRangePartitioning.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/shims/GpuRangePartitioning.scala
-500	src/main/scala/com/nvidia/spark/rapids/shims/GpuRangePartitioning.scala	sql-plugin/src/main/spark500/scala/com/nvidia/spark/rapids/shims/GpuRangePartitioning.scala
+500	src/main/scala/com/nvidia/spark/rapids/shims/GpuRangePartitioning.scala	sql-plugin/src/main/spark430/scala/com/nvidia/spark/rapids/shims/GpuRangePartitioning.scala
 400db173,410db183	src/main/scala/com/nvidia/spark/rapids/shims/GpuRunningWindowExecMeta.scala	sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/shims/GpuRunningWindowExecMeta.scala
 359,413,500	src/main/scala/com/nvidia/spark/rapids/shims/GpuScalarSubqueryShims.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/shims/GpuScalarSubqueryShims.scala
 400db173,410db183	src/main/scala/com/nvidia/spark/rapids/shims/GpuScalarSubqueryShims.scala	sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/shims/GpuScalarSubqueryShims.scala
@@ -219,7 +220,7 @@
 400db173	src/main/scala/com/nvidia/spark/rapids/shims/SparkShims.scala	sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/shims/SparkShims.scala
 410db183	src/main/scala/com/nvidia/spark/rapids/shims/SparkShims.scala	sql-plugin/src/main/spark410db183/scala/com/nvidia/spark/rapids/shims/SparkShims.scala
 413	src/main/scala/com/nvidia/spark/rapids/shims/SparkShims.scala	sql-plugin/src/main/spark412/scala/com/nvidia/spark/rapids/shims/SparkShims.scala
-500	src/main/scala/com/nvidia/spark/rapids/shims/SparkShims.scala	sql-plugin/src/main/spark500/scala/com/nvidia/spark/rapids/shims/SparkShims.scala
+500	src/main/scala/com/nvidia/spark/rapids/shims/SparkShims.scala	sql-plugin/src/main/spark430/scala/com/nvidia/spark/rapids/shims/SparkShims.scala
 359,413,500	src/main/scala/com/nvidia/spark/rapids/shims/StaticPartitionShims.scala	sql-plugin/src/main/spark330/scala/com/nvidia/spark/rapids/shims/StaticPartitionShims.scala
 400db173,410db183	src/main/scala/com/nvidia/spark/rapids/shims/StaticPartitionShims.scala	sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/shims/StaticPartitionShims.scala
 413,400db173	src/main/scala/com/nvidia/spark/rapids/shims/StoragePartitionJoinShims.scala	sql-plugin/src/main/spark400db173/scala/com/nvidia/spark/rapids/shims/StoragePartitionJoinShims.scala
@@ -412,7 +413,7 @@
 359	src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala	sql-plugin/src/main/spark342/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala
 400db173,410db183	src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala
 413	src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala	sql-plugin/src/main/spark400/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala
-500	src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala	sql-plugin/src/main/spark500/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala
+500	src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala	sql-plugin/src/main/spark430/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala
 359,413,400db173,410db183,500	src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils340PlusBase.scala	sql-plugin/src/main/spark340/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils340PlusBase.scala
 359,413,400db173,410db183	src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils340To420Base.scala	sql-plugin/src/main/spark340/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils340To420Base.scala
 400db173,410db183	src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtilsBase.scala	sql-plugin/src/main/spark400db173/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtilsBase.scala
