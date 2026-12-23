@@ -70,6 +70,8 @@ public final class SparkRapidsJarTool {
   private static final String EXTRACT_COMMAND =
       "java -cp \"<dist.jar>" + File.pathSeparator + "<zstd-jni.jar>\" " +
           "com.nvidia.spark.rapids.SparkRapidsJarTool extract <library-name> <destination>";
+  private static final String OS_ARCH_PROPERTY = "os.arch";
+  private static final String EXAMPLE_LIBRARY_NAME = "example";
 
   private SparkRapidsJarTool() {
   }
@@ -115,7 +117,7 @@ public final class SparkRapidsJarTool {
 
   private static int extractNativeDependency(String[] args, PrintStream err) throws IOException {
     String os = System.getProperty("os.name");
-    String hostArchitecture = System.getProperty("os.arch");
+    String hostArchitecture = System.getProperty(OS_ARCH_PROPERTY);
     String packagedArchitecture;
     try (JarFile jar = new JarFile(getJarPath())) {
       packagedArchitecture = selectNativeArchitecture(
@@ -133,11 +135,11 @@ public final class SparkRapidsJarTool {
     if (hostArchitecture.equals(packagedArchitecture)) {
       NativeDepUtil.main(args);
     } else {
-      System.setProperty("os.arch", packagedArchitecture);
+      System.setProperty(OS_ARCH_PROPERTY, packagedArchitecture);
       try {
         NativeDepUtil.main(args);
       } finally {
-        System.setProperty("os.arch", hostArchitecture);
+        System.setProperty(OS_ARCH_PROPERTY, hostArchitecture);
       }
     }
     return 0;
@@ -486,10 +488,10 @@ public final class SparkRapidsJarTool {
   }
 
   static Map<String, Set<String>> nativeLibrariesByArchitecture(JarFile jar, String os) {
-    String mappedExample = System.mapLibraryName("example");
-    int exampleIndex = mappedExample.indexOf("example");
+    String mappedExample = System.mapLibraryName(EXAMPLE_LIBRARY_NAME);
+    int exampleIndex = mappedExample.indexOf(EXAMPLE_LIBRARY_NAME);
     String libraryPrefix = mappedExample.substring(0, exampleIndex);
-    String librarySuffix = mappedExample.substring(exampleIndex + "example".length());
+    String librarySuffix = mappedExample.substring(exampleIndex + EXAMPLE_LIBRARY_NAME.length());
     Map<String, Set<String>> librariesByArchitecture = new TreeMap<>();
 
     Enumeration<JarEntry> entries = jar.entries();
