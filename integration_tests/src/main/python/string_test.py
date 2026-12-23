@@ -18,7 +18,7 @@ import re
 
 from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_are_equal_sql, \
     assert_gpu_sql_fallback_collect, assert_gpu_fallback_collect, assert_gpu_and_cpu_error, \
-    assert_cpu_and_gpu_are_equal_collect_with_capture
+    assert_cpu_and_gpu_are_equal_collect_with_capture, assert_consistent_gpu_cpu_behavior
 from conftest import is_databricks_runtime, get_datagen_seed
 from data_gen import *
 from marks import *
@@ -150,6 +150,36 @@ def test_split_positive_limit():
             'split(a, "AB", 2)',
             'split(a, "C", 3)',
             'split(a, "_", 999)'))
+
+
+@allow_non_gpu('StringSplitSQL')
+def test_split_part_out_of_bounds():
+    rows = [('a,b,c,d,e', -5), ('a,b,c', 3), ('x', 2), ('', -2), ('a,b', None), (None, INT_MIN)]
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.createDataFrame(rows, 's STRING, n INT').coalesce(1).selectExpr(
+            "split_part(s, ',', 5)", "split_part(s, ',', -4)", "split_part(s, ',', n)"),
+        exist_classes='GpuElementAt')
+
+
+@allow_non_gpu('StringSplitSQL')
+@pytest.mark.parametrize('index', [str(INT_MIN), 'n'])
+@pytest.mark.parametrize('ansi', [True, False])
+def test_split_part_min_int_index(index, ansi):
+    # Before SPARK-57335, abs(Int.MinValue) overflows even when ANSI is disabled.
+    assert_consistent_gpu_cpu_behavior(
+        lambda spark: spark.createDataFrame([('a,b,c', INT_MIN)], 's STRING, n INT')
+            .selectExpr(f"split_part(s, ',', {index})").collect(),
+        conf={'spark.sql.ansi.enabled': ansi},
+        error_message='ArrayIndexOutOfBoundsException', only_if_cpu_fails=True)
+
+
+@allow_non_gpu('StringSplitSQL')
+def test_split_part_min_int_index_in_conditional():
+    rows = [('a,b,c', False), (None, True)]
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.createDataFrame(rows, 's STRING, use_part BOOLEAN').coalesce(1)
+            .selectExpr(f"IF(use_part, split_part(s, ',', {INT_MIN}), s)"),
+        exist_classes='GpuElementAt')
 
 
 @pytest.mark.parametrize('data_gen,delim', [(mk_str_gen('([ABC]{0,3}_?){0,7}'), '_'),

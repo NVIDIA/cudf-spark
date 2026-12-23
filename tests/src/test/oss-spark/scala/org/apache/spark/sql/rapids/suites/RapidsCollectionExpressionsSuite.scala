@@ -20,13 +20,16 @@ import scala.util.Random
 
 import com.nvidia.spark.rapids.VersionUtils
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ArrayIntersect, CollectionExpressionsSuite,
   ElementAt, Literal, MapFromEntries, Shuffle}
+import org.apache.spark.sql.nvidia.DFUDFShims
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.utils.{RapidsTestsTrait, SharedSuite, SuiteTestSettings}
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DoubleType,
-  FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DecimalType,
+  DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField,
+  StructType}
 
 /**
  * RAPIDS GPU tests for collection expressions (array, map operations).
@@ -55,8 +58,8 @@ class RapidsCollectionExpressionsSuite
   with RapidsTestsTrait with SharedSuite {
   override protected def suiteSettings = RapidsCollectionExpressionsSuite
 
-  // Keep the valid lookups from CollectionExpressionsSuite.elementAt until the original
-  // tests can run again (#16903, #17402). Spark 3.3 already runs the inherited test.
+  // Verify GPU execution explicitly, including valid lookups from the Spark 4.2 map
+  // tests that are still excluded due to #17402.
   if (VersionUtils.cmpSparkVersion(3, 4, 0) >= 0) {
     testRapids("elementAt") {
       def checkLookup(expr: ElementAt, expected: Any): Unit = {
@@ -79,12 +82,45 @@ class RapidsCollectionExpressionsSuite
       checkLookup(ElementAt(a0, Literal(-2)), 2)
       checkLookup(ElementAt(a0, Literal(-1)), 3)
 
+      val nullable = Literal.create(Seq[Integer](1, null), ArrayType(IntegerType))
+      val default = Some(Literal(42))
+      checkLookup(ElementAt(nullable, Literal(2), default, failOnError = false), null)
+      checkLookup(ElementAt(nullable, Literal(-3), default, failOnError = false), 42)
+
       val m0 = Literal.create(Map("a" -> "1", "b" -> "2", "c" -> null),
         MapType(StringType, StringType))
       checkLookup(ElementAt(m0, Literal("a")), "1")
       checkLookup(ElementAt(m0, Literal("b")), "2")
       checkLookup(ElementAt(m0, Literal("c")), null)
     }
+  }
+
+  testRapids("elementAt preserves a default equal to the index when rewriting children") {
+    val df = _spark.range(1).selectExpr("array(CAST(id AS INT)) AS a")
+    val array = df.queryExecution.analyzed.output.head
+    val lookup = ElementAt(array, Literal(42), Some(Literal(42)), failOnError = false)
+    val result = df.select(DFUDFShims.exprToColumn(lookup))
+    assert(result.collect().toSeq == Seq(Row(42)))
+    ExecutionPlanCaptureCallback.assertContains(result, "GpuElementAt")
+  }
+
+  testRapids("elementAt treats an untyped null default as no default") {
+    val df = _spark.range(1).selectExpr("array(CAST(id AS STRING)) AS a")
+    val array = df.queryExecution.analyzed.output.head
+    def lookup(index: Int) = DFUDFShims.exprToColumn(
+      ElementAt(array, Literal(index), Some(Literal(null)), failOnError = false))
+    val result = df.select(lookup(1), lookup(2))
+    assert(result.collect().toSeq == Seq(Row("0", null)))
+    ExecutionPlanCaptureCallback.assertContains(result, "GpuElementAt")
+  }
+
+  testRapids("elementAt falls back for a default with a different decimal scale") {
+    val df = _spark.range(1).selectExpr("array(CAST(id AS DECIMAL(10, 2))) AS a")
+    val array = df.queryExecution.analyzed.output.head
+    val default = Literal.create(BigDecimal("4.000"), DecimalType(11, 3))
+    val lookup = ElementAt(array, Literal(2), Some(default), failOnError = false)
+    val result = df.select(DFUDFShims.exprToColumn(lookup))
+    ExecutionPlanCaptureCallback.assertDidFallBack(result, "ElementAt")
   }
 
   // GPU-specific test for "Array Intersect"
@@ -307,14 +343,7 @@ object RapidsCollectionExpressionsSuite
       "Replaced by testRapids version that adjusts the expected results to match the " +
         "running by --master local[2]."))
 
-  // Spark 4.2 split the out-of-bounds checks from the two map lookup tests.
-  private val splitElementAt = VersionUtils.cmpSparkVersion(4, 2, 0) >= 0
-  suite.exclude(if (splitElementAt) "defaultValueOutOfBound" else "elementAt",
-    KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/16903 - " +
-      "Spark 3.4+ ElementAt.defaultValueOutOfBound is ignored by GpuElementAt."),
-    condition = VersionUtils.cmpSparkVersion(3, 4, 0) >= 0)
-
-  if (splitElementAt) {
+  if (VersionUtils.cmpSparkVersion(4, 2, 0) >= 0) {
     val duplicateKey = KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/17402 - " +
       "GpuElementAt returns the last value instead of the first for duplicate map keys.")
     suite.exclude("elementAt - Linear Lookup", duplicateKey)
