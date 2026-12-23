@@ -28,6 +28,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.SparkContext
+import org.apache.spark.scheduler.SparkListenerEvent
 
 class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
   private val awaitSeconds = 10L
@@ -65,9 +66,10 @@ class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
     @volatile private var drained = new CountDownLatch(1)
     val now = new AtomicLong(0L)
     val steps = new ConcurrentLinkedQueue[(Int, String)]()
+    val events = new ArrayBuffer[SparkListenerEvent]()
     val manager = new ShuffleCleanupManager(
       clock = () => now.get,
-      postEvent = _ => (),
+      postEvent = event => events += event,
       driverStep = shuffleId => {
         if (shuffleId == drainId) {
           drained.countDown()
@@ -111,6 +113,19 @@ class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   private def capture(body: => Unit): Seq[String] =
     LogCaptureUtils.captureLogsFrom(managerLogger)(body).toSeq
+
+  test("skip-merge cleanup logs measured zero bytes but not acknowledgment-only reports") {
+    val h = new Harness(_ => true)
+    h.manager.registerForCleanup(shuffle1)
+
+    h.manager.handleStats("empty-map-writer", Array(ShuffleCleanupStats(shuffle1, 0L, 0L)))
+    h.manager.handleStats("non-writer", Array(ShuffleCleanupStats.acknowledgment(shuffle1)))
+
+    assertResult(Seq(SparkRapidsShuffleDiskSavingsEvent(shuffle1, 0L, 0L)))(h.events.toSeq)
+    assert(h.manager.handlePoll("empty-map-writer").shuffleIds.isEmpty)
+    assert(h.manager.handlePoll("non-writer").shuffleIds.isEmpty)
+    assertResult(Seq(shuffle1))(h.manager.handlePoll("not-reported").shuffleIds.toSeq)
+  }
 
   test("the hand-over returns at once, and the driver step runs on the manager's thread") {
     val entered = new CountDownLatch(1)
