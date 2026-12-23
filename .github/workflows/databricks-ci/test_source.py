@@ -1149,13 +1149,53 @@ def test_impact_zero():
                 '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
             )
             self.assertIsNone(run_collect(ok_xml, valid))
-            # Collected-but-skipped target -> exit 42 when REDUCED_IT=false, exit 0 (no fallback) when REDUCED_IT=true.
+            # Cross-file zero-execution target -> exit 42 when REDUCED_IT=false, exit 0 when REDUCED_IT=true.
             skip_xml = (
                 '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
                 '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
             )
             self.assertEqual(run_collect(skip_xml, valid, reduced="false"), 42)
             self.assertEqual(run_collect(skip_xml, valid, reduced="true"), 0)
+            # Same-file partial skip: another requested target in alpha_test.py executed -> exit 0 (no fallback).
+            same_file_targets = ["alpha_test.py::test_one", "alpha_test.py::test_two", "sub/beta_test.py"]
+            same_file_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_two"/>'
+                '<testcase classname="integration_tests.src.main.python.sub.beta_test" name="test_two"/>'
+            )
+            self.assertEqual(run_collect(same_file_xml, same_file_targets, reduced="false"), 0)
+            self.assertEqual(run_collect(same_file_xml, same_file_targets, reduced="true"), 0)
+            # Parametrized partial skip -> None (no fallback).
+            param_skip_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one[0]"><skipped/></testcase>'
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one[1]"/>'
+            )
+            self.assertIsNone(run_collect(param_skip_xml, ["alpha_test.py::test_one"], reduced="false"))
+            # Unrelated passing test in the same file must NOT rescue a skipped requested node target.
+            unrelated_xml = (
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_unrelated"/>'
+            )
+            self.assertEqual(run_collect(unrelated_xml, ["alpha_test.py::test_one"], reduced="false"), 42)
+            self.assertEqual(run_collect(unrelated_xml, ["alpha_test.py::test_one"], reduced="true"), 0)
+            # Partial skip with failure or missing target still hard-fails even with REDUCED_IT=true.
+            for reduced in ("false", "true"):
+                with self.subTest(partial_fail=reduced):
+                    with self.assertRaisesRegex(ValueError, "missing targets"):
+                        run_collect(
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_two"/>',
+                            ["alpha_test.py::test_one", "alpha_test.py::test_two", "alpha_test.py::test_missing"],
+                            reduced=reduced,
+                        )
+                    with self.assertRaisesRegex(ValueError, "failed"):
+                        run_collect(
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_one"><skipped/></testcase>'
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_two"/>'
+                            '<testcase classname="integration_tests.src.main.python.alpha_test" name="test_bad"><failure/></testcase>',
+                            ["alpha_test.py::test_one", "alpha_test.py::test_two", "alpha_test.py::test_bad"],
+                            reduced=reduced,
+                        )
             # Missing target, failure, error, and full-shard all-skipped still hard-fail even with REDUCED_IT=true.
             for reduced in ("false", "true"):
                 with self.subTest(reduced=reduced):

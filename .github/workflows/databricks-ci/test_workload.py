@@ -580,6 +580,32 @@ sys.exit(int(sys.argv[1]))
                                 remote.return_value = report, empty
                                 self.assertEqual(workload.run_workload("test", env, "owned", self.tmp, source), expected)
                                 self.assertEqual(render.call_args.args[0]["targets"], tlist)
+                        # Controller logs valid requested skipped_targets and ignores spoofed/unrequested entries.
+                        buf = io.StringIO()
+                        with redirect_stdout(buf), \
+                                patch.object(workload, "workspace_api"), patch.object(workload, "command_context"), \
+                                patch.object(workload, "run_driver") as remote:
+                            remote.return_value = (
+                                {"ok": True, "exit": 0, "stage": "complete", "junit": [2, 1, 0],
+                                 "ready": ["databricks"], "skipped_targets": list(tlist), "skipped_targets_omitted": 2},
+                                empty,
+                            )
+                            self.assertEqual(workload.run_workload("test", env, "owned", self.tmp, source), 0)
+                            for bad_skipped in (
+                                ["::error::spoof", "other_test.py::test_x"],
+                                [{}],
+                                [[]],
+                            ):
+                                remote.return_value = (
+                                    {"ok": True, "exit": 0, "stage": "complete", "junit": [2, 1, 0],
+                                     "ready": ["databricks"], "skipped_targets": bad_skipped},
+                                    empty,
+                                )
+                                self.assertEqual(workload.run_workload("test", env, "owned", self.tmp, source), 0)
+                        logged = buf.getvalue()
+                        self.assertIn(f"Databricks targeted pytest skipped (not executed): {tlist[0]} (+2 more)", logged)
+                        self.assertNotIn("spoof", logged)
+                        self.assertNotIn("other_test.py::test_x", logged)
             # Reject invalid target configurations in attempt_env and driver.run_phase.
             for bad_mode, bad_targets in (
                 ("TARGETED", None), ("TARGETED", []), ("TARGETED", ["csv_test.py", "csv_test.py"]),
@@ -672,7 +698,171 @@ sys.exit(int(sys.argv[1]))
         )
         res, calls = run_driver_targeted("TARGETED", ["csv_test.py::test_a"], True, skip_script)
         self.assertEqual((res["ok"], res["exit"], res.get("targeted_skipped_ok")), (True, 0, True))
+        self.assertEqual(res.get("skipped_targets"), ["csv_test.py::test_a"])
         self.assertEqual(calls, ["TARGETED|csv_test.py::test_a|true"])
+
+        # Same-file partial skip across multiple files (mirrors PR #15996: get_json_test.py + json_tuple_test.py):
+        # every selected file executes >=1 requested target -> passes without fallback and records skipped targets.
+        partial_same_file_script = (
+            'mkdir -p "__REPORTS__/run_dir-1"\n'
+            'echo \'<testsuite>'
+            '<testcase classname="get_json_test" name="test_ran"/>'
+            '<testcase classname="get_json_test" name="test_db_skip"><skipped/></testcase>'
+            '<testcase classname="json_tuple_test" name="test_jt"/>'
+            '</testsuite>\' > "__REPORTS__/run_dir-1/TEST-pytest-1.xml"\n'
+        )
+        partial_targets = ["get_json_test.py::test_ran", "get_json_test.py::test_db_skip", "json_tuple_test.py::test_jt"]
+        for reduced in (False, True):
+            with self.subTest(partial_same_file=reduced):
+                res, calls = run_driver_targeted("TARGETED", partial_targets, reduced, partial_same_file_script)
+                self.assertEqual((res["ok"], res["exit"], res["junit"], res["ready"]),
+                                 (True, 0, [3, 1, 0], ["databricks"]))
+                self.assertNotIn("targeted_skipped_ok", res)
+                self.assertEqual(res.get("skipped_targets"), ["get_json_test.py::test_db_skip"])
+                self.assertEqual(calls, [f"TARGETED|{' '.join(partial_targets)}|{str(reduced).lower()}"])
+
+        # Parametrized partial skip and file-level partial skip pass cleanly without fallback or skipped_targets.
+        param_partial_script = (
+            'mkdir -p "__REPORTS__/run_dir-1"\n'
+            'echo \'<testsuite>'
+            '<testcase classname="csv_test" name="test_a[0]"/>'
+            '<testcase classname="csv_test" name="test_a[1]"><skipped/></testcase>'
+            '</testsuite>\' > "__REPORTS__/run_dir-1/TEST-pytest-1.xml"\n'
+        )
+        for label, tlist in (("parametrized", ["csv_test.py::test_a"]), ("file-level", ["csv_test.py"])):
+            with self.subTest(partial_target=label):
+                res, calls = run_driver_targeted("TARGETED", tlist, False, param_partial_script)
+                self.assertEqual((res["ok"], res["exit"], res["junit"], res["ready"]),
+                                 (True, 0, [2, 1, 0], ["databricks"]))
+                self.assertNotIn("targeted_skipped_ok", res)
+                self.assertNotIn("skipped_targets", res)
+                self.assertEqual(calls, [f"TARGETED|{' '.join(tlist)}|false"])
+
+        # Partial execution still hard-fails on any failure/error, missing target, or missing readiness marker.
+        for label, xml_body in (
+            ("partial-failure",
+             '<testsuite><testcase classname="get_json_test" name="test_ran"/>'
+             '<testcase classname="get_json_test" name="test_db_skip"><failure/></testcase></testsuite>'),
+            ("partial-missing",
+             '<testsuite><testcase classname="get_json_test" name="test_ran"/></testsuite>'),
+        ):
+            for reduced in (False, True):
+                with self.subTest(partial_hard_fail=label, reduced=reduced):
+                    bad_partial = (
+                        'mkdir -p "__REPORTS__/run_dir-1"\n'
+                        f"echo '{xml_body}' > '__REPORTS__/run_dir-1/TEST-pytest-1.xml'\n"
+                    )
+                    res, calls = run_driver_targeted(
+                        "TARGETED", ["get_json_test.py::test_ran", "get_json_test.py::test_db_skip"],
+                        reduced, bad_partial,
+                    )
+                    self.assertEqual((res["ok"], res["exit"]), (False, 1))
+                    self.assertEqual(len(calls), 1)
+
+        # Unrelated passing test in the same file must NOT rescue a skipped requested node target.
+        unrelated_pass_script = (
+            'if [[ -n "${DB_TARGET_TESTS:-}" ]]; then\n'
+            '  mkdir -p "__REPORTS__/run_dir-targeted"\n'
+            '  echo \'<testsuite>'
+            '<testcase classname="get_json_test" name="test_db_skip"><skipped/></testcase>'
+            '<testcase classname="get_json_test" name="test_unrelated"/>'
+            '</testsuite>\' > "__REPORTS__/run_dir-targeted/TEST-pytest-targeted.xml"\n'
+            'else\n'
+            '  d="__REPORTS__/run_dir-fb-$TEST_MODE"\n'
+            '  mkdir -p "$d"\n'
+            '  echo \'<testsuite><testcase classname="fb" name="test_ok"/></testsuite>\' > "$d/TEST-pytest-fb.xml"\n'
+            'fi\n'
+        )
+        res, calls = run_driver_targeted("TARGETED", ["get_json_test.py::test_db_skip"], False, unrelated_pass_script,
+                                         split_modules=("array_test.py",))
+        self.assertEqual((res["ok"], res["exit"], res["junit"], res["ready"]), (True, 0, [1, 0, 0], ["databricks"]))
+        self.assertEqual(calls, ["TARGETED|get_json_test.py::test_db_skip|false", "CI_PART2||false"])
+
+        # DELTA_LAKE_ONLY partial same-file skip passes without fallback and logs skipped target.
+        delta_partial_script = (
+            'mkdir -p "__REPORTS__/run_dir-1"\n'
+            'echo \'<testsuite>'
+            '<testcase classname="delta_lake_test" name="test_ran"/>'
+            '<testcase classname="delta_lake_test" name="test_skip"><skipped/></testcase>'
+            '</testsuite>\' > "__REPORTS__/run_dir-1/TEST-pytest-1.xml"\n'
+        )
+        res, calls = run_driver_targeted(
+            "DELTA_LAKE_ONLY", ["delta_lake_test.py::test_ran", "delta_lake_test.py::test_skip"],
+            False, delta_partial_script,
+        )
+        self.assertEqual((res["ok"], res["exit"], res["junit"], res["ready"]), (True, 0, [2, 1, 0], ["databricks"]))
+        self.assertEqual(res.get("skipped_targets"), ["delta_lake_test.py::test_skip"])
+        self.assertEqual(calls, ["DELTA_LAKE_ONLY|delta_lake_test.py::test_ran delta_lake_test.py::test_skip|false"])
+
+        # Missing readiness marker still hard-fails on partial same-file skip.
+        missing_ready_script = (
+            'rm -f "$HOME/.databricks-fallback"/spark-readiness-*.json\n'
+            'mkdir -p "__REPORTS__/run_dir-1"\n'
+            'echo \'<testsuite>'
+            '<testcase classname="get_json_test" name="test_ran"/>'
+            '<testcase classname="get_json_test" name="test_db_skip"><skipped/></testcase>'
+            '</testsuite>\' > "__REPORTS__/run_dir-1/TEST-pytest-1.xml"\n'
+        )
+        res, calls = run_driver_targeted(
+            "TARGETED", ["get_json_test.py::test_ran", "get_json_test.py::test_db_skip"],
+            False, missing_ready_script,
+        )
+        self.assertEqual((res["ok"], res["exit"], res["stage"]), (False, 1, "readiness"))
+        self.assertEqual(len(calls), 1)
+
+        # Bounded skipped_targets keeps result JSON well within https_transport_v2's 32KB result cap.
+        long_skipped = [f"get_json_test.py::test_{'x' * 500}_{i}" for i in range(64)]
+        kept, omitted = driver._bound_skipped_targets(long_skipped)
+        self.assertGreater(len(kept), 0)
+        self.assertGreater(omitted, 0)
+        self.assertEqual(len(kept) + omitted, len(long_skipped))
+        self.assertLessEqual(len(json.dumps(kept, separators=(",", ":"))), driver._SKIPPED_TARGETS_MAX_BYTES)
+
+        # Cross-shard one-sided zero-execution routes fallback ONLY to the zero-execution file's part (never both).
+        cross_part_script = (
+            'if [[ -n "${DB_TARGET_TESTS:-}" ]]; then\n'
+            '  mkdir -p "__REPORTS__/run_dir-targeted"\n'
+            '  echo \'<testsuite>__TARGET_CASES__</testsuite>\' > "__REPORTS__/run_dir-targeted/TEST-pytest-targeted.xml"\n'
+            'else\n'
+            '  d="__REPORTS__/run_dir-fb-$TEST_MODE"\n'
+            '  mkdir -p "$d"\n'
+            '  echo \'<testsuite><testcase classname="fb" name="test_ok"/></testsuite>\' > "$d/TEST-pytest-fb.xml"\n'
+            'fi\n'
+        )
+        for label, target_cases, expected_fb in (
+            ("part2-only-zero-exec",
+             '<testcase classname="csv_test" name="test_a"/>'
+             '<testcase classname="parquet_test" name="test_p"><skipped/></testcase>',
+             "CI_PART2"),
+            ("part1-only-zero-exec",
+             '<testcase classname="csv_test" name="test_a"><skipped/></testcase>'
+             '<testcase classname="parquet_test" name="test_p"/>',
+             "CI_PART1"),
+        ):
+            with self.subTest(one_sided_fallback=label):
+                res, calls = run_driver_targeted(
+                    "TARGETED", ["csv_test.py::test_a", "parquet_test.py::test_p"], False,
+                    cross_part_script.replace("__TARGET_CASES__", target_cases),
+                    split_modules=("array_test.py",),
+                )
+                self.assertEqual((res["ok"], res["exit"], res["junit"], res["ready"]),
+                                 (True, 0, [1, 0, 0], ["databricks"]))
+                self.assertEqual(calls, [
+                    "TARGETED|csv_test.py::test_a parquet_test.py::test_p|false",
+                    f"{expected_fb}||false",
+                ])
+        # Under reduced=True, one-sided zero-execution also skips fallback cleanly with skipped_targets logged.
+        res, calls = run_driver_targeted(
+            "TARGETED", ["csv_test.py::test_a", "parquet_test.py::test_p"], True,
+            cross_part_script.replace(
+                "__TARGET_CASES__",
+                '<testcase classname="csv_test" name="test_a"/>'
+                '<testcase classname="parquet_test" name="test_p"><skipped/></testcase>',
+            ),
+        )
+        self.assertEqual((res["ok"], res["exit"], res.get("targeted_skipped_ok"), res.get("skipped_targets")),
+                         (True, 0, True, ["parquet_test.py::test_p"]))
+        self.assertEqual(calls, ["TARGETED|csv_test.py::test_a parquet_test.py::test_p|true"])
 
         # All collected & skipped with reduced=False -> falls back in-place on warm cluster, excluding prior XMLs!
         fallback_script = (
@@ -845,6 +1035,8 @@ sys.exit(int(sys.argv[1]))
             self.assertEqual(driver.fallback_modes_for(
                 "TARGETED", ["array_test.py::test_a"], src,
                 env={"TEST_TYPE": "pre-commit", "DB_TEST_LAYOUT": "timed", "LOCAL_JAR_PATH": "/tmp/jars"}), ("CI_PART1",))
+            with self.assertRaises(ValueError):
+                driver.fallback_modes_for("TARGETED", [], src)
 
     def test_capture_pytest_failures_and_short_summary_survive_truncation(self):
         receipt = self.tmp / "console.json"

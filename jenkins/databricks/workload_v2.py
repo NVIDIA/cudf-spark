@@ -197,12 +197,28 @@ def junit(root, *, exclude=()):
     return [total, skipped, failed], empty_report
 
 
+_SKIPPED_TARGETS_MAX_BYTES = 8192
+
+
+def _bound_skipped_targets(skipped_only, *, max_bytes=_SKIPPED_TARGETS_MAX_BYTES):
+    """Bound optional skipped-target diagnostics so result.json stays well within transport limits."""
+    kept, used = [], 2
+    ordered = sorted(skipped_only)
+    for item in ordered:
+        cost = len(item) + 4  # Quotes + separator in default json.dumps().
+        if used + cost > max_bytes:
+            break
+        kept.append(item)
+        used += cost
+    return kept, len(ordered) - len(kept)
+
+
 def junit_targeted(root, targets, test_root, *, exclude=()):
-    """Verify targeted JUnit reports and return counts, empty flag, missing targets, and all-skipped targets."""
+    """Verify targeted JUnit reports and return counts, empty flag, missing, skipped-only, and fallback targets."""
     reports = sorted(p for p in root.glob("run_dir*/TEST-pytest-*.xml") if p not in exclude)
     required = set(targets)
     if not reports:
-        return [0, 0, 0], True, required, required
+        return [0, 0, 0], True, required, set(), set()
     required_files = {item.split("::", 1)[0] for item in required}
     total = skipped = failed = 0
     empty_xml = False
@@ -224,8 +240,11 @@ def junit_targeted(root, targets, test_root, *, exclude=()):
             seen = skipped_keys if is_skipped else executed_keys
             seen.update(_junit_target_keys(case, required_files, test_root))
     missing = required - executed_keys - skipped_keys
-    skipped_only = required - executed_keys
-    return [total, skipped, failed], empty_xml, missing, skipped_only
+    skipped_only = (required & skipped_keys) - executed_keys
+    executed_files = {item.split("::", 1)[0] for item in (required & executed_keys)}
+    unexecuted_files = required_files - executed_files
+    fallback_targets = {item for item in skipped_only if item.split("::", 1)[0] in unexecuted_files}
+    return [total, skipped, failed], empty_xml, missing, skipped_only, fallback_targets
 
 
 _JUNIT_FAILURE_SUMMARY_BYTES = 64 * 1024
@@ -760,7 +779,9 @@ def verify_readiness(required_names):
 
 
 def fallback_modes_for(mode, targets, source_root, *, env=None):
-    """Choose the full-mode pass(es) required for an in-place fallback when targeted cases all skip."""
+    """Choose the full-mode pass(es) required for an in-place fallback for zero-execution targeted files."""
+    if not targets:
+        raise ValueError("Fallback routing requires non-empty targets")
     if mode == "DELTA_LAKE_ONLY":
         return ("DELTA_LAKE_ONLY",)
     part2_files = set(CI_PART2_BASE_FILES)
@@ -884,6 +905,7 @@ def run_phase(plan, files, work):
     validate_source(plan["source"])
     rc, counts, ready, stage, detail = 0, None, [], "runtime", None
     targeted_skipped_ok = False
+    skipped_targets, skipped_targets_omitted = [], 0
     executed = False
     failed_junit_sections = []
     active_junit_pass = None
@@ -950,7 +972,7 @@ def run_phase(plan, files, work):
                 stage = phase if failed_command else "readiness"
                 ready = verify_readiness(["databricks", "upstream"] if mode == "CI_PART1" else ["databricks"])
             else:
-                counts, empty_xml, missing, skipped_only = junit_targeted(reports, targets, test_root)
+                counts, empty_xml, missing, skipped_only, fallback_targets = junit_targeted(reports, targets, test_root)
                 if failed_command or counts[2]:
                     failed_junit_sections.append((active_junit_pass[0], sorted(reports.glob("run_dir*/TEST-pytest-*.xml"))))
                 active_junit_pass = None
@@ -960,12 +982,13 @@ def run_phase(plan, files, work):
                     raise ValueError("Missing or failed product tests")
                 stage = "readiness"
                 ready = verify_readiness(["databricks"])
-                if skipped_only:
+                if fallback_targets:
                     if plan["reduced"]:
                         targeted_skipped_ok = True
+                        skipped_targets, skipped_targets_omitted = _bound_skipped_targets(skipped_only)
                     else:
                         prior_xmls = set(reports.glob("run_dir*/TEST-pytest-*.xml"))
-                        fb_modes = fallback_modes_for(mode, targets, SOURCE, env=env)
+                        fb_modes = fallback_modes_for(mode, sorted(fallback_targets), SOURCE, env=env)
                         saved_consoles = [(f"targeted ({mode})", _read_console(logs))]
                         fb_total = fb_skipped = fb_failed = 0
                         try:
@@ -1016,6 +1039,8 @@ def run_phase(plan, files, work):
                         finally:
                             _merge_consoles(logs, saved_consoles)
                         ready = ["databricks"]
+                elif skipped_only:
+                    skipped_targets, skipped_targets_omitted = _bound_skipped_targets(skipped_only)
         stage = phase if rc else "complete"
     except subprocess.TimeoutExpired:
         rc = rc or 124
@@ -1052,4 +1077,8 @@ def run_phase(plan, files, work):
     result = {"ok": rc == 0, "exit": rc, "stage": stage, "junit": counts, "ready": ready, "detail": detail}
     if targeted_skipped_ok:
         result["targeted_skipped_ok"] = True
+    if skipped_targets:
+        result["skipped_targets"] = skipped_targets
+    if skipped_targets_omitted:
+        result["skipped_targets_omitted"] = skipped_targets_omitted
     return result
