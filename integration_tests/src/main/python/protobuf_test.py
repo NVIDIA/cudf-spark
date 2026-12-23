@@ -794,6 +794,51 @@ def test_from_protobuf_default_values(local_tmp_path, from_protobuf_fn, enums_as
     assert_gpu_and_cpu_are_equal_collect(run_on_spark)
 
 
+def _build_bytes_default_descriptor_set_bytes(spark):
+    fields = [
+        _field("ascii", 1, "BYTES", default="abc"),
+        _field("raw", 2, "BYTES", default=r"\x00\x80\xff"),
+        _field("empty", 3, "BYTES", default=""),
+        _field("plain", 4, "BYTES"),
+        _field("id", 5, "INT32"),
+    ]
+    return _build_proto2_descriptor(spark, "bytes_default.proto", [
+        _msg("BytesChild", fields),
+        _msg("BytesDefault", fields + [
+            _field("child", 6, "MESSAGE", type_name=".test.BytesChild"),
+        ]),
+    ])
+
+
+@pytest.mark.parametrize("paths", [None, ["id", "child.id"]], ids=["all", "unread_bytes"])
+@ignore_order(local=True)
+def test_from_protobuf_bytes_defaults(local_tmp_path, from_protobuf_fn, paths):
+    desc = _setup_protobuf_desc(
+        local_tmp_path, "bytes_default.desc", _build_bytes_default_descriptor_set_bytes)
+    present = (_encode_length_delimited_field(1, b"") +
+               _encode_length_delimited_field(2, b"xyz") +
+               _encode_length_delimited_field(3, b"\xff\x00") +
+               _encode_length_delimited_field(4, b"") +
+               _encode_varint_field(5, 7))
+    empty_child = _encode_length_delimited_field(6, b"")
+    rows = [
+        (0, b""),
+        (1, empty_child),
+        (2, present + _encode_length_delimited_field(6, present)),
+        (3, _encode_varint_field(5, 8) + _encode_length_delimited_field(
+            6, _encode_varint_field(5, 9)) + empty_child),
+        (4, None),
+    ]
+
+    def run_on_spark(spark):
+        decoded = _decode(from_protobuf_fn, desc, "BytesDefault")
+        return _one_partition_df(spark, rows).select("idx", *_select_paths(decoded, paths))
+
+    assert_gpu_and_cpu_are_equal_collect(run_on_spark)
+    if paths is not None:
+        _assert_gpu_output_paths(run_on_spark, [["id", "child", "child.id"]])
+
+
 def _build_wire_variants_descriptor_set_bytes(spark):
     return _build_proto2_descriptor(spark, "wire_variants.proto", [
         _msg("WireChild", [
@@ -2131,14 +2176,6 @@ def _build_strict_utf8_descriptor_set_bytes(spark):
         java_string_check_utf8=True)
 
 
-def _build_bytes_default_descriptor_set_bytes(spark):
-    return _build_proto2_descriptor(spark, "bytes_default.proto", [
-        _msg("BytesDefault", [
-            _field("payload", 1, "BYTES", default="abc"),
-        ]),
-    ])
-
-
 def _build_oneof_descriptor_set_bytes(spark):
     return _build_proto2_descriptor(spark, "oneof.proto", [
         _msg("NestedChoice", [
@@ -2196,8 +2233,6 @@ _fallback_cases = [
                    options={"enums.as.ints": "true"}),
     _fallback_case("strict_utf8", _build_strict_utf8_descriptor_set_bytes, "StrictUtf8",
                    b"\x0a\x02ok"),
-    _fallback_case("bytes_default", _build_bytes_default_descriptor_set_bytes, "BytesDefault",
-                   b""),
     _fallback_case("oneof_member", _build_oneof_descriptor_set_bytes, "Choice",
                    _oneof_child + _encode_varint_field(3, 9), ["int_value", "sibling"]),
     _fallback_case("nested_oneof_member", _build_oneof_descriptor_set_bytes, "OuterChoice",

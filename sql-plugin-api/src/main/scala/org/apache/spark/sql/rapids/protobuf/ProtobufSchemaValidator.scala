@@ -39,7 +39,7 @@ object ProtobufSchemaValidator {
       depth: Int,
       outputTypeId: Int,
       isOutput: Boolean): Either[String, FlattenedFieldDescriptor] = {
-    validateFieldInfo(path, field, fieldInfo).flatMap { _ =>
+    validateFieldInfo(path, fieldInfo).flatMap { _ =>
       ProtobufSchemaExtractor
         .getWireType(fieldInfo.protoTypeName, fieldInfo.encoding)
         .flatMap { wireType =>
@@ -133,7 +133,6 @@ object ProtobufSchemaValidator {
 
   private def validateFieldInfo(
       path: String,
-      field: StructField,
       fieldInfo: ProtobufFieldInfo): Either[String, Unit] = {
     if (!fieldInfo.isSupported) {
       return Left(fieldInfo.unsupportedReason.getOrElse(s"Unsupported protobuf field '$path'"))
@@ -157,10 +156,6 @@ object ProtobufSchemaValidator {
     if (fieldInfo.encoding == ENC_ENUM_STRING &&
         fieldInfo.enumMetadata.isEmpty) {
       return Left(s"Enum-string field '$path' is missing enum metadata")
-    }
-
-    if (field.dataType == BinaryType && fieldInfo.hasDefaultValue) {
-      return Left(s"Protobuf bytes defaults are not supported on GPU for field '$path'")
     }
 
     Right(())
@@ -194,6 +189,8 @@ object ProtobufSchemaValidator {
             Right(empty.copy(defaultFloat = value))
           case (StringType, ProtobufDefaultValue.StringValue(value)) =>
             Right(empty.copy(defaultString = value.getBytes("UTF-8")))
+          case (BinaryType, ProtobufDefaultValue.BinaryValue(bytes)) =>
+            Right(empty.copy(defaultString = bytes))
           case (StringType, ProtobufDefaultValue.EnumValue(number, name)) =>
             Right(empty.copy(
               defaultInt = number.toLong,
