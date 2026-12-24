@@ -20,7 +20,6 @@ import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{ContiguousTable, Cuda, DeviceMemoryBuffer, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.jni.kudo.KudoGpuSerializer
 
@@ -143,13 +142,22 @@ trait GpuPartitioning extends Partitioning with Serializable {
     val hostPartColumns = NvtxIdWithMetrics(NvtxRegistry.PARTITION_D2H, d2hCopyTime) {
       val hostColumns = withResource(partitionColumns) { _ =>
         withRetryNoSplit {
-          partitionColumns.safeMap { column =>
-            CopyPipeline.copyToHostAsync(column, Cuda.DEFAULT_STREAM)
+          closeOnExcept(new ArrayBuffer[RapidsHostColumnVector]()) { copied =>
+            try {
+              partitionColumns.foreach { column =>
+                copied += CopyPipeline.copyToHostAsync(column, Cuda.DEFAULT_STREAM)
+              }
+              CopyPipeline.synchronize(Cuda.DEFAULT_STREAM,
+                partitionColumns.toSeq ++ copied)
+            } catch {
+              case failure: Throwable =>
+                CopyPipeline.drainOnFailure(Cuda.DEFAULT_STREAM, failure,
+                  partitionColumns.toSeq ++ copied)
+                throw failure
+            }
+            copied.toArray
           }
         }
-      }
-      closeOnExcept(hostColumns) { _ =>
-        Cuda.DEFAULT_STREAM.sync()
       }
       hostColumns
     }
@@ -234,11 +242,19 @@ trait GpuPartitioning extends Partitioning with Serializable {
               closeOnExcept(CopyPipeline.allocateHostDestination(offsets.getLength)) {
                   offsetsHost =>
                 NvtxRegistry.GPU_KUDO_COPY_TO_HOST {
-                  CopyPipeline.copyToHostAsync(dataHost, 0, data, 0,
-                    data.getLength, Cuda.DEFAULT_STREAM)
-                  CopyPipeline.copyToHostAsync(offsetsHost, 0, offsets, 0,
-                    offsets.getLength, Cuda.DEFAULT_STREAM)
-                  Cuda.DEFAULT_STREAM.sync()
+                  try {
+                    CopyPipeline.copyToHostAsync(dataHost, 0, data, 0,
+                      data.getLength, Cuda.DEFAULT_STREAM)
+                    CopyPipeline.copyToHostAsync(offsetsHost, 0, offsets, 0,
+                      offsets.getLength, Cuda.DEFAULT_STREAM)
+                    CopyPipeline.synchronize(Cuda.DEFAULT_STREAM,
+                      Seq(data, offsets, dataHost, offsetsHost))
+                  } catch {
+                    case failure: Throwable =>
+                      CopyPipeline.drainOnFailure(Cuda.DEFAULT_STREAM, failure,
+                        Seq(data, offsets, dataHost, offsetsHost))
+                      throw failure
+                  }
                 }
                 (dataHost, offsetsHost)
               }

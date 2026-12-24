@@ -58,7 +58,7 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
    * A callback class so we know when a non-pinned host buffer was released
    */
   private class OnRawCloseCallback(ptr: Long, amount: Long)
-      extends MemoryBuffer.EventHandler {
+      extends HostAlloc.NonPinnedAllocation {
     override def onClosed(refCount: Int): Unit = {
       if (refCount == 0) {
         releaseRawAllocation(ptr, amount)
@@ -377,7 +377,9 @@ private class PooledHostAlloc(nonPinnedLimit: Long, poolLimit: Long)
  */
 object HostAlloc extends Logging {
   // Track allocation provenance without inspecting cuDF's private cleaner implementation.
-  private object PageablePoolAllocation extends MemoryBuffer.EventHandler {
+  private[rapids] trait NonPinnedAllocation extends MemoryBuffer.EventHandler
+
+  private object PageablePoolAllocation extends NonPinnedAllocation {
     override def onClosed(refCount: Int): Unit = ()
   }
 
@@ -387,6 +389,10 @@ object HostAlloc extends Logging {
 
   private[rapids] def isPageablePoolBuffer(buffer: HostMemoryBuffer): Boolean = {
     findEventHandler(buffer) { case PageablePoolAllocation => true }.getOrElse(false)
+  }
+
+  private[rapids] def isNonPinnedBuffer(buffer: HostMemoryBuffer): Boolean = {
+    findEventHandler(buffer) { case _: NonPinnedAllocation => true }.getOrElse(false)
   }
 
   private var singleton: HostAlloc = new RawHostAlloc(-1)

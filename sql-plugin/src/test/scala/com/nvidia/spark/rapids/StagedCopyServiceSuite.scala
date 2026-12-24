@@ -28,7 +28,7 @@ class StagedCopyServiceSuite extends AnyFunSuite {
     val properties = Map(
       "enabled" -> enabled.toString, "disabled" -> "false",
       "h2d.disabled" -> "false", "d2h.disabled" -> "false",
-      "threads" -> threads.toString, "chunk.bytes" -> "1024")
+      "threads" -> threads.toString, "chunk.bytes" -> "1024", "min.bytes" -> "0")
       .map { case (key, value) => "ai.rapids.cudf.pageable.staged.copy." + key -> value }
     val previous = properties.keys.map(k => k -> Option(System.getProperty(k))).toMap
     StagedCopyService.shutdown()
@@ -47,6 +47,44 @@ class StagedCopyServiceSuite extends AnyFunSuite {
         case (k, Some(v)) => System.setProperty(k, v)
         case (k, None) => System.clearProperty(k)
       }
+    }
+  }
+
+  test("a failed stream drain uses device completion and preserves the original failure") {
+    val failure = new IllegalStateException("stream failure")
+    var drained = false
+    var quarantined = false
+    val actual = intercept[IllegalStateException] {
+      CopyPipeline.synchronizeWithFallback(() => throw failure,
+        () => drained = true, _ => quarantined = true)
+    }
+    assert(actual eq failure)
+    assert(drained)
+    assert(!quarantined)
+  }
+
+  test("failed stream and device drains quarantine before propagating the failure") {
+    val failure = new IllegalStateException("stream failure")
+    val deviceFailure = new IllegalStateException("device failure")
+    var quarantined = false
+    val actual = intercept[IllegalStateException] {
+      CopyPipeline.synchronizeWithFallback(() => throw failure,
+        () => throw deviceFailure, error => {
+          assert(error eq failure)
+          quarantined = true
+        })
+    }
+    assert(actual eq failure)
+    assert(quarantined)
+    assert(actual.getSuppressed.toSeq == Seq(deviceFailure))
+  }
+
+  test("the default cutoff skips requests smaller than 16 MiB") {
+    configured(true) {
+      System.clearProperty("ai.rapids.cudf.pageable.staged.copy.min.bytes")
+      StagedCopyService.initialize()
+      assert(StagedCopyService.isBelowMinimum(16L * 1024 * 1024 - 1))
+      assert(!StagedCopyService.isBelowMinimum(16L * 1024 * 1024))
     }
   }
 
@@ -270,14 +308,24 @@ class StagedCopyServiceSuite extends AnyFunSuite {
   }
 
   test("interruption drains accepted work before restoring interrupt status") {
-    val pending = new CompletableFuture[Void]()
     val entered = new CountDownLatch(1)
+    val pending = new CompletableFuture[Void]() {
+      override def get(): Void = {
+        try {
+          super.get()
+        } catch {
+          case e: InterruptedException =>
+            // Do not complete the future until get has observed the interruption.
+            entered.countDown()
+            throw e
+        }
+      }
+    }
     val executor = Executors.newSingleThreadExecutor()
     try {
       val result = executor.submit(new java.util.concurrent.Callable[Boolean] {
         override def call(): Boolean = {
           Thread.currentThread().interrupt()
-          entered.countDown()
           val error = StagedCopyService.drain(
             java.util.Arrays.asList[Future[_]](pending), null)
           error.isInstanceOf[InterruptedException] && Thread.currentThread().isInterrupted

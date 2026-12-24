@@ -16,10 +16,61 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.{BaseDeviceMemoryBuffer, Cuda, HostMemoryBuffer}
+import ai.rapids.cudf.{BaseDeviceMemoryBuffer, ColumnVector, Cuda, HostColumnVector, HostMemoryBuffer, MemoryBuffer}
 
 /** Selects staging and allocation policy without exposing it to copy callers. */
 private[rapids] object CopyPipeline {
+  // Only used after an undrained CUDA failure. Keep both native ownership and Java reachability;
+  // retaining a DeviceMemoryBufferView alone cannot keep its owning column alive.
+  private def quarantine(failure: Throwable, resources: Seq[AnyRef]): Unit = {
+    resources.filter(_ != null).foreach { resource =>
+      resource match {
+        case buffer: MemoryBuffer => buffer.incRefCount()
+        case column: GpuColumnVector => column.incRefCount()
+        case column: RapidsHostColumnVector => column.incRefCount()
+        case column: ColumnVector => column.incRefCount()
+        case column: HostColumnVector => column.incRefCount()
+        case _ => throw new IllegalArgumentException("Expected a refcounted copy owner")
+      }
+      StagedCopyService.quarantine(failure, resource)
+    }
+  }
+
+  private[rapids] def synchronizeWithFallback(streamSync: () => Unit,
+      deviceSync: () => Unit, onUnsafe: Throwable => Unit): Unit = {
+    try {
+      streamSync()
+    } catch {
+      case failure: Throwable =>
+        try {
+          deviceSync()
+        } catch {
+          case deviceFailure: Throwable =>
+            failure.addSuppressed(deviceFailure)
+            onUnsafe(failure)
+        }
+        throw failure
+    }
+  }
+
+  def synchronize(stream: Cuda.Stream, owners: => Seq[AnyRef] = Seq.empty): Unit = {
+    synchronizeWithFallback(() => stream.sync(), () => Cuda.deviceSynchronize(),
+      failure => quarantine(failure, owners))
+  }
+
+  def drainOnFailure(stream: Cuda.Stream, failure: Throwable,
+      owners: => Seq[AnyRef] = Seq.empty): Unit = {
+    try {
+      synchronize(stream, owners)
+    } catch {
+      case syncFailure: Throwable => failure.addSuppressed(syncFailure)
+    }
+    // A staged worker can have failed to drain even when the caller stream is drainable.
+    if (StagedCopyService.hasTerminalFailure) {
+      quarantine(failure, owners)
+    }
+  }
+
   def allocateHostDestination(bytes: Long): HostMemoryBuffer = {
     if (StagedCopyService.isDeviceToHostStagingEnabled) {
       HostAlloc.allocPageableForDeviceToHost(bytes)
@@ -46,7 +97,8 @@ private[rapids] object CopyPipeline {
 
   private def stageToHost(dst: HostMemoryBuffer, dstOffset: Long,
       src: BaseDeviceMemoryBuffer, srcOffset: Long, length: Long, stream: Cuda.Stream): Boolean = {
-    if (StagedCopyService.isDeviceToHostStagingEnabled) {
+    if (StagedCopyService.isDeviceToHostStagingEnabled &&
+        HostAlloc.isNonPinnedBuffer(dst)) {
       StagedCopyService.copyDeviceToPageableHost(dst, dstOffset, src, srcOffset, length, stream)
       true
     } else {
@@ -57,7 +109,7 @@ private[rapids] object CopyPipeline {
   private def stageToDevice(dst: BaseDeviceMemoryBuffer, dstOffset: Long,
       src: HostMemoryBuffer, srcOffset: Long, length: Long, stream: Cuda.Stream): Boolean = {
     if (StagedCopyService.isHostToDeviceStagingEnabled &&
-        HostAlloc.isPageablePoolBuffer(src)) {
+        HostAlloc.isNonPinnedBuffer(src)) {
       StagedCopyService.copyPageableHostToDevice(dst, dstOffset, src, srcOffset, length, stream)
       true
     } else {
@@ -80,7 +132,8 @@ private[rapids] object CopyPipeline {
    */
   def copyToHostAsync(dst: HostMemoryBuffer, dstOffset: Long,
       src: BaseDeviceMemoryBuffer, srcOffset: Long, length: Long, stream: Cuda.Stream): Unit = {
-    if (!stageToHost(dst, dstOffset, src, srcOffset, length, stream)) {
+    if (StagedCopyService.isBelowMinimum(length) ||
+        !stageToHost(dst, dstOffset, src, srcOffset, length, stream)) {
       dst.copyFromMemoryBufferAsync(dstOffset, src, srcOffset, length, stream)
     }
   }
@@ -96,7 +149,8 @@ private[rapids] object CopyPipeline {
   /** Same completion and lifetime contract as copyToHostAsync. */
   def copyToDeviceAsync(dst: BaseDeviceMemoryBuffer, dstOffset: Long,
       src: HostMemoryBuffer, srcOffset: Long, length: Long, stream: Cuda.Stream): Unit = {
-    if (!stageToDevice(dst, dstOffset, src, srcOffset, length, stream)) {
+    if (StagedCopyService.isBelowMinimum(length) ||
+        !stageToDevice(dst, dstOffset, src, srcOffset, length, stream)) {
       dst.copyFromHostBufferAsync(dstOffset, src, srcOffset, length, stream)
     }
   }
@@ -104,7 +158,16 @@ private[rapids] object CopyPipeline {
   /** Retain the source and result until stream synchronization; staging may complete inline. */
   def copyToHostAsync(column: GpuColumnVector, stream: Cuda.Stream): RapidsHostColumnVector = {
     if (StagedCopyService.isDeviceToHostStagingEnabled) {
-      new RapidsHostColumnVector(column.dataType, StagedHostCopy.copyToHost(column.getBase, stream))
+      try {
+        new RapidsHostColumnVector(column.dataType,
+          StagedHostCopy.copyToHostAsync(column.getBase, stream))
+      } catch {
+        case failure: Throwable =>
+          if (StagedCopyService.hasTerminalFailure) {
+            quarantine(failure, Seq(column))
+          }
+          throw failure
+      }
     } else {
       column.copyToHostAsync(stream)
     }

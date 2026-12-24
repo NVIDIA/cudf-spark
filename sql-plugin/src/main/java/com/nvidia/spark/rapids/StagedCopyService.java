@@ -99,7 +99,7 @@ public final class StagedCopyService {
       }
       int threads = Integer.getInteger(PREFIX + "threads", 8);
       chunkSize = Long.getLong(PREFIX + "chunk.bytes", 64L * 1024 * 1024);
-      minSize = Long.getLong(PREFIX + "min.bytes", 0L);
+      minSize = Long.getLong(PREFIX + "min.bytes", 16L * 1024 * 1024);
       if (threads <= 0 || chunkSize <= 0 || minSize < 0) {
         throw new IllegalArgumentException("Invalid staged copy worker/chunk configuration");
       }
@@ -138,6 +138,19 @@ public final class StagedCopyService {
 
   public static boolean isDeviceToHostStagingEnabled() { return toHost; }
   public static boolean isHostToDeviceStagingEnabled() { return toDevice; }
+  public static boolean isBelowMinimum(long bytes) {
+    return bytes < minSize;
+  }
+
+  static boolean hasTerminalFailure() { return terminalFailure != null; }
+
+  static void quarantine(Throwable failure, Object resource) {
+    synchronized (QUARANTINED) {
+      QUARANTINED.add(resource);
+      terminalFailure = failure;
+    }
+  }
+
   public static long getDeviceToHostCalls() { return D2H_CALLS.get(); }
   public static long getHostToDeviceCalls() { return H2D_CALLS.get(); }
 
@@ -217,6 +230,10 @@ public final class StagedCopyService {
               // buffer only while running, so small copies can use any available worker.
               Worker worker = AVAILABLE.remove();
               try {
+                // A previous task may have quarantined this bounce buffer after submission.
+                if (terminalFailure != null) {
+                  throw new IllegalStateException("Staged copying failed", terminalFailure);
+                }
                 Cuda.setDevice(worker.deviceId);
                 worker.stream.waitOn(ready);
                 if (!d2h) {

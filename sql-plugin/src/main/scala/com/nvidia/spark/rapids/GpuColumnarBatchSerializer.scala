@@ -438,18 +438,25 @@ private class KudoSerializerInstance(
               columns(i) = batch.column(i).asInstanceOf[SlicedGpuColumnVector].getBase
             }
           } else {
-            for (i <- 0 until numColumns) {
-              batch.column(i) match {
-                case gpu: GpuColumnVector =>
-                  val cpu = CopyPipeline.copyToHostAsync(gpu, Cuda.DEFAULT_STREAM)
-                  toClose += cpu
-                  columns(i) = cpu.getBase
-                case cpu: RapidsHostColumnVector =>
-                  columns(i) = cpu.getBase
+            try {
+              for (i <- 0 until numColumns) {
+                batch.column(i) match {
+                  case gpu: GpuColumnVector =>
+                    val cpu = CopyPipeline.copyToHostAsync(gpu, Cuda.DEFAULT_STREAM)
+                    toClose += cpu
+                    columns(i) = cpu.getBase
+                  case cpu: RapidsHostColumnVector =>
+                    columns(i) = cpu.getBase
+                }
               }
+            } catch {
+              case failure: Throwable =>
+                CopyPipeline.drainOnFailure(Cuda.DEFAULT_STREAM, failure,
+                  (0 until numColumns).map(batch.column) ++ toClose)
+                throw failure
             }
-
-            Cuda.DEFAULT_STREAM.sync()
+            CopyPipeline.synchronize(Cuda.DEFAULT_STREAM,
+              (0 until numColumns).map(batch.column) ++ toClose)
           }
 
           NvtxRegistry.SERIALIZE_BATCH {
