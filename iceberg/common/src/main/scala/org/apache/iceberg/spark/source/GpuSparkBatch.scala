@@ -46,6 +46,8 @@ class GpuSparkBatch(
   override def planInputPartitions(): Array[InputPartition] = {
     val expectedSchema = GpuSparkScanAccess.expectedSchema(cpuBatch)
     val expectedSchemaString = SchemaParser.toJson(expectedSchema)
+    val useCacheLocations = parentScan.rapidsConf.getStr("spark.cudf.filecache.enabled")
+      .exists(_.toBoolean)
 
     // Spark can plan a scan from a background thread where the thread-local active
     // SparkSession is not set. The application SparkContext is not thread-local.
@@ -73,7 +75,8 @@ class GpuSparkBatch(
       new GpuSparkInputPartition(partition,
         parentScan.rapidsConf,
         hadoopConf,
-        expectedSchemaString)
+        expectedSchemaString,
+        useCacheLocations)
     }
     parentScan.notePlanning(partitions.length, listedBytes, key)
     partitions
