@@ -21,13 +21,15 @@ import java.math.BigInteger
 import java.time.{LocalDate, OffsetDateTime}
 import java.util
 import java.util.{List => JList, Objects}
+import java.util.concurrent.{CompletableFuture, ExecutorService}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
 import scala.reflect.runtime.universe.TypeTag
 
-import ai.rapids.cudf.{ColumnVector, DType, HostColumnVector, Scalar}
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostColumnVector, Scalar}
 import ai.rapids.cudf.ast
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingArray
 import com.nvidia.spark.rapids.shims.{GpuTypeShims, SparkShimImpl}
 import org.apache.commons.codec.binary.{Hex => ApacheHex}
@@ -44,6 +46,110 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
 
 
+
+/** Even on legacy streams, cuDF scalar reads mutate a host bounce buffer (cudf#26404). */
+private[rapids] object GpuScalarCache extends Logging {
+  private case class Key(device: Int, dataType: DataType, bits: Any)
+  @volatile private var generation = 0L
+  private class Lru(val owner: Thread) extends util.LinkedHashMap[Key, Scalar](16, 0.75f, true) {
+    val epoch = generation
+    def detach(): List[(Key, Scalar)] = synchronized {
+      val retained = this.asScala.toList
+      clear()
+      retained
+    }
+  }
+  private val local = new ThreadLocal[Lru]
+  private val pending = new AtomicInteger()
+  private var caches = List.empty[Lru]
+  private var disabled = new Lru(null)
+  private var reaper: ExecutorService = _
+  private var selectDevice: Int => Unit = _
+  @volatile private var capacity = 0
+
+  def initialize(maxEntries: Int, select: Int => Unit = Cuda.setDevice): Unit = synchronized {
+    if (reaper != null) shutdown()
+    generation += 1
+    disabled = new Lru(null)
+    selectDevice = select
+    reaper = TrampolineUtil.newDaemonSingleThreadExecutor("GpuScalarCache")
+    capacity = maxEntries
+  }
+
+  private def release(expired: List[Lru], select: Int => Unit): Unit = {
+    expired.flatMap(_.detach()).groupBy(_._1.device).foreach { case (device, retained) =>
+      try {
+        withResource(retained.map(_._2)) { _ =>
+          select(device)
+          Cuda.deviceSynchronize()
+        }
+      } catch {
+        case e: Exception => logWarning(s"Failed to drain scalars on device $device", e)
+      }
+    }
+  }
+
+  def shutdown(select: Int => Unit = Cuda.setDevice): Unit = synchronized {
+    capacity = 0
+    generation += 1
+    val retained = caches
+    caches = Nil
+    release(retained, select)
+    if (reaper != null) {
+      // Registration enqueues under this monitor. Join the FIFO tail even if interrupted.
+      if (pending.get() > 0) CompletableFuture.runAsync(() => (), reaper).join()
+      reaper.shutdown()
+      reaper = null
+    }
+  }
+
+  private def register(): Lru = synchronized {
+    val (dead, live) = caches.partition(c => !c.owner.isAlive)
+    if (dead.nonEmpty) {
+      pending.addAndGet(dead.size)
+      reaper.execute(() => {
+        try release(dead, selectDevice) finally pending.addAndGet(-dead.size)
+      })
+      caches = live
+    }
+    val entries = if (capacity <= 0 || live.size + pending.get() >= 64) disabled else {
+      caches = new Lru(Thread.currentThread()) :: live
+      caches.head
+    }
+    local.set(entries)
+    entries
+  }
+
+  def get(t: DataType, bits: Any)(create: => Scalar): Scalar = {
+    val current = local.get()
+    val entries = if (capacity <= 0) disabled
+      else if (current == null || current.epoch != generation) register() else current
+    if (entries.owner == null) create else {
+      val key = Key(Cuda.getDevice, t, bits)
+      val hit = entries.synchronized { Option(entries.get(key)).map(_.incRefCount()) }
+      hit.getOrElse {
+        // RMM may block or request a retry. Never allocate under the cache lock.
+        withResource(create) { fresh =>
+          var evicted: Scalar = null
+          val result = entries.synchronized {
+            if (entries.epoch != generation) fresh.incRefCount() else {
+              Option(entries.get(key)).getOrElse {
+                closeOnExcept(fresh.incRefCount())(entries.put(key, _))
+                if (entries.size() > capacity) {
+                  val oldest = entries.values().iterator()
+                  evicted = oldest.next()
+                  oldest.remove()
+                }
+                fresh
+              }.incRefCount()
+            }
+          }
+          closeOnExcept(result)(borrowed => withResource(evicted)(_ => borrowed))
+        }
+      }
+    }
+  }
+}
 
 object GpuScalar extends Logging {
 
@@ -245,7 +351,23 @@ object GpuScalar extends Logging {
    * @param t the data type of the scalar
    * @return a cudf Scalar. It should be closed to avoid memory leak.
    */
-  def from(v: Any, t: DataType): Scalar = t match {
+  def from(v: Any, t: DataType): Scalar = (t, v) match {
+    // Only key accepted inputs. Numeric equality must not turn an invalid cast into a hit.
+    case (LongType, _: Long | _: Int | _: Short | _: Byte) |
+         (IntegerType, _: Int | _: Short | _: Byte) | (ShortType, _: Short | _: Byte) |
+         (ByteType, _: Byte) | (BooleanType, _: Boolean) |
+         (TimestampType, _: Long | _: OffsetDateTime) | (DateType, _: Int | _: LocalDate) =>
+      GpuScalarCache.get(t, v)(create(v, t))
+    case (DoubleType, d: Double) => doubleScalar(d)
+    case (DoubleType, f: Float) => doubleScalar(f.toDouble)
+    case (FloatType, f: Float) => GpuScalarCache.get(t, JFloat.floatToRawIntBits(f))(create(v, t))
+    case _ => create(v, t)
+  }
+
+  private def doubleScalar(d: Double): Scalar =
+    GpuScalarCache.get(DoubleType, JDouble.doubleToRawLongBits(d))(Scalar.fromDouble(d))
+
+  private def create(v: Any, t: DataType): Scalar = t match {
     case nullType if v == null => nullType match {
       // Typed nulls are required for null-column materialization. Non-null Variant literals are
       // not registered for GPU execution and require Spark-4-specific VariantVal conversion.
@@ -281,9 +403,9 @@ object GpuScalar extends Logging {
           s" java.math.BigDecimal")
       }
       convertDecimalTo(dec, decType) match {
-        case element: Int => Scalar.fromDecimal(-decType.scale, element)
-        case element: Long => Scalar.fromDecimal(-decType.scale, element)
-        case element: BigInteger => Scalar.fromDecimal(-decType.scale, element)
+        case n: Int => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
+        case n: Long => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
+        case n: BigInteger => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
         case _ => throw new IllegalArgumentException(s"Expecting Long, Int or BigInteger")
       }
     case LongType => v match {
