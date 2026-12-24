@@ -21,8 +21,8 @@ import java.util
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{BaseDeviceMemoryBuffer, Cuda, DeviceMemoryBuffer, Rmm}
+import com.nvidia.spark.rapids.{NvtxRegistry, RmmRapidsRetryIterator}
 import com.nvidia.spark.rapids.Arm.closeOnExcept
-import com.nvidia.spark.rapids.NvtxRegistry
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.format.TableMeta
 import com.nvidia.spark.rapids.jni.RmmSpark
@@ -154,11 +154,14 @@ class BufferReceiveState(
     // Its catch closes the state again if that close or the window's transaction then fails.
     if (!closed) {
       closed = true
-      if (workingOn != null) {
+      val unfinished = workingOn
+      workingOn = null
+      workingOnOffset = 0L
+      if (unfinished != null) {
         logWarning(s"BufferReceiveState closing, but there are unfinished batches")
       }
       // each is released even when one before it fails, and the first failure is thrown
-      Seq[AutoCloseable](bounceBuffer, workingOn, () => transportOnClose()).safeClose()
+      Seq[AutoCloseable](bounceBuffer, unfinished, () => transportOnClose()).safeClose()
     }
   }
 
@@ -237,6 +240,15 @@ class BufferReceiveState(
     }
   }
 
+  protected def allocateReceiveBuffer(size: Long): DeviceMemoryBuffer =
+    RmmRapidsRetryIterator.withRetryNoSplit[DeviceMemoryBuffer](Rmm.alloc(size, stream))
+
+  protected def onShuffleTasksWorking(taskIds: Array[Long]): Unit =
+    RmmSpark.shuffleThreadWorkingOnTasks(taskIds)
+
+  protected def onShuffleTasksFinished(taskIds: Array[Long]): Unit =
+    RmmSpark.poolThreadFinishedForTasks(taskIds)
+
   /**
    * When a receive is complete, the client calls `consumeWindow` to copy out
    * of the bounce buffer in this `BufferReceiveState` any complete batches, or to
@@ -251,10 +263,14 @@ class BufferReceiveState(
     toConsume -= 1
     NvtxRegistry.CONSUME_WINDOW {
       advance()
-      closeOnExcept(new ArrayBuffer[DeviceMemoryBuffer]()) { toClose =>
+      val finishes = new ArrayBuffer[AutoCloseable](currentBlocks.size)
+      val toClose = new ArrayBuffer[DeviceMemoryBuffer]()
+      def copyWindow(): Seq[ConsumedBatchFromBounceBuffer] = {
         val results = currentBlocks.flatMap { b =>
           val pendingTransferRequest = b.block.request
-          RmmSpark.shuffleThreadWorkingOnTasks(pendingTransferRequest.handler.getTaskIds)
+          val taskIds = pendingTransferRequest.handler.getTaskIds
+          onShuffleTasksWorking(taskIds)
+          finishes += (() => onShuffleTasksFinished(taskIds))
           val fullSize = pendingTransferRequest.tableMeta.bufferMeta().size()
 
           var contigBuffer: DeviceMemoryBuffer = null
@@ -265,7 +281,7 @@ class BufferReceiveState(
 
           if (fullSize == b.rangeSize()) {
             // we have the full buffer!
-            contigBuffer = Rmm.alloc(b.rangeSize(), stream)
+            contigBuffer = allocateReceiveBuffer(b.rangeSize())
             toClose.append(contigBuffer)
 
             contigBuffer.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
@@ -286,7 +302,7 @@ class BufferReceiveState(
               // need to keep it around. Only the field owns it, so that if this window fails, the
               // catch in RapidsShuffleClient.doHandleBounceBufferReceive closes the state, which
               // frees it once.
-              workingOn = Rmm.alloc(fullSize, stream)
+              workingOn = allocateReceiveBuffer(fullSize)
 
               workingOn.copyFromDeviceBufferAsync(0, deviceBounceBuffer,
                 bounceBufferByteOffset, b.rangeSize(), stream)
@@ -310,11 +326,13 @@ class BufferReceiveState(
         // Sync once, instead of for each copy.
         // We need to synchronize, because we can't ask ucx to overwrite our bounce buffer
         // unless all that data has truly moved to our final buffer in our stream
-        stream.sync()
+        if (stream != null) stream.sync()
+        results
+      }
 
-        results.foreach { result =>
-          RmmSpark.poolThreadFinishedForTasks(result.handler.getTaskIds)
-        }
+      closeOnExcept(toClose) { _ =>
+        val results = closeOnExcept(finishes)(_ => copyWindow())
+        finishes.safeClose()
         received += results.size
 
         // cpu is in sync, we can recycle the bounce buffer
