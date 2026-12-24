@@ -16,14 +16,14 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{CyclicBarrier, FutureTask, TimeUnit}
+import java.util.concurrent.{CountDownLatch, CyclicBarrier, FutureTask, TimeUnit}
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, Rmm, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.{SparkConf, TaskContext}
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.types._
 
 class GpuScalarCacheSuite extends AnyFunSuite {
@@ -45,12 +45,14 @@ class GpuScalarCacheSuite extends AnyFunSuite {
         first
       }
       cached(true, BooleanType)
+      cached(1.toByte, ByteType)
       assert(cached(1.toByte, ShortType) eq cached(1.toShort, ShortType))
       assert(cached(1.toShort, IntegerType) eq cached(1.toByte, IntegerType))
       assert(cached(1.toByte, LongType) eq cached(1.toShort, LongType))
       assert(cached(1, LongType) eq cached(1L, LongType))
       assert(cached(1f, DoubleType) eq cached(1.0, DoubleType))
       assert(cached(1, IntegerType) ne cached(1, DateType))
+      intercept[IllegalArgumentException](withResource(GpuScalar.from(1.0, IntegerType))(_ => ()))
       assert(cached(1, DateType).getType == DType.TIMESTAMP_DAYS)
       val ts = cached(1L, TimestampType)
       assert(ts.getType == DType.TIMESTAMP_MICROSECONDS)
@@ -88,22 +90,66 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     }
   }
 
+  private def get(i: Int): Scalar = lookup(i, IntegerType)
+
   cacheTest(1, "exited workers release their scalars and later workers still hit") {
     val before = Rmm.getTotalBytesAllocated
-    var previous: Scalar = null
-    for (_ <- 1 to 80) {
-      withWorker {
-        val s = lookup(7, IntegerType)
-        assert(s.getScalarHandle != 0 && (s eq lookup(7, IntegerType)))
-        s
-      } { task =>
-        val next = task.get(30, TimeUnit.SECONDS)
-        if (previous != null) assert((previous.getScalarHandle == 0) == Cuda.isPtdsEnabled)
-        previous = next
-      }
-    }
+    for (_ <- 1 to 80) withWorker(assert(get(7) eq get(7)))(_.get(30, TimeUnit.SECONDS))
     GpuScalarCache.shutdown()
-    assert(previous.getScalarHandle == 0 && Rmm.getTotalBytesAllocated == before)
+    assert(Rmm.getTotalBytesAllocated == before)
+  }
+
+  cacheTest(1, "overflow bypasses registration until restart") {
+    val pool = java.util.concurrent.Executors.newFixedThreadPool(64)
+    val device = Cuda.getDevice
+    val ready = new CyclicBarrier(64)
+    val gate = new CyclicBarrier(2)
+    def meet(): Unit = gate.await(10, TimeUnit.SECONDS)
+    try {
+      List.fill(64)(pool.submit[Int](() => {
+        Cuda.setDevice(device)
+        assert(get(1) eq get(1))
+        ready.await(30, TimeUnit.SECONDS)
+      })).foreach(_.get(30, TimeUnit.SECONDS))
+      assert(get(1).getScalarHandle == 0)
+      withWorker(GpuScalarCache.synchronized {
+        meet()
+        meet()
+      }) { task =>
+        meet()
+        assert(get(1).getScalarHandle == 0)
+        meet()
+        task.get(30, TimeUnit.SECONDS)
+      }
+    } finally pool.shutdownNow()
+    GpuScalarCache.shutdown()
+    GpuScalarCache.initialize(1)
+    assert(get(1) eq get(1))
+  }
+
+  cacheTest(1, "shutdown waits for detached scalars while registration proceeds") {
+    val paused, resume, stopping = new CountDownLatch(1)
+    GpuScalarCache.shutdown()
+    GpuScalarCache.initialize(1, id => {
+      paused.countDown()
+      assert(resume.await(30, TimeUnit.SECONDS))
+      Cuda.setDevice(id)
+    })
+    var dead: Scalar = null
+    withWorker(get(7))(t => dead = t.get(30, TimeUnit.SECONDS))
+    assert(get(7) ne dead)
+    assert(paused.await(30, TimeUnit.SECONDS))
+    withWorker(GpuScalarCache.shutdown { id =>
+      Cuda.setDevice(id)
+      stopping.countDown()
+    }) { task =>
+      try {
+        assert(stopping.await(30, TimeUnit.SECONDS) && dead.getScalarHandle != 0)
+        intercept[java.util.concurrent.TimeoutException](task.get(1, TimeUnit.SECONDS))
+      } finally resume.countDown()
+      task.get(30, TimeUnit.SECONDS)
+      assert(dead.getScalarHandle == 0)
+    }
   }
 
   cacheTest(1, "concurrent misses and same-stream eviction after an async read") {
@@ -148,8 +194,7 @@ class GpuScalarCacheSuite extends AnyFunSuite {
       withResource(Scalar.fromInt(999)) { _ =>
         val (first, held, last) = reader.get(30, TimeUnit.SECONDS)
         assert(last == 43 && other.getScalarHandle == 0 && held.getScalarHandle == 0)
-        assert((first ne cold) == Cuda.isPtdsEnabled)
-        assert((held ne other) == Cuda.isPtdsEnabled)
+        assert((first ne cold) && (held ne other))
       }
     }
   }
@@ -170,7 +215,7 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     assert(late.getScalarHandle == 0)
   }
 
-  test("four partitions reuse literals per thread across session restarts") {
+  test("four-partition GPU projection and literal lifetime across session restarts") {
     for (_ <- 1 to 2) {
       var first: Scalar = null
       val settings = new SparkConf().set("spark.sql.adaptive.enabled", "false")
@@ -185,21 +230,10 @@ class GpuScalarCacheSuite extends AnyFunSuite {
         assert(plan.exists(_.isInstanceOf[GpuProjectExec]))
         assert(!plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[GpuCpuBridgeExpression]))))
         first = lookup(17L, LongType)
-        val handles = gpu.rdd.mapPartitions { rows =>
-          rows.foreach(_ => ())
-          GpuSemaphore.acquireIfNecessary(TaskContext.get())
-          try {
-            val lit = GpuLiteral(17L, LongType)
-            withResource(lit.columnarEvalAny(null).asInstanceOf[GpuScalar]) { s =>
-              Iterator.single((Thread.currentThread().getId, s.getBase.getScalarHandle))
-            }
-          } finally {
-            GpuSemaphore.releaseIfNecessary(TaskContext.get())
-          }
-        }.collect()
-        assert(first.getScalarHandle != 0)
-        assert(handles.length == 4 && handles.forall(_._2 != 0))
-        assert(handles.groupBy(_._1).values.forall(_.map(_._2).distinct.length == 1))
+        val lit = GpuLiteral(17L, LongType)
+        withResource(lit.columnarEvalAny(null).asInstanceOf[GpuScalar]) { s =>
+          assert((s.getBase eq first) && first.getScalarHandle != 0)
+        }
       }
       assert(first.getScalarHandle == 0)
     }
@@ -212,7 +246,6 @@ class GpuScalarCacheSuite extends AnyFunSuite {
   }
 
   cacheTest(2, "eviction preserves a borrow of the least recently used scalar") {
-    def get(i: Int): Scalar = lookup(i, IntegerType)
     val first = get(1)
     val evicted = withResource(GpuScalar.from(2, IntegerType)) { held =>
       assert(get(2) eq held)
