@@ -21,12 +21,13 @@ import java.util.Objects
 import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.{GpuScan, RapidsConf}
-import org.apache.iceberg.PartitionScanTask
+import org.apache.iceberg.{PartitionScanTask, ScanTaskGroup}
 import org.apache.iceberg.expressions.Expression
 
 import org.apache.spark.sql.connector.expressions.NamedReference
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Scan, Statistics, SupportsRuntimeV2Filtering}
+import org.apache.spark.sql.connector.read.partitioning.{Partitioning, UnknownPartitioning}
 
 class GpuSparkBatchQueryScan(
     override val cpuScan: Scan,
@@ -45,7 +46,31 @@ class GpuSparkBatchQueryScan(
 
   override def filterAttributes(): Array[NamedReference] = runtimeFilterScan.filterAttributes()
 
-  override def filter(predicates: Array[Predicate]): Unit = runtimeFilterScan.filter(predicates)
+  // Output partitioning and execution must see the same groups for a given set of filters.
+  @transient private var plannedBatch: Option[GpuSparkBatch] = None
+
+  override def toBatch: GpuSparkBatch = synchronized {
+    plannedBatch.getOrElse {
+      val batch = new GpuSparkBatch(GpuSparkScanAccess.toBatch(cpuScan), this)
+      plannedBatch = Some(batch)
+      batch
+    }
+  }
+
+  override def outputPartitioning(): Partitioning = {
+    if (sizable) new UnknownPartitioning(toBatch.cpuPartitions.length)
+    else super.outputPartitioning()
+  }
+
+  override def taskGroups(): Seq[_ <: ScanTaskGroup[_]] = {
+    if (sizable) toBatch.cpuPartitions.toSeq.map(p => GpuSparkScanAccess.taskGroup(p))
+    else super.taskGroups()
+  }
+
+  override def filter(predicates: Array[Predicate]): Unit = synchronized {
+    plannedBatch = None
+    runtimeFilterScan.filter(predicates)
+  }
 
   override def estimateStatistics(): Statistics = GpuSparkScanAccess.estimateStatistics(cpuScan)
 
