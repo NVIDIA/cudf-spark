@@ -220,6 +220,25 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuNativeCaseWhen")
     }
 
+    testSparkResultsAreEqualWithCapture(s"ANSI CASE with a later addition native=$enabled",
+      spark => {
+        import spark.implicits._
+        Seq(257L, 2L, -1L).toDF("x")
+      }, conf = nativeConf(enabled, ansiEnabled = true), repart = 1, sort = true)(
+      _.selectExpr("CASE WHEN x > 256 THEN x WHEN x + 1L > 0 THEN 1L ELSE 0L END")) {
+      (_, plan) =>
+        // The ANSI addition can be routed independently of the enclosing CASE.
+        checkNative(plan, if (enabled) 1 else 0)
+        val cases = collect(plan) {
+          case p: GpuProjectExec => collectExpressions[GpuCaseWhen](p.projectList)
+        }.flatten
+        assertResult(1)(cases.size)
+        assert(cases.head.hasSideEffects)
+        assertResult(0)(collect(plan) {
+          case p: GpuProjectExec => collectExpressions[GpuNativeCaseWhen](p.projectList).size
+        }.sum)
+    }
+
     testSparkResultsAreEqualWithCapture(s"ANSI CASE WHEN after a null predicate native=$enabled",
       spark => {
         import spark.implicits._
