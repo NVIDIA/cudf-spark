@@ -23,14 +23,16 @@ import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 // Spark checks null intolerance recursively, including the wrapped expression and its children.
-case class GpuNativeExpression(child: GpuExpression, op: NativeExprOp)
-    extends ShimUnaryExpression with GpuExpression with NullIntolerantShim {
+sealed trait GpuNativeExpression extends ShimUnaryExpression with GpuExpression {
+  override def child: GpuExpression
+  def op: NativeExprOp
   override def dataType: DataType = child.dataType
   override def nullable: Boolean = child.nullable
   override def foldable: Boolean = child.foldable
   override def prettyName: String = s"native_${child.prettyName}"
   override def toString: String = s"NATIVE($child)"
   override def hasSideEffects: Boolean = child match {
+    case check: GpuCheckOverflow => !check.nullOnOverflow || check.hasSideEffects
     case rnd: GpuRoundBase => rnd.ansiEnabled || rnd.hasSideEffects
     case _ => child.hasSideEffects
   }
@@ -39,4 +41,11 @@ case class GpuNativeExpression(child: GpuExpression, op: NativeExprOp)
     case _: GpuBoundReference => child.columnarEval(batch)
     case _ => op.eval(child, batch)
   }
+}
+
+case class GpuNativeArithmetic(child: GpuExpression, op: NativeExprOp)
+    extends GpuNativeExpression with NullIntolerantShim
+
+case class GpuNativeCaseWhen(child: GpuExpression) extends GpuNativeExpression {
+  override def op: NativeExprOp = CaseWhenNativeOp
 }

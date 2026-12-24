@@ -151,8 +151,17 @@ trait GpuConditionalExpression extends ComplexTypeMergingExpression with GpuExpr
       predExpr: Expression,
       trueExpr: Expression,
       falseValue: Any): GpuColumnVector = {
+    computeIfElse(batch, predExpr.columnarEval(batch), trueExpr, falseValue)
+  }
+
+  // Take the predicate by name so falseValue is owned even if evaluation fails.
+  protected def computeIfElse(
+      batch: ColumnarBatch,
+      predicate: => GpuColumnVector,
+      trueExpr: Expression,
+      falseValue: Any): GpuColumnVector = {
     withResourceIfAllowed(falseValue) { falseRet =>
-      withResource(predExpr.columnarEval(batch)) { pred =>
+      withResource(predicate) { pred =>
         withResourceIfAllowed(trueExpr.columnarEvalAny(batch)) { trueRet =>
           val finalRet = (trueRet, falseRet) match {
             case (t: GpuColumnVector, f: GpuColumnVector) =>
@@ -359,6 +368,28 @@ case class GpuCaseWhen(
       TypeCheckResult.TypeCheckFailure(
         "THEN and ELSE expressions should all be same type or coercible to a common type," +
           s" got CASE $branchesStr$elseStr END")
+    }
+  }
+
+  private[rapids] def nativeEval(batch: ColumnarBatch): GpuColumnVector = {
+    if (useFusion) {
+      columnarEval(batch)
+    } else {
+      val predicates = branches.safeMap(_._1.columnarEval(batch).getBase).toArray
+      val firstTrue = withResource(predicates)(CaseWhen.selectFirstTrueIndex(_))
+      withResource(firstTrue) { indices =>
+        def matches(i: Int): GpuColumnVector = withResource(Scalar.fromInt(i)) { index =>
+          GpuColumnVector.from(indices.equalTo(index), BooleanType)
+        }
+
+        val indexed = branches.zipWithIndex
+        val elseRet = elseValue.map(_.columnarEvalAny(batch)).getOrElse(GpuScalar(null, dataType))
+        val result = indexed.foldRight[Any](elseRet) {
+          case (((_, value), i), falseRet) =>
+            computeIfElse(batch, matches(i), value, falseRet)
+        }
+        GpuExpressionsUtils.resolveColumnVector(result, batch.numRows())
+      }
     }
   }
 
