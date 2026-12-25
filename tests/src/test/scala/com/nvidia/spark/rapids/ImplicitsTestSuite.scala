@@ -282,26 +282,25 @@ class ImplicitsTestSuite extends AnyFlatSpec with Matchers {
     assert(resources.forall(!_.leaked))
   }
 
-  it should "safeMap on a lazy sequence (Stream) with errors" in {
-    // Not used in the plugin, but illustrates how this works for a lazy sequence
-    // a) a new RefCountTest(i) gets produced,
-    // b) the body of the safeMap executes then (interleaved with the first map)
-    // c) if the body of the safeMap throws, it cleans at that point.
-    // d) the safeMap stops executing in case of error, but the first map goes until the end of
-    //    the stream
-    val resources: Stream[RefCountTest] = (0 until 10).toStream.map(i => new RefCountTest(i, false))
+  it should "stop consuming a lazy sequence and clean up when safeMap fails" in {
+    var created = 0
+    val resources = TestLazySeq.tabulate(10) { i =>
+      created += 1
+      new RefCountTest(i, false)
+    }
 
-    assertThrows[Throwable] {
+    assertThrows[IllegalStateException] {
       resources.zipWithIndex.safeMap {
-        case (x, ix) => {
-          if (ix > 5) {
-            throw new Exception("bad! " + ix)
+        case (x, ix) =>
+          if (ix == 6) {
+            throw new IllegalStateException("bad! " + ix)
           }
           x.incRefCount()
-        }
       }
     }
-    assert(resources.forall(!_.leaked))
+    // Check before forall forces the rest of the sequence.
+    assert(created == 7)
+    assert(resources.forall(!_.leaked()))
   }
 
   it should "keep the interrupt of a wait in a close after an earlier close failed" in {
