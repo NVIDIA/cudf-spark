@@ -20,6 +20,7 @@ import scala.collection.mutable
 
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.types.DataType
@@ -40,7 +41,11 @@ class CachedGpuBatchIterator private(pending: mutable.Queue[SpillableColumnarBat
   }
 
   override def doClose(): Unit = {
-    pending.foreach(_.close())
+    try {
+      pending.safeClose()
+    } finally {
+      pending.clear()
+    }
   }
 }
 
