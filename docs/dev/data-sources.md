@@ -53,6 +53,10 @@ The classes `GpuCSVScan`, `GpuParquetScan`, `GpuOrcScan`, and `GpuJsonScan` are 
 from the v2 API, so this is a good place to put code that is not specific to either API
 version. These scan classes also call into `FileFormatChecks.tag`.
 
+For writes, the plugin uses `ColumnarFileFormat`. When a query plan displays the
+write format, look for `GPU Parquet`, `GPU ORC`, `GPU Hive Parquet`, or `GPU Hive Text`
+to identify the writer.
+
 ## V2 API
 
 When using the v2 API, the physical plan will contain a `BatchScanExec`, which wraps a scan that implements
