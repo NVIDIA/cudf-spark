@@ -559,6 +559,27 @@ The plugin supports reading and writing `uncompressed`, `snappy`, `gzip` and `zs
 At this point, the plugin cannot fall back to the CPU when reading an unsupported compression
 format, and will error out in that case.
 
+### Troubleshooting compression on writes
+
+If a Parquet write fails in nvCOMP, rerun the same job with the same codec and ask
+libcudf to compress on the CPU. For a gzip write, add the following options to
+`spark-submit` before the application resource.
+
+```shell
+--conf spark.executorEnv.LIBCUDF_HOST_COMPRESSION=ON \
+--conf spark.executorEnv.LIBCUDF_NUM_HOST_WORKERS=4
+```
+
+When both implementations are available, `ON` selects host compression and
+`OFF` (the default) selects device compression. A codec with only one implementation
+still uses that implementation. The setting also applies to supported ORC writes.
+It does not change the file codec, move the entire writer to the CPU or affect reads.
+
+The worker count is optional. It sets the size of shared libcudf host worker pools
+in each executor process, so it can affect other operations too. Choose a value
+that fits the executor's CPU allocation. Remove the options and start new executors
+to restore the defaults.
+
 ## Delta Lake Parquet format version
 
 OSS Delta Lake 4.3 lets a table choose the Parquet data page version of the files Delta writes
