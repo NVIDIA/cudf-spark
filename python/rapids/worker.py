@@ -22,6 +22,11 @@ from typing import IO, Optional
 from pyspark.worker import local_connect_and_auth, main as worker_main
 from pyspark.serializers import write_int, write_with_length, SpecialLengths
 
+try:
+    from pyspark.util import try_simplify_traceback
+except ImportError:
+    try_simplify_traceback = None
+
 
 def initialize_gpu_mem():
     # CUDA device(s) info
@@ -98,7 +103,7 @@ def handle_worker_exception(
     def format_exception() -> str:
         if hide_traceback:
             return "".join(traceback.format_exception_only(type(e), e))
-        if os.environ.get("SPARK_SIMPLIFIED_TRACEBACK", False):
+        if os.environ.get("SPARK_SIMPLIFIED_TRACEBACK", False) and try_simplify_traceback is not None:
             tb = try_simplify_traceback(sys.exc_info()[-1])  # type: ignore[arg-type]
             if tb is not None:
                 e.__cause__ = None
