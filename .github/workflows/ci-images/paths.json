@@ -18,6 +18,7 @@
     "include": [
       ".github/workflows/ci-images/",
       ".github/workflows/cpu-ci.yml",
+      ".github/workflows/cpu-ci.sh",
       ".github/workflows/docker-images.yml",
       ".github/workflows/ci-image-cleanup.yml"
     ],

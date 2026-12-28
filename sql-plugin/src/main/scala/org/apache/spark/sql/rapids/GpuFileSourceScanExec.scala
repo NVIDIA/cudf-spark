@@ -125,8 +125,18 @@ case class GpuFileSourceScanExec(
   }
 
   private var prefetchEagerly = false
+  private var openReaderOnCompute = false
 
   def applyEagerPrefetch(): Unit = prefetchEagerly = true
+
+  private[rapids] def prefetchForDriverlessJoin(): Unit = {
+    // A task waiting for the build must not reserve a bounded reader slot needed by
+    // another task that holds the GPU permit and is waiting for its input.
+    if (!isPerFileReadEnabled && !rapidsConf.enableMultiThreadReadMemoryLimit) {
+      applyEagerPrefetch()
+      openReaderOnCompute = true
+    }
+  }
 
   /**
    * Send the driver-side metrics. Before calling this function, selectedPartitions has
@@ -612,7 +622,9 @@ case class GpuFileSourceScanExec(
    */
   @transient private lazy val historyKey: Option[PlanKey] =
     ScanSplitHeuristic.historyKey(PlanKey.forFileScan(tableIdentifier.map(_.unquotedString),
-      relation.location.rootPaths, requiredSchema, partitionFilters, dataFilters))
+      relation.location.rootPaths, requiredSchema,
+      PlanKey.fileIndexFilters(relation.location, partitionFilters, dataFilters),
+      if (gpuFormat.usesPushedFilters) pushedDownFilters else Nil))
 
   /** Decoded bytes and partitions read; keyed scans only. */
   @transient private lazy val splitBytes: Option[SplitTotals] =
@@ -682,7 +694,12 @@ case class GpuFileSourceScanExec(
           new SplitObservingReaderFactory(
             readerFactory, gpuLongMetric(GPU_OUTPUT_BATCH_BYTES), totals)
         },
-        includeRefreshHint = true)
+        includeRefreshHint = true,
+        prefetch = readerFactory match {
+          case multi: MultiFilePartitionReaderFactoryBase if openReaderOnCompute =>
+            Some(multi.canPrefetch)
+          case _ => None
+        })
     }
   }
 

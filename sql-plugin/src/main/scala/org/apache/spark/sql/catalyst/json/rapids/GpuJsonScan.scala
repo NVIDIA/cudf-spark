@@ -49,6 +49,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuJsonReadCommon
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.shims.GpuJsonToStructsShim
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{DataType, DateType, DecimalType, DoubleType, FloatType, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -255,6 +256,9 @@ case class GpuJsonScan(
     maxGpuColumnSizeBytes: Long)
   extends TextBasedFileScan(sparkSession, options) with GpuScan with HistorySizedFileScan {
 
+  /** The GPU JSON reader takes no data source filters. */
+  override def pushedFilters: Array[Filter] = Array.empty
+
   private lazy val parsedOptions: JSONOptions = new JSONOptions(
     options.asScala.toMap,
     sparkSession.sessionState.conf.sessionLocalTimeZone,
@@ -310,6 +314,7 @@ case class GpuJsonPartitionReaderFactory(
 }
 
 object JsonPartitionReader {
+  private final val SHOULD_NOT_BE_CALLED_MSG = "THIS SHOULD NOT BE CALLED"
   private class JsonHostLineBuffererFactory(parsedOptions: JSONOptions)
       extends LineBuffererFactory[HostLineBufferer] {
     private val jsonFactory = parsedOptions.buildJsonFactory()
@@ -517,12 +522,12 @@ class JsonPartitionReader(
   //  only after we have nested support added in.
   //  https://github.com/NVIDIA/spark-rapids/issues/10539
   override def castStringToBool(input: cudf.ColumnVector): cudf.ColumnVector =
-    throw new IllegalStateException("THIS SHOULD NOT BE CALLED")
+    throw new IllegalStateException(JsonPartitionReader.SHOULD_NOT_BE_CALLED_MSG)
 
   override def dateFormat: Option[String] =
-    throw new IllegalStateException("THIS SHOULD NOT BE CALLED")
+    throw new IllegalStateException(JsonPartitionReader.SHOULD_NOT_BE_CALLED_MSG)
 
   override def timestampFormat: String =
-    throw new IllegalStateException("THIS SHOULD NOT BE CALLED")
+    throw new IllegalStateException(JsonPartitionReader.SHOULD_NOT_BE_CALLED_MSG)
 
 }

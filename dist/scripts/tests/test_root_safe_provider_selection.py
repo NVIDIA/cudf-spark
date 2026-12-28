@@ -48,28 +48,28 @@ def artifact_path(base_dir, artifact, buildver):
             ("%s-1.0-spark%s.jar" % (artifact_id, buildver)))
 
 
-def create_artifacts(base_dir):
-    for buildver in ("353", "413"):
+def create_artifacts(base_dir, older="353", newer="413"):
+    for buildver in (older, newer):
         write_jar(artifact_path(base_dir, "sql-plugin-api", buildver), {
             BUILD_INFO_EVENT: b"runtime-independent-build-info-event",
         })
 
-    write_jar(artifact_path(base_dir, "iceberg-common", "413"), {
-        SHARED: b"module-shared-413",
+    write_jar(artifact_path(base_dir, "iceberg-common", newer), {
+        SHARED: ("module-shared-" + newer).encode(),
         NEWER_ONLY: b"module-newer-only",
     })
-    write_jar(artifact_path(base_dir, "aggregator", "413"), {
-        SHARED: b"aggregator-shared-413",
+    write_jar(artifact_path(base_dir, "aggregator", newer), {
+        SHARED: ("aggregator-shared-" + newer).encode(),
         NEWER_ONLY: b"aggregator-newer-only",
         NEWER_IMPL: b"aggregator-newer-impl",
         PRIVATE_BUILD_INFO: b"version=1.0\nrevision=abc123\ndate=newer\n",
     })
-    write_jar(artifact_path(base_dir, "iceberg-common", "353"), {
-        SHARED: b"module-shared-353",
+    write_jar(artifact_path(base_dir, "iceberg-common", older), {
+        SHARED: ("module-shared-" + older).encode(),
         OLDER_ONLY: b"module-older-only",
     })
-    write_jar(artifact_path(base_dir, "aggregator", "353"), {
-        SHARED: b"aggregator-shared-353",
+    write_jar(artifact_path(base_dir, "aggregator", older), {
+        SHARED: ("aggregator-shared-" + older).encode(),
         OLDER_ONLY: b"aggregator-older-only",
         OLDER_IMPL: b"aggregator-older-impl",
         PRIVATE_BUILD_INFO: b"version=1.0\nrevision=abc123\ndate=older\n",
@@ -102,6 +102,9 @@ class FakeProject:
             "should.build.conventional.jar": conventional,
             "spark353.version": "3.5.3",
             "spark413.version": "4.1.3",
+            "spark359.version": "3.5.9",
+            "spark3510.version": "3.5.10",
+            "spark400.version": "4.0.0",
         }
 
     def getProperty(self, name):
@@ -144,11 +147,14 @@ class RootSafeProviderSelectionTest(unittest.TestCase):
             "    return []\n")
         (self.config_dir / "build" / "build_info.py").write_text(
             (DIST_DIR / "build" / "build_info.py").read_text())
+        (self.config_dir / "build" / "buildver.py").write_text(
+            (DIST_DIR / "build" / "buildver.py").read_text())
         (self.config_dir / "build" / "runtime_jar_entries.py").write_text(
             (DIST_DIR / "build" / "runtime_jar_entries.py").read_text())
         create_artifacts(self.project_dir)
         spark_repo = self.root / "repository" / "org" / "apache" / "spark"
-        for buildver, version in (("353", "3.5.3"), ("413", "4.1.3")):
+        for buildver, version in (("353", "3.5.3"), ("413", "4.1.3"),
+                                 ("359", "3.5.9"), ("3510", "3.5.10"), ("400", "4.0.0")):
             for module in ("spark-core", "spark-catalyst", "spark-sql", "spark-hive",
                            "spark-avro", "spark-unsafe", "spark-network-common",
                            "spark-network-shuffle", "spark-protobuf", "spark-sql-api",
@@ -178,12 +184,13 @@ class RootSafeProviderSelectionTest(unittest.TestCase):
         execfile_compat(STANDARD_ASSEMBLER, globals_dict)
         return target_dir
 
-    def assemble_fast(self):
-        target_dir = self.root / "fast-target"
+    def assemble_fast(self, buildvers=("353", "413"), target_name="fast-target"):
+        target_dir = self.root / target_name
         fast = load_fast_assembler()
         fast.copy_and_extract_jars(
-            self.project_dir, target_dir, "2.13", "1.0", ["353", "413"],
-            [], [], ["iceberg-common"])
+            self.project_dir, target_dir, "2.13", "1.0", buildvers,
+            fast.read_patterns(self.config_dir / "unshimmed-common-from-single-shim.txt"),
+            [], ["iceberg-common"])
         return target_dir
 
     def assert_provider_selection(self, target_dir):
@@ -249,6 +256,54 @@ class RootSafeProviderSelectionTest(unittest.TestCase):
                 result = self.run_dedupe(target_dir)
                 self.assertEqual(0, result.returncode, result.stdout + result.stderr)
                 self.assert_final_layout(target_dir)
+
+    def test_multi_digit_patch_provider_selection_for_both_assemblers(self):
+        create_artifacts(self.project_dir, "359", "3510")
+        create_artifacts(self.project_dir, "3510", "400")
+        api_marker = "com/example/ApiProvider.class"
+        single_shim_marker = "com/example/SingleShimProvider.class"
+        (self.config_dir / "unshimmed-common-from-single-shim.txt").write_text(
+            single_shim_marker + "\n")
+        for buildver in ("359", "3510", "400"):
+            for artifact, marker in (("sql-plugin-api", api_marker),
+                                     ("aggregator", single_shim_marker)):
+                with zipfile.ZipFile(artifact_path(self.project_dir, artifact, buildver), "a") as jar:
+                    jar.writestr(marker, buildver.encode())
+
+        for buildvers, newest in ((("359", "3510"), "3510"),
+                                 (("3510", "359"), "3510"),
+                                 (("359", "3510", "400"), "400")):
+            for name in ("standard", "fast"):
+                with self.subTest(buildvers=buildvers, assembler=name):
+                    target_name = name + "-" + "-".join(buildvers)
+                    if name == "standard":
+                        target = self.assemble_standard(
+                            buildvers=",".join(buildvers), target_name=target_name)
+                    else:
+                        target = self.assemble_fast(buildvers, target_name)
+                    parallel_world = target / "parallel-world"
+                    self.assertEqual(("aggregator-shared-" + newest).encode(),
+                                     read_bytes(parallel_world, SHARED))
+                    for marker in (api_marker, single_shim_marker):
+                        self.assertEqual(newest.encode(), read_bytes(parallel_world, marker))
+                    for buildver in buildvers:
+                        self.assertEqual(buildver.encode(),
+                                         read_bytes(parallel_world / ("spark" + buildver),
+                                                    api_marker))
+
+    def test_buildver_order_preserves_vendor_suffix_ties(self):
+        key = load_fast_assembler().buildver_sort_key
+        self.assertEqual((3, 5, 10, "db143"), key("3510db143"))
+        buildvers = ["3510", "359db143", "3510emr", "400", "3510db143", "359"]
+        self.assertEqual(["359", "359db143", "3510", "3510db143", "3510emr", "400"],
+                         sorted(buildvers, key=key))
+
+    def test_buildver_order_rejects_invalid_targets(self):
+        key = load_fast_assembler().buildver_sort_key
+        for buildver in ("35", "35100", "35100db143", "3.5.10", "3510DB", "x"):
+            with self.subTest(buildver=buildver):
+                with self.assertRaisesRegex(ValueError, "three or four digits"):
+                    key(buildver)
 
     def test_rejects_mixed_private_revisions_for_both_assemblers(self):
         older_aggregator = artifact_path(self.project_dir, "aggregator", "353")

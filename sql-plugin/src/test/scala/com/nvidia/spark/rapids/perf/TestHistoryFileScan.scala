@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.connector.read.PartitionReaderFactory
 import org.apache.spark.sql.execution.datasources.InMemoryFileIndex
 import org.apache.spark.sql.execution.datasources.v2.FileScan
+import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
 
 /**
@@ -40,6 +41,7 @@ class TestHistoryFileScan(
   override val readDataSchema: StructType = dataSchema
   override val partitionFilters: Seq[Expression] = Seq.empty
   override val dataFilters: Seq[Expression] = Seq.empty
+  override def pushedFilters: Array[Filter] = Array.empty
 
   override def isSplitable(path: Path): Boolean = true
 

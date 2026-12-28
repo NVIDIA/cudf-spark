@@ -3,6 +3,7 @@
 
 name: Clean up GHA Databricks clusters
 on:
+  workflow_dispatch:
   schedule:
     - cron: '23 * * * *'
 
@@ -10,7 +11,11 @@ permissions: {contents: read, actions: read}
 
 jobs:
   reconcile:
-    if: github.repository == 'NVIDIA/cudf-spark' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'NVIDIA/cudf-spark' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'workflow_dispatch' && github.ref_protected &&
+        startsWith(github.ref, 'refs/heads/pull-request/')))
     runs-on: ubuntu-latest
     environment: databricks-ci
     timeout-minutes: 45

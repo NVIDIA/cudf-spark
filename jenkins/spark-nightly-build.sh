@@ -23,9 +23,17 @@ export MVN="mvn -s $MVN_SETTINGS -Dmaven.wagon.http.retryHandler.count=3 -Dretry
 
 . jenkins/version-def.sh
 
-# Set JDK 17 as the default for nightly builds across both:
-# scala2.12 and scala2.13 (with maven.compiler.source as 1.8)
-export JAVA_HOME=$(echo /usr/lib/jvm/java-1.17.0-*)
+# TODO: This JDK 21 branch is a pilot for pre-validating Spark 5.0+ only;
+# Spark 5.0+ is not currently planned for inclusion in distribution JARs.
+# Revisit JDK selection across shims if Spark 5.0+ is added to combined
+# distribution builds.
+if [[ " ${SPARK_SHIM_VERSIONS[*]} " =~ \ [5-9][0-9][0-9] ]]; then
+    export JAVA_HOME=$(echo /usr/lib/jvm/java-1.21.0-*)
+else
+    # Set JDK 17 as the default for nightly builds across both:
+    # scala2.12 and scala2.13 (with maven.compiler.source as 1.8)
+    export JAVA_HOME=$(echo /usr/lib/jvm/java-1.17.0-*)
+fi
 update-java-alternatives --set $JAVA_HOME
 $MVN -version
 

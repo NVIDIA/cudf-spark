@@ -29,6 +29,7 @@ import org.apache.hadoop.fs.Path
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Literal}
 import org.apache.spark.sql.execution.datasources.{FilePartition, InMemoryFileIndex}
 import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
@@ -158,6 +159,20 @@ class ScanSplitResizeSuite extends AnyFunSuite {
         ScanSplitHeuristic.instance.disable()
         registration.close()
       }
+    }
+  }
+
+  test("Spark's own file index ignores data filters on data columns, so they are not keyed") {
+    withScans() { (spark, out, _) =>
+      val index = newIndex(spark, out)
+      val noRow = EqualTo(AttributeReference("id", LongType)(), Literal(-1L))
+      assert(index.listFiles(Nil, Seq(noRow)).flatMap(_.files).size ==
+        index.listFiles(Nil, Nil).flatMap(_.files).size, "listFiles used a data filter")
+      val partition = Seq(EqualTo(AttributeReference("p", IntegerType)(), Literal(1)))
+      assert(PlanKey.fileIndexFilters(index, partition, Seq(noRow)) == partition)
+      val subclass = new InMemoryFileIndex(spark, Seq(out), Map.empty, None) {}
+      assert(PlanKey.fileIndexFilters(subclass, partition, Seq(noRow)) == partition :+ noRow,
+        "only Spark's own classes")
     }
   }
 

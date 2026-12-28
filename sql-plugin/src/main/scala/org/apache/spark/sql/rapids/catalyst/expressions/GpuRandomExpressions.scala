@@ -36,7 +36,8 @@ import org.apache.spark.util.random.rapids.RapidsXORShiftRandom
  * this trait.
  */
 trait GpuExpressionRetryable extends GpuExpression with Retryable {
-  private var checked = false
+  @transient private var checked = false
+  @transient private var noRetryContextDepth = 0
 
   def doColumnarEval(batch: ColumnarBatch): GpuColumnVector
   def doCheckpoint(): Unit
@@ -45,14 +46,14 @@ trait GpuExpressionRetryable extends GpuExpression with Retryable {
   def doContextCheck(): Boolean // For tests
 
   override final def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    if (doContextCheck && !checked) { // This is for tests
-      throw new IllegalStateException(
-        "The Retryable was called outside of a checkpoint-restore context")
-    }
     if (!checked && RetryStateTracker.isCurThreadRetrying) {
       // It is retrying the evaluation without checkpointing, which is not allowed.
       throw new IllegalStateException(
         "The Retryable should be retried only inside a checkpoint-restore context")
+    }
+    if (doContextCheck && !checked && noRetryContextDepth == 0) { // This is for tests
+      throw new IllegalStateException(
+        "The Retryable was called outside of a checkpoint-restore context")
     }
     doColumnarEval(batch)
   }
@@ -63,6 +64,41 @@ trait GpuExpressionRetryable extends GpuExpression with Retryable {
   }
 
   override final def restore(): Unit = doRestore()
+}
+
+object GpuExpressionRetryable {
+  /**
+   * Evaluate `block` on an intentionally non-retried path where some sub-expressions
+   * implement `GpuExpressionRetryable` (e.g., mixed with a non-retryable expression).
+   * Allows the test-only `doContextCheck` assertion to pass without calling `checkpoint()`,
+   * while preserving the runtime guard against retrying without a checkpoint.
+   */
+  def withNoRetryContext[T](retryables: Seq[Retryable])(block: => T): T = {
+    if (retryables.isEmpty) {
+      block
+    } else {
+      var hasCheckedExprRetryables = false
+      retryables.foreach {
+        case r: GpuExpressionRetryable if r.doContextCheck() =>
+          r.noRetryContextDepth += 1
+          hasCheckedExprRetryables = true
+        case _ =>
+      }
+      if (!hasCheckedExprRetryables) {
+        block
+      } else {
+        try {
+          block
+        } finally {
+          retryables.foreach {
+            case r: GpuExpressionRetryable if r.doContextCheck() =>
+              r.noRetryContextDepth -= 1
+            case _ =>
+          }
+        }
+      }
+    }
+  }
 }
 
 /** Generate a random column with i.i.d. uniformly distributed values in [0, 1). */

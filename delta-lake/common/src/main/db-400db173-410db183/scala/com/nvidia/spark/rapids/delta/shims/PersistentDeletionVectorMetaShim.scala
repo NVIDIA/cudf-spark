@@ -45,6 +45,13 @@ object PersistentDeletionVectorMetaShim {
     }
   }
 
+  /** Returns true if a DML command configured by `usePersistentDvs` writes persistent DVs. */
+  def writesPersistentDeletionVectors(
+      sqlConf: SQLConf,
+      snapshot: Snapshot,
+      usePersistentDvs: ConfigEntry[Boolean]): Boolean =
+    DeletionVectorUtils.deletionVectorsWritable(snapshot) && sqlConf.getConf(usePersistentDvs)
+
   /**
    * Tags the command for CPU fallback when the GPU cannot write persistent deletion vectors.
    *
@@ -60,8 +67,7 @@ object PersistentDeletionVectorMetaShim {
       snapshot: Snapshot,
       usePersistentDvs: ConfigEntry[Boolean],
       targetSchema: StructType): Boolean = {
-    val enabled = DeletionVectorUtils.deletionVectorsWritable(snapshot) &&
-      sqlConf.getConf(usePersistentDvs)
+    val enabled = writesPersistentDeletionVectors(sqlConf, snapshot, usePersistentDvs)
     if (enabled) {
       val rapidsConf = meta.conf
       if (!(sqlConf.getConf(DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX) &&

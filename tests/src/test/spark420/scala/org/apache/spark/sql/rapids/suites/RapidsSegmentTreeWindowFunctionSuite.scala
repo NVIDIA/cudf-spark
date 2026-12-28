@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"none"}
+{"spark":["420"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
@@ -23,10 +23,11 @@ import org.scalactic.source.Position
 import org.scalatest.Tag
 
 import org.apache.spark.sql.execution.window.SegmentTreeWindowFunctionSuite
-import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
+import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, SharedSuite, SuiteTestSettings}
 
 class RapidsSegmentTreeWindowFunctionSuite
-  extends SegmentTreeWindowFunctionSuite with RapidsSQLTestsTrait {
+    extends SegmentTreeWindowFunctionSuite with RapidsSQLTestsTrait with SharedSuite {
+  override protected def suiteSettings = RapidsSegmentTreeWindowFunctionSuite
 
   private def appendAllowedNonGpu(extra: String)(body: => Any): Any = {
     val key = "spark.rapids.sql.test.allowedNonGpu"
@@ -63,4 +64,14 @@ class RapidsSegmentTreeWindowFunctionSuite
       }
     }
   }
+}
+
+object RapidsSegmentTreeWindowFunctionSuite
+    extends SuiteTestSettings[RapidsSegmentTreeWindowFunctionSuite](strictGpuValidation = true) {
+  private val binaryMinMax = KNOWN_ISSUE("https://github.com/NVIDIA/cudf-spark/issues/6299 - " +
+    "Recovery: re-enable when GPU windows support BinaryType MIN/MAX; P2")
+  suite
+    .exclude("a -- BinaryType MIN/MAX cross-block merge", binaryMinMax)
+    .exclude("b -- BinaryType empty/NULL/single-zero distinction", binaryMinMax)
+    .exclude("c -- BinaryType unsigned lexicographic ordering", binaryMinMax)
 }

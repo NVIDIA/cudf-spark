@@ -119,14 +119,26 @@ if [[ -n ${TARGETS_JSON:-} ]]; then
   IFS=, read -r -a suites <<< "$suite_csv"
 fi
 
+case "$SCALA" in
+  2.12) unit_project=. ;;
+  2.13) unit_project=scala2.13 ;;
+  *) echo "::error::Unsupported Scala version: $SCALA"; exit 1 ;;
+esac
+
+# Avoid staging a prior shim's classifier-less reports (e.g. integration_tests) if a later shim aborts before mvn clean.
+clear_unclassified_reports() {
+  local mod dir
+  for mod in "$unit_project"/* "$unit_project"/*/*; do
+    [[ -d "$mod" && ! -L "$mod" && ! -L "${mod%/*}" && "$mod" != "./scala2.13" && "$mod" != "./scala2.13/"* ]] || continue
+    dir="$mod/target/surefire-reports"
+    if [[ -d "$dir" && ! -L "$dir" && ! -L "$mod/target" ]]; then
+      rm -rf -- "$dir"
+    fi
+  done
+}
+
 # Compile dependencies, then run the named ScalaTest suites in the tests module.
 run_selected_suites() {
-  local project
-  case "$SCALA" in
-    2.12) project=. ;;
-    2.13) project=scala2.13 ;;
-    *) echo "::error::Unsupported Scala version: $SCALA"; return 1 ;;
-  esac
   echo "Selected ScalaTest suites: $suite_csv"
   # Build the classified reactor dependencies first. Only the tests module has these suites.
   # Its serial ScalaTest plugin accepts exact names; parallelUnitTests uses prefix matching.
@@ -139,19 +151,26 @@ run_selected_suites() {
     set -- "$@" "-Dcuda.version=$CLASSIFIER"
     mvn "$@" -U -am clean install -DskipTests
     mvn "$@" test "-Dsuites=$suites" -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
-  ' bash "$suite_csv" -B -f "$project/pom.xml" -pl tests -Dbuildver="$SPARK_SHIM" \
+  ' bash "$suite_csv" -B -f "$unit_project/pom.xml" -pl tests -Dbuildver="$SPARK_SHIM" \
     -Drat.skip=true -Dmaven.scaladoc.skip -Dmaven.scalastyle.skip=true \
     -Dmaven.wagon.http.retryHandler.count=3
 }
 
-jq -er '.[] | [.shim, ."unit-group", (.locale // "")] | @tsv' <<< "${SHIMS:?}" > "$scratch/shims"
+jq -er '
+  if type == "array" and length > 0 then .[] else error("Expected nonempty shim list") end
+  | if type == "object" and (.shim | type == "string" and length > 0)
+       and (."unit-group" | type == "string" and length > 0)
+       and ((.locale // "") | type == "string")
+    then [.shim, ."unit-group", (.locale // "")] | @tsv
+    else error("Invalid shim entry") end' <<< "${SHIMS:?}" > "$scratch/shims"
 [[ -s "$scratch/shims" ]]
-while read -r SPARK_SHIM unit_group unit_locale; do
+while IFS=$'\t' read -r -u 3 SPARK_SHIM unit_group unit_locale; do
   case "$unit_group" in
     ut2) UNIT_TEST_MODE=package ;;
     ut1|scala213) UNIT_TEST_MODE=filecache ;;
     *) echo "::error::Unsupported unit group $unit_group"; exit 1 ;;
   esac
+  clear_unclassified_reports
   status=0
   evidence=0
   check=(python3 .github/workflows/gpu-ci/check-reports.py "$SCALA" "$SPARK_SHIM" "$unit_group")
@@ -174,4 +193,4 @@ while read -r SPARK_SHIM unit_group unit_locale; do
     if ((status)); then exit "$status"; fi
     exit "$evidence"
   fi
-done < "$scratch/shims"
+done 3< "$scratch/shims"

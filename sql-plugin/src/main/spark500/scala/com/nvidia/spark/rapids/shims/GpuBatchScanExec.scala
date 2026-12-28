@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["500"],"carryForward":"none"}
+{"spark":["500"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
@@ -34,12 +34,15 @@ import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.read._
+import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanExecBase,
   PushDownUtils}
 import org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics
 import org.apache.spark.sql.rapids.shims.RowLevelOperationTableShims
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
+// Spark 5 CPU batch scans can own a runtime-filter child. BatchScanExecMeta rejects those scans
+// until GPU execution supports that state, so the GPU implementation remains a leaf.
 case class GpuBatchScanExec(
     output: Seq[AttributeReference],
     @transient scan: GpuScan,
@@ -47,7 +50,7 @@ case class GpuBatchScanExec(
     ordering: Option[Seq[SortOrder]] = None,
     @transient table: Table,
     keyGroupedPartitioning: Option[Seq[Expression]] = None)
-    extends DataSourceV2ScanExecBase with GpuBatchScanExecMetrics {
+    extends LeafExecNode with DataSourceV2ScanExecBase with GpuBatchScanExecMetrics {
 
   // All expressions are filter expressions used on the CPU.
   override def gpuExpressions: Seq[Expression] = Nil

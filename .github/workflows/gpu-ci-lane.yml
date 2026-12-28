@@ -14,7 +14,6 @@ on:
       approval-run-id: {type: string, required: true}
       approval-run-attempt: {type: string, required: true}
       title-policy: {type: string, required: true}
-      worker-registered: {type: boolean, default: false}
 
 permissions: {}
 
@@ -23,7 +22,7 @@ jobs:
     name: Standalone
     if: >-
       github.repository == 'NVIDIA/cudf-spark' && github.event_name == 'push' && github.actor == 'copy-pr-bot[bot]' &&
-      !github.event.deleted && inputs.worker-registered && fromJSON(inputs.row).kind != 'databricks'
+      !github.event.deleted && (fromJSON(inputs.row).kind == 'unit' || fromJSON(inputs.row).kind == 'integration')
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions: {contents: read, actions: write}
@@ -39,19 +38,3 @@ jobs:
           runner-type: gpu-${{ fromJSON(inputs.row).arch }}
           queue-timeout-minutes: '15'
           execution-timeout-minutes: '240'
-
-  direct:
-    name: Direct
-    if: >-
-      github.repository == 'NVIDIA/cudf-spark' && github.event_name == 'push' && github.actor == 'copy-pr-bot[bot]' &&
-      !github.event.deleted && !inputs.worker-registered && fromJSON(inputs.row).kind != 'databricks'
-    permissions: {contents: read, actions: read, pull-requests: read}
-    uses: ./.github/workflows/gpu-ci-worker.yml
-    with:
-      source-ref: ${{ github.ref }}
-      source-sha: ${{ github.sha }}
-      workload: ${{ toJSON(inputs) }}
-      runner: >-
-        ${{ fromJSON(inputs.row).arch == 'arm64'
-            && '{"group":"nv-gpu-arm64-gb300-1gpu","labels":"linux-arm64-gpu-gb300-latest-1"}'
-            || '{"group":"nv-gpu-amd64-rtxpro6000-1gpu","labels":"linux-amd64-gpu-rtxpro6000-latest-1"}' }}
