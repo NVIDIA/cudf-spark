@@ -457,8 +457,12 @@ object GpuElementAtMeta {
               TypeEnum.STRING, TypeEnum.DECIMAL), "Unsupported as array index."),
           TypeSig.all)),
       (in, conf, p, r) => new BinaryExprMeta[ElementAt](in, conf, p, r) {
-        // extractListElement already returns null for out-of-bounds indices.
-        private val default = in.defaultValueOutOfBound.filter(_.value != null)
+        private val default = if (in.left.dataType.isInstanceOf[ArrayType] && !in.failOnError) {
+          // extractListElement already returns null for out-of-bounds indices.
+          in.defaultValueOutOfBound.filter(_.value != null)
+        } else {
+          None
+        }
 
         override def tagExprForGpu(): Unit = {
           // To distinguish the supported nested type between Array and Map
@@ -599,10 +603,10 @@ case class GpuElementAt(
       val outOfBounds = withResource(array.countElements()) { sizes =>
         withResource(absIndex) { index => sizes.lessThan(index) }
       }
-      withResource(outOfBounds) { mask =>
+      withResource(outOfBounds) { _ =>
         withResource(extract) { elements =>
           withResource(GpuScalar.from(default.value, default.dataType)) { value =>
-            mask.ifElse(value, elements)
+            outOfBounds.ifElse(value, elements)
           }
         }
       }

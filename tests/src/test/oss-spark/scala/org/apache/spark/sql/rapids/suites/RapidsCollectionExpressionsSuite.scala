@@ -23,7 +23,7 @@ import com.nvidia.spark.rapids.VersionUtils
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ArrayIntersect, CollectionExpressionsSuite,
-  ElementAt, Literal, MapFromEntries, Shuffle}
+  ElementAt, If, Literal, MapFromEntries, Shuffle}
 import org.apache.spark.sql.nvidia.DFUDFShims
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.utils.{RapidsTestsTrait, SharedSuite, SuiteTestSettings}
@@ -114,13 +114,30 @@ class RapidsCollectionExpressionsSuite
     ExecutionPlanCaptureCallback.assertContains(result, "GpuElementAt")
   }
 
-  testRapids("elementAt falls back for a default with a different decimal scale") {
+  testRapids("elementAt only falls back for a mismatched default when it can be used") {
     val df = _spark.range(1).selectExpr("array(CAST(id AS DECIMAL(10, 2))) AS a")
     val array = df.queryExecution.analyzed.output.head
     val default = Literal.create(BigDecimal("4.000"), DecimalType(11, 3))
     val lookup = ElementAt(array, Literal(2), Some(default), failOnError = false)
     val result = df.select(DFUDFShims.exprToColumn(lookup))
     ExecutionPlanCaptureCallback.assertDidFallBack(result, "ElementAt")
+
+    val strict = df.select(DFUDFShims.exprToColumn(lookup.copy(failOnError = true)))
+    ExecutionPlanCaptureCallback.assertContains(strict, "GpuElementAt")
+  }
+
+  testRapids("elementAt skips Int.MinValue in an unselected If branch") {
+    val schema = new StructType().add("a", ArrayType(IntegerType)).add("useLookup", BooleanType)
+    val rows = Seq(Row(Seq(1), false), Row(null, true))
+    val df = _spark.createDataFrame(_spark.sparkContext.parallelize(rows, 1), schema)
+    val Seq(array, useLookup) = df.queryExecution.analyzed.output
+    // Only the null array is selected. Evaluating the other row can throw on older Spark versions.
+    val lookup = ElementAt(array, Literal(Int.MinValue), Some(Literal(42)), failOnError = false)
+    val result = df.select(DFUDFShims.exprToColumn(If(useLookup, lookup, Literal(7))))
+    assert(result.collect().toSeq == Seq(Row(7), Row(null)))
+    ExecutionPlanCaptureCallback.assertContains(result, "GpuIf")
+    ExecutionPlanCaptureCallback.assertContains(result, "GpuElementAt")
+    ExecutionPlanCaptureCallback.assertNotContain(result, "GpuCpuBridgeExpression")
   }
 
   // GPU-specific test for "Array Intersect"
