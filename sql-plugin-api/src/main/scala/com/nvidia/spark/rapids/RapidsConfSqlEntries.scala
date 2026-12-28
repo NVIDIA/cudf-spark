@@ -332,6 +332,7 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       "Non-positive values disable caching. Up to 64 threads including pending cleanup " +
       "retain non-spillable device and pinned host allocations (4096 scalars by default). " +
       "Intervals, unsigned types, strings, binary and nested values bypass the cache.")
+    .startupOnly()
     .internal()
     .integerConf
     .createWithDefault(64)

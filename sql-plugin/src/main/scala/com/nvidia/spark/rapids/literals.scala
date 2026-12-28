@@ -47,7 +47,15 @@ import org.apache.spark.unsafe.types.UTF8String
 
 
 
-/** Even on legacy streams, cuDF scalar reads mutate a host bounce buffer (cudf#26404). */
+/**
+ * Per-thread LRU cache for fixed-width GPU scalars. Even on legacy streams, cuDF scalar reads
+ * mutate a host bounce buffer (cudf#26404).
+ *
+ * Lock order: `GpuScalarCache` monitor before any `Lru` monitor. Never acquire `GpuScalarCache`
+ * while holding an `Lru` monitor, and never nest two `Lru` monitors. Scalar allocation (`create`),
+ * CUDA device synchronization, and native `close` calls must remain outside `Lru` monitors, and
+ * scalar allocation must remain outside `GpuScalarCache` so RMM OOM retries can proceed.
+ */
 private[rapids] object GpuScalarCache extends Logging {
   private case class Key(device: Int, dataType: DataType, bits: Any)
   @volatile private var generation = 0L
