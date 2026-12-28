@@ -44,7 +44,7 @@ import org.apache.iceberg.shaded.org.apache.parquet.schema.{GroupType => ShadedG
   Types => ShadedTypes}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.LogicalTypeAnnotation.{ListLogicalTypeAnnotation, MapKeyValueTypeAnnotation, MapLogicalTypeAnnotation}
 import org.apache.iceberg.spark.SparkSchemaUtil
-import org.apache.iceberg.types.Type
+import org.apache.iceberg.types.{Type, Types}
 import org.apache.parquet.hadoop.metadata.BlockMetaData
 import org.apache.parquet.schema.MessageType
 
@@ -185,15 +185,29 @@ final class IcebergPartitionProjection private (
     val partitionIcebergSchema: Schema,
     val partitionSchema: StructType) {
 
+  private val partitionFields: Array[Types.NestedField] =
+    partitionIcebergSchema.columns().asScala.toArray
+
+  // Precompute fallback values (Iceberg v3 initial default or null) once per task. When a field
+  // is absent from both Parquet and constants (e.g. an older unpartitioned file after partition
+  // spec evolution), binding to the appended partition slot produces the right default directly.
+  private val fallbackValues: Array[Any] = partitionFields.map { field =>
+    if (ShimUtils.hasInitialDefault(field)) {
+      ShimUtils.initialDefaultToSpark(field)
+    } else {
+      null
+    }
+  }
+
   /**
    * Returns whether any fields are pushed into `partitionSchema`.
    *
    * @return `true` if no fields are pushed; `false` otherwise.
    */
-  def isEmpty: Boolean = partitionIcebergSchema.columns().isEmpty
+  def isEmpty: Boolean = partitionFields.isEmpty
 
   private def activeFieldIds(constants: JMap[Integer, _]): Set[Int] =
-    partitionIcebergSchema.columns().asScala.iterator
+    partitionFields.iterator
       .map(_.fieldId())
       .filter(constants.containsKey(_))
       .toSet
@@ -201,19 +215,32 @@ final class IcebergPartitionProjection private (
   /**
    * Builds the per-file `InternalRow` of partition values aligned with `partitionSchema`. Values
    * in `constants` are already in Spark's internal representation, and `GpuScalar.from` handles
-   * type-promotion widening when the base reader materializes the partition columns.
+   * type-promotion widening when the base reader materializes the partition columns. Fields absent
+   * from `constants` fall back to their Iceberg v3 initial default (if any) or `null`; explicit
+   * `null` entries in `constants` remain `null`.
    *
    * @param constants Per-file map from Iceberg field ID to Spark-internal constant value.
    * @return `InternalRow.empty` when `isEmpty` is `true`; otherwise a `GenericInternalRow`
-   *         containing each pushed field's constant value, or `null` when absent from `constants`.
+   *         containing each pushed field's constant value, or its initial default / `null` when
+   *         absent from `constants`.
    * @throws java.lang.NullPointerException if `constants` is `null` and this projection is
    *                                        non-empty.
    */
   def partitionValues(constants: JMap[Integer, _]): InternalRow = if (isEmpty) {
     InternalRow.empty
   } else {
-    new GenericInternalRow(
-      partitionIcebergSchema.columns().asScala.map(f => constants.get(f.fieldId()): Any).toArray)
+    val values = new Array[Any](partitionFields.length)
+    var i = 0
+    while (i < partitionFields.length) {
+      val fieldId = partitionFields(i).fieldId()
+      values(i) = if (constants.containsKey(fieldId)) {
+        constants.get(fieldId)
+      } else {
+        fallbackValues(i)
+      }
+      i += 1
+    }
+    new GenericInternalRow(values)
   }
 
   /**
@@ -265,8 +292,9 @@ object IcebergPartitionProjection {
    * Creates an [[IcebergPartitionProjection]] for all required top-level fields in
    * `expectedSchema` that can be supplied from Iceberg's per-file partition or metadata constants:
    *  - Top-level columns whose field ID is in `PartitionSpec.identitySourceIds()` of any spec in
-   *    `partitionSpecs` (files whose spec omits that field receive `null` in the partition slot
-   *    and resolve the column from Parquet).
+   *    `partitionSpecs` (files whose spec omits that field receive its Iceberg v3 initial default
+   *    or `null` in the partition slot; if the column is present in Parquet, Parquet takes
+   *    precedence).
    *  - `MetadataColumns.SPEC_ID` (`_spec_id`), which is constant per file.
    *  - `MetadataColumns.PARTITION_COLUMN_ID` (`_partition`) whenever its struct type is non-empty
    *    (Parquet cannot represent an empty struct). Iceberg's `SparkScanBuilder` always populates

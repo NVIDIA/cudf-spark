@@ -1941,11 +1941,12 @@ def _create_iceberg_identity_partition_evolution_table(format_version, spark_tmp
         spark.createDataFrame(rows, schema).coalesce(1).writeTo(table).append()
 
     def setup_iceberg_table(spark):
-        # Written before `c` exists, so these files read `c` as null.
+        # Written before `c` exists, so these files read `c` as null (or initial default in v3).
         for batch_id in range(2):
             append(spark, [(batch_id * 10 + i, f"pre-{batch_id}-{i}") for i in range(4)],
                    'a long, b string')
-        spark.sql(f"ALTER TABLE {table} ADD COLUMN c STRING")
+        default_clause = " DEFAULT 'init'" if format_version == 3 else ""
+        spark.sql(f"ALTER TABLE {table} ADD COLUMN c STRING{default_clause}")
         spark.sql(f"ALTER TABLE {table} ADD PARTITION FIELD c")
         # Identity-partitioned files supply `c`, including a null value, from partition values.
         for batch_id in range(2):

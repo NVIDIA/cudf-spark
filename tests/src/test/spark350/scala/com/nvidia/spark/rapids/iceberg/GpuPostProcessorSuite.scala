@@ -1946,19 +1946,41 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(p1.displayActionPlan() == "PassThrough")
     assert(p1.compatibleForCombining(p2) && p2.compatibleForCombining(p1))
 
-    // Same Parquet read schema as p1, but part_col is missing instead of a partition value.
+    // Same Parquet read schema as p1, with part_col absent from both Parquet and constants:
+    // partitionValues supplies the fallback (null or v3 initialDefault), so it binds via
+    // PassThrough and can combine with p1.
     val missing = processor(parquetSchema(withPart = false), unpartitioned)
-    assert(missing.displayActionPlan() ==
-      """ProcessStruct
-        |  data_col (input[0]):
-        |    PassThrough
-        |  part_col (generated):
-        |    FillNull(int)
-        |  _spec_id (input[2]):
-        |    PassThrough""".stripMargin)
-    assert(!p1.compatibleForCombining(missing) && !missing.compatibleForCombining(p1))
+    assert(missing.displayActionPlan() == "PassThrough")
+    assert(p1.compatibleForCombining(missing) && missing.compatibleForCombining(p1))
+    val missingPartValues = projection.partitionValues(unpartitioned)
+    assert(missingPartValues.isNullAt(0))
+    assert(missingPartValues.getInt(1) == 1)
 
-    // A physical part_col is decoded from Parquet and the null partition slot is dropped.
+    // When a pushed field has an Iceberg v3 initialDefault, partitionValues uses it when absent
+    // from constants while preserving explicit null partition values.
+    IcebergDefaultTestUtils.fieldWithDefaults(
+      id = 2,
+      name = "part_col",
+      icebergType = Types.IntegerType.get(),
+      required = false,
+      initialDefault = Some(Int.box(42))).foreach { partWithDefault =>
+      val defaultTable = new Schema(dataField, partWithDefault)
+      val defaultSpec = PartitionSpec.builderFor(defaultTable).identity("part_col").build()
+      val defaultExpected = new Schema(dataField, partWithDefault, MetadataColumns.SPEC_ID)
+      val defaultProj = IcebergPartitionProjection.create(
+        defaultExpected, Seq(defaultSpec, unpartSpec))
+      val fallbackRow = defaultProj.partitionValues(unpartitioned)
+      assert(fallbackRow.getInt(0) == 42)
+      assert(fallbackRow.getInt(1) == 1)
+      val nullPartRow = defaultProj.partitionValues(constants(2 -> null, specId -> 0))
+      assert(nullPartRow.isNullAt(0))
+      assert(nullPartRow.getInt(1) == 0)
+      val activeRow = defaultProj.partitionValues(day1)
+      assert(activeRow.getInt(0) == 2451545)
+      assert(activeRow.getInt(1) == 0)
+    }
+
+    // A physical part_col is decoded from Parquet and the trailing partition slot is dropped.
     val physical = processor(parquetSchema(withPart = true), unpartitioned)
     assert(physical.displayActionPlan() ==
       """ProcessStruct
@@ -1968,6 +1990,7 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
         |    PassThrough
         |  _spec_id (input[3]):
         |    PassThrough""".stripMargin)
+    assert(!p1.compatibleForCombining(physical) && !physical.compatibleForCombining(p1))
     val batchSchema = StructType(Array(
       StructField("data_col", LongType, true),
       StructField("part_col", IntegerType, true),
@@ -1987,8 +2010,8 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
       assert(hostInts(out, 2) == expectedSpec)
     }
 
-    // Even when Parquet alone matches expectedSchema (base action PassThrough), a trailing
-    // inactive partition slot must be dropped instead of passing through the wider batch.
+    // Even when Parquet alone matches expectedSchema, a trailing partition slot must be dropped
+    // instead of passing through the wider batch.
     val noMetaExpected = new Schema(dataField, partField)
     val noMetaProj = IcebergPartitionProjection.create(
       noMetaExpected, Seq(specWithPart, unpartSpec))
@@ -2017,18 +2040,6 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     withResource(dropSlotProc.process(dropSlotBatch)) { out =>
       assert(out.numCols() == 2)
       assert(hostInts(out, 1) == expectedDropPart)
-    }
-
-    // An active partition field must not also be present in the Parquet read schema.
-    val dupProc = new GpuParquetReaderPostProcessor(
-      physInfo,
-      day1,
-      noMetaExpected,
-      physShaded,
-      Map.empty,
-      noMetaProj.partitionIcebergSchema)
-    assertThrows[IllegalArgumentException] {
-      dupProc.displayActionPlan()
     }
 
     // `_partition` with reassigned child field IDs (as built by SparkScanBuilder) binds cleanly.

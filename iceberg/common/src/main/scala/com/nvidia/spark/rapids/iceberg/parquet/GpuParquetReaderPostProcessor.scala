@@ -454,21 +454,20 @@ private[iceberg] class BaseActionBuildingVisitor(
 ) extends SchemaWithPartnerVisitor[Type, ColumnAction] {
 
   // Top-level partition fields appended after the Parquet columns by the base Parquet reader.
-  // Only fields present in this file's idToConstant are active; inactive slots (after partition
-  // spec evolution) stay unbound so they resolve from Parquet or missing-field rules and their
-  // placeholder columns are dropped at the root struct.
+  // File schema takes precedence; when a top-level field is absent from the Parquet file schema
+  // (partner == null), the visitor falls back to partitionSchema and binds it as an input column.
   private val partitionFields: Seq[Types.NestedField] = partitionSchema.columns().asScala.toSeq
-  private val activePartitionFields: Map[Int, Types.NestedField] =
-    partitionFields.collect {
-      case field if idToConstant.containsKey(field.fieldId()) =>
-        require(field.`type`().isPrimitiveType || field.`type`().isStructType,
-          s"Unsupported partition field type ${field.`type`()} for ${field.name()} " +
-            s"(id=${field.fieldId()})")
-        (field.fieldId(), field)
+  private val partitionFieldById: Map[Int, Types.NestedField] =
+    partitionFields.map { field =>
+      require(field.`type`().isPrimitiveType || field.`type`().isStructType,
+        s"Unsupported partition field type ${field.`type`()} for ${field.name()} " +
+          s"(id=${field.fieldId()})")
+      (field.fieldId(), field)
     }.toMap
 
   // Track the current field, its partner type in the file schema (null when the
-  // field is missing from the file), and whether we are inside a constant struct.
+  // field is missing from the file), and whether we are inside a constant or
+  // appended-partition struct.
   // The partner is stored so that strict-ancestor "inside a missing container"
   // can be detected by descendants — see isInsideMissingContainer below.
   private val fieldStack = Stack.empty[(Types.NestedField, Type, Boolean)]
@@ -476,9 +475,9 @@ private[iceberg] class BaseActionBuildingVisitor(
     fieldStack.headOption.map(_._1).orNull
   private def isInsideConstantStruct: Boolean =
     fieldStack.headOption.exists(_._3)
-  private def activeTopLevelPartitionField: Option[Types.NestedField] =
+  private def topLevelPartitionField: Option[Types.NestedField] =
     if (fieldStack.size == 1) {
-      activePartitionFields.get(currentField.fieldId())
+      partitionFieldById.get(currentField.fieldId())
     } else {
       None
     }
@@ -504,14 +503,16 @@ private[iceberg] class BaseActionBuildingVisitor(
       fieldResults: JList[ColumnAction]): ColumnAction = {
     val sparkType = SparkSchemaUtil.convert(struct)
 
-    activeTopLevelPartitionField match {
-      case Some(partField) =>
-        val partSparkType = SparkSchemaUtil.convert(partField.`type`())
-        require(DataType.equalsStructurally(sparkType, partSparkType),
-          s"Partition struct field ${currentField.name()} (id=${currentField.fieldId()}) " +
-            s"type $partSparkType does not match expected type $sparkType")
-        return PassThrough
-      case None =>
+    if (partner == null) {
+      topLevelPartitionField match {
+        case Some(partField) =>
+          val partSparkType = SparkSchemaUtil.convert(partField.`type`())
+          require(DataType.equalsStructurally(sparkType, partSparkType),
+            s"Partition struct field ${currentField.name()} (id=${currentField.fieldId()}) " +
+              s"type $partSparkType does not match expected type $sparkType")
+          return PassThrough
+        case None =>
+      }
     }
 
     // Check if the entire struct is a constant (e.g., partition struct)
@@ -547,19 +548,17 @@ private[iceberg] class BaseActionBuildingVisitor(
 
     val (inputIdToIndex, inputColCount) = if (currentField == null && partitionFields.nonEmpty) {
       val partOffset = partnerFields.size
-      val activePartIndices = partitionFields.zipWithIndex.collect {
-        case (f, idx) if idToConstant.containsKey(f.fieldId()) =>
-          require(!partnerFieldIdToIndex.contains(f.fieldId()),
-            s"Active partition field ${f.name()} (id=${f.fieldId()}) must not also " +
-              "appear in the Parquet file read schema")
-          (f.fieldId(), partOffset + idx)
-      }
-      (partnerFieldIdToIndex ++ activePartIndices, partOffset + partitionFields.size)
+      val partFieldIdToIndex = partitionFields.zipWithIndex.map { case (f, idx) =>
+        (f.fieldId(), partOffset + idx)
+      }.toMap
+      // File schema takes precedence over appended partition columns when a field is present in
+      // Parquet (e.g. an unpartitioned file after partition spec evolution).
+      (partFieldIdToIndex ++ partnerFieldIdToIndex, partOffset + partitionFields.size)
     } else {
       (partnerFieldIdToIndex, partnerFields.size)
     }
 
-    // Map each expected field to its input index (if exists in partner/file or active partition)
+    // Map each expected field to its input index (if exists in partner/file or partition schema)
     val inputIndices = expectedFields.map { f =>
       inputIdToIndex.get(f.fieldId())
     }.toSeq
@@ -580,13 +579,12 @@ private[iceberg] class BaseActionBuildingVisitor(
   }
 
   override def beforeField(field: Types.NestedField, partner: Type): Unit = {
-    if (fieldStack.isEmpty && activePartitionFields.contains(field.fieldId())) {
-      require(partner == null,
-        s"Active partition field ${field.name()} (id=${field.fieldId()}) must not also " +
-          "appear in the Parquet file read schema")
-    }
+    val isPartitionStruct =
+      fieldStack.isEmpty && partner == null &&
+        field.`type`().isStructType && partitionFieldById.contains(field.fieldId())
     fieldStack.push((field, partner,
       isInsideConstantStruct ||
+        isPartitionStruct ||
         (field.`type`().isStructType && idToConstant.containsKey(field.fieldId()))))
   }
 
@@ -658,15 +656,18 @@ private[iceberg] class BaseActionBuildingVisitor(
       return InheritLastUpdatedSequenceNumber(fieldId)
     }
 
-    val activePartType = activeTopLevelPartitionField.map(_.`type`())
-    val effectivePartner = activePartType.getOrElse(partner)
+    val effectivePartner = if (partner != null) {
+      partner
+    } else {
+      topLevelPartitionField.map(_.`type`()).orNull
+    }
     if (effectivePartner != null) {
       // Partner exists (from Parquet file or appended partition column) - check for type promotion
       val fileSparkType = SparkSchemaUtil.convert(effectivePartner)
       if (DataType.equalsStructurally(expectedSparkType, fileSparkType)) {
         PassThrough
       } else {
-        require(activePartType.isEmpty || effectivePartner.isPrimitiveType,
+        require(partner != null || effectivePartner.isPrimitiveType,
           s"Non-primitive partition field ${currentField.name()} (id=$fieldId) " +
             s"type $fileSparkType does not match expected type $expectedSparkType")
         UpCast(fileSparkType, expectedSparkType)
@@ -882,9 +883,7 @@ class GpuParquetReaderPostProcessor(
     //
     // Only expected fields that are synthesized from constants for either file can affect the
     // combined output, so compatibility checks are limited to that subset. A combined batch is
-    // finalized by one of the processors, so both files must also build the same action tree:
-    // with the same Parquet read schema, a column supplied as a partition value in one file can
-    // be missing (null or default) in another.
+    // finalized by one of the processors, so both files must also build the same action tree.
     rootAction == other.rootAction &&
       (outputConstantFieldIdsForCombining ++ other.outputConstantFieldIdsForCombining)
         .forall(hasMatchingConstant(other, _))
