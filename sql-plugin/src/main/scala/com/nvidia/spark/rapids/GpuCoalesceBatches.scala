@@ -982,10 +982,36 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
     val batches = child.executeColumnar()
     val localCodecConfigs = codecConfigs
     if (outputSchema.isEmpty) {
-      batches.mapPartitions { iter =>
-        val numRows = iter.map(_.numRows).sum
-        val combinedCb = new ColumnarBatch(Array.empty, numRows)
-        Iterator.single(combinedCb)
+      goal match {
+        case _: RequireSingleBatchLike =>
+          batches.mapPartitions { iter =>
+            val numRows = iter.map { batch =>
+              withResource(batch)(_.numRows().toLong)
+            }.sum
+            require(numRows <= Int.MaxValue, s"Cannot coalesce $numRows rows into one batch")
+            Iterator.single(new ColumnarBatch(Array.empty, numRows.toInt))
+          }
+        case _ =>
+          batches.mapPartitions { iter =>
+            new Iterator[ColumnarBatch] {
+              private var remainingRows = 0L
+
+              override def hasNext: Boolean = remainingRows > 0 || iter.hasNext
+
+              override def next(): ColumnarBatch = {
+                if (!hasNext) {
+                  throw new NoSuchElementException("No more rows-only batches")
+                }
+                var numRows = remainingRows
+                while (numRows < Int.MaxValue && iter.hasNext) {
+                  numRows += withResource(iter.next())(_.numRows().toLong)
+                }
+                val outputRows = math.min(numRows, Int.MaxValue.toLong).toInt
+                remainingRows = numRows - outputRows
+                new ColumnarBatch(Array.empty, outputRows)
+              }
+            }
+          }
       }
     } else {
       goal match {

@@ -38,6 +38,7 @@ import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.TaskCompletionListener
 
 class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
@@ -146,6 +147,37 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     val sb = newSpillable()
     inject
     body(sb)
+  }
+
+  test("rows-only preprojection splits expanding literals and preserves row counts") {
+    val tier = GpuBindReferences.bindGpuReferencesTiered(
+      Seq(GpuAlias(GpuLiteral(UTF8String.fromString("abcdefghijklmnopqrstuvwxyz"), StringType),
+        "label")()),
+      Seq.empty, new SQLConf(), Map.empty)
+    val splitMetric = new LocalGpuMetric
+    val conf = new SQLConf()
+    conf.setConfString(RapidsConf.SPLIT_UNTIL_SIZE_OVERRIDE.key, "100")
+    SQLConf.withExistingConf(conf) {
+      Seq(0, 1, 11).foreach { rows =>
+        val iter = new PreProjectSplitIterator(
+          Iterator(new ColumnarBatch(Array.empty, rows)), tier, NoopMetric, splitMetric)
+        val sizes = iter.map(batch => withResource(batch) { cb =>
+          assert(cb.numCols() == 0)
+          cb.numRows()
+        }).toList
+        assert(sizes.sum == rows)
+        if (rows == 11) assert(sizes.size > 1)
+        else assert(sizes == Seq(rows))
+      }
+      assert(splitMetric.value > 0)
+      withResource(new ColumnarBatch(Array.empty, 100000000)) { cb =>
+        val iter = new PreProjectSplitIterator(
+          Iterator.empty, tier, NoopMetric, NoopMetric)
+        // Even with a large target, a string column cannot exceed cuDF's offset limit.
+        conf.setConfString(RapidsConf.SPLIT_UNTIL_SIZE_OVERRIDE.key, Long.MaxValue.toString)
+        assert(iter.calcNumSplits(cb) >= 2)
+      }
+    }
   }
 
   test("split-retry produces same output as a single-batch projection") {

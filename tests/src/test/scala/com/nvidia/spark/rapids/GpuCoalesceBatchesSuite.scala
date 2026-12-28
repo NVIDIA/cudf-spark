@@ -39,8 +39,10 @@ import org.apache.arrow.vector.types.{DateUnit, FloatingPointPrecision, TimeUnit
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType}
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.catalyst.expressions.ExprId
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Attribute, ExprId}
+import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.columnar.{DefaultCachedBatchSerializer, InMemoryRelation,
   InMemoryTableScanExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
@@ -53,6 +55,48 @@ import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch}
 
 class GpuCoalesceBatchesSuite extends SparkQueryCompareTestSuite {
   val rapidsConf = new RapidsConf(Map.empty[String, String])
+
+  private case class RowsOnlyInput(rdd: RDD[ColumnarBatch]) extends LeafExecNode {
+    override def output: Seq[Attribute] = Seq.empty
+    override def supportsColumnar: Boolean = true
+    override protected def doExecute(): RDD[InternalRow] =
+      throw new UnsupportedOperationException("RowsOnlyInput only supports columnar")
+    override protected def doExecuteColumnar(): RDD[ColumnarBatch] = rdd
+  }
+
+  test("rows-only coalesce combines counts up to the row limit") {
+    withGpuSparkSession { spark =>
+      val cases = Seq(
+        (Seq(Int.MaxValue, 1), Seq(Int.MaxValue, 1)),
+        (Seq(Int.MaxValue - 2, 5), Seq(Int.MaxValue, 3)),
+        (Seq(Int.MaxValue - 1, Int.MaxValue - 1, 5), Seq(Int.MaxValue, Int.MaxValue, 3)),
+        (Seq(Int.MaxValue, Int.MaxValue), Seq(Int.MaxValue, Int.MaxValue)),
+        (Seq(3, 4), Seq(7)),
+        (Seq(0, 0), Seq(0)),
+        (Seq.empty[Int], Seq.empty[Int]))
+      for {
+        goal <- Seq(TargetSize(1024), RequireSingleBatch)
+        (counts, boundedCounts) <- cases
+      } {
+        val input = spark.sparkContext.parallelize(counts, 1).map { rows =>
+          new ColumnarBatch(Array.empty, rows)
+        }
+        val coalesce = GpuCoalesceBatches(RowsOnlyInput(input), goal)
+        val rdd = coalesce.doExecuteColumnar()
+        val context = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
+        def batches = rdd.compute(rdd.partitions.head, context)
+        if (goal == RequireSingleBatch && counts.map(_.toLong).sum > Int.MaxValue) {
+          val error = intercept[IllegalArgumentException](batches.toList)
+          assert(error.getMessage.contains("Cannot coalesce"))
+        } else {
+          val actual = batches.map(batch => withResource(batch)(_.numRows())).toList
+          val expected = if (goal == RequireSingleBatch) Seq(counts.sum) else boundedCounts
+          assert(actual == expected)
+          assert(actual.map(_.toLong).sum == counts.map(_.toLong).sum)
+        }
+      }
+    }
+  }
 
   test("coalesce preserves child output ordering") {
     withGpuSparkSession { spark =>

@@ -757,16 +757,19 @@ class JoinGathererSameTable(
 
   private def isFullBatchGather(n: Int): Boolean = gatheredUpTo == 0 && n == totalRows
 
-  private lazy val dropMask = columns.map { indices =>
-    val mask = Array.fill(data.numCols)(true)
-    indices.foreach(i => mask(i) = false)
-    mask
-  }
-
   private def sliceForGather(n: Int): ColumnarBatch = {
     val cb = data.getBatch
     if (isFullBatchGather(n)) {
-      dropMask.map(GpuColumnVector.dropColumns(cb, _)).getOrElse(GpuColumnVector.incRefCounts(cb))
+      columns match {
+        case Some(indices) =>
+          // A subset no longer describes the original contiguous buffer's packed table.
+          val kept: Array[vectorized.ColumnVector] = indices.toArray.safeMap { i =>
+            val column = cb.column(i).asInstanceOf[GpuColumnVector]
+            GpuColumnVector.from(column.getBase.incRefCount(), column.dataType())
+          }
+          new ColumnarBatch(kept, n)
+        case None => GpuColumnVector.incRefCounts(cb)
+      }
     } else {
       val splitStart = gatheredUpTo.toInt
       val splitEnd = splitStart + n

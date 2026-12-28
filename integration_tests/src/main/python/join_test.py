@@ -24,10 +24,11 @@ from conftest import is_dataproc_runtime, is_dataproc_serverless_runtime, is_emr
 from data_gen import *
 from marks import (allow_non_gpu, disable_ansi_mode, ignore_order, incompat, shuffle_test,
                    validate_execs_in_gpu_plan)
-from spark_session import (with_cpu_session, is_databricks_runtime, is_spark_400_or_later,
+from spark_session import (_get_plugin_conf, with_cpu_session, is_databricks_runtime, is_spark_400_or_later,
                            is_before_spark_340, is_spark_411_or_later, is_spark_420_or_later,
                            is_spark_421_or_later, spark_version)
 from src.main.python.spark_session import with_gpu_session
+from spark_init_internal import get_spark_i_know_what_i_am_doing
 
 # mark this test as ci_1 for mvn verify sanity check in pre-merge CI
 pytestmark = [pytest.mark.nightly_resource_consuming_test, pytest.mark.premerge_ci_1]
@@ -2352,10 +2353,11 @@ def test_join_degenerate_outer(join_type):
 
 
 @ignore_order(local=True)
+# Only rows-only and payload broadcast cases need the extra driverless/shuffle lane.
 @pytest.mark.parametrize('join_type,strategy,projection,enabled,expected_output', [
-    ('inner', 'broadcast', 'count(*)', True, []),
+    pytest.param('inner', 'broadcast', 'count(*)', True, [], marks=shuffle_test),
     ('inner', 'broadcast', 'count(*)', False, ['l_key', 'r_key']),
-    ('inner', 'broadcast', 'l_value', True, ['l_value']),
+    pytest.param('inner', 'broadcast', 'l_value', True, ['l_value'], marks=shuffle_test),
     ('left_outer', 'broadcast', 'sum(r_value)', True, ['r_value']),
     ('right_outer', 'shuffle', 'sum(l_value)', True, ['l_value']),
     ('full_outer', 'shuffle', 'sum(r_value)', True, ['r_value']),
@@ -2371,6 +2373,7 @@ def test_hash_join_output_gather_pruning(
         'spark.sql.adaptive.enabled': aqe,
         'spark.sql.autoBroadcastJoinThreshold': '-1',
         'spark.cudf.sql.join.optimizeColumnGather': str(enabled).lower(),
+        'spark.rapids.sql.driverlessBroadcast.enabled': 'true',
     }
 
     def do_join(spark):
@@ -2403,6 +2406,12 @@ def test_hash_join_output_gather_pruning(
                  if node.getClass().getSimpleName().startswith('Gpu')
                  and node.getClass().getSimpleName().endswith('HashJoinExec')]
         assert len(joins) == 1, str(gpu_plan)
+        if strategy == 'broadcast' and not is_databricks_runtime():
+            startup = get_spark_i_know_what_i_am_doing().sparkContext.getConf()
+            if startup.get('spark.shuffle.manager', '').endswith('RapidsShuffleManager') and \
+                    _get_plugin_conf(startup, 'spark.cudf.shuffle.mode', 'MULTITHREADED').upper() == 'UCX':
+                assert joins[0].getClass().getSimpleName() == \
+                    'GpuDriverlessBroadcastHashJoinExec', str(gpu_plan)
         output = joins[0].output()
         assert [output.apply(i).name() for i in range(output.size())] == expected_output, str(gpu_plan)
 
@@ -2500,6 +2509,109 @@ def test_hash_join_output_gather_pruning_edges(
 
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         do_join, conf=conf, require_non_empty=True, gpu_plan_assertion=check_join_output)
+
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('strategy,scenario', [
+    ('broadcast', 'filter-count'),
+    ('shuffle', 'literal-distinct'),
+])
+def test_hash_join_pruned_rows_only_consumers(strategy, scenario, spark_tmp_path):
+    conf = {
+        'spark.sql.adaptive.enabled': 'false',
+        'spark.sql.autoBroadcastJoinThreshold': '-1',
+        'spark.sql.shuffle.partitions': '1',
+        'spark.cudf.sql.join.optimizeColumnGather': 'true',
+        'spark.rapids.sql.metrics.level': 'DEBUG',
+        'spark.rapids.sql.test.overrides.splitUntilSize': '1024',
+    }
+
+    def query(spark):
+        left = gen_df(spark, [('l_key', RepeatSeqGen(list(range(8)),
+                      data_type=LongType()))], length=256, num_slices=1)
+        right = gen_df(spark, [('r_key', RepeatSeqGen(list(range(8)),
+                       data_type=LongType()))], length=32, num_slices=1)
+        left.write.mode('overwrite').parquet(spark_tmp_path + '/left')
+        right.write.mode('overwrite').parquet(spark_tmp_path + '/right')
+        left = spark.read.parquet(spark_tmp_path + '/left')
+        right = spark.read.parquet(spark_tmp_path + '/right')
+        if strategy == 'broadcast':
+            right = broadcast(right)
+        else:
+            left = left.hint('shuffle_hash')
+        joined = left.join(right, left.l_key == right.r_key)
+        if scenario == 'filter-count':
+            # Keep a nondeterministic filter above the join without depending on RNG parity.
+            return joined.filter('rand(7) < 2').selectExpr('count(*)')
+        return joined.selectExpr("'abcdefghijklmnopqrstuvwxyz' AS label").distinct()
+
+    def check_output(_, plan):
+        nodes = collect_plan_nodes(plan, include_wrapped=True)
+        joins = [n for n in nodes if n.getClass().getSimpleName().startswith('Gpu')
+                 and n.getClass().getSimpleName().endswith('HashJoinExec')]
+        assert len(joins) == 1, str(plan)
+        assert joins[0].output().size() == 0, str(plan)
+        if scenario == 'filter-count':
+            assert any(n.getClass().getSimpleName() == 'GpuFilterExec' for n in nodes), str(plan)
+        else:
+            splits = [n.metrics().apply('NUM_PRE_SPLITS').value() for n in nodes
+                      if n.metrics().contains('NUM_PRE_SPLITS')]
+            assert sum(splits) > 0, str(plan)
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=conf, require_non_empty=True, gpu_plan_assertion=check_output)
+
+
+@ignore_order(local=True)
+@pytest.mark.parametrize('join_type', ['left_outer', 'right_outer'])
+def test_hash_join_pruning_sized_outer_build_reversal(join_type, spark_tmp_path):
+    target_size = 1024
+    conf = {
+        'spark.sql.adaptive.enabled': 'false',
+        'spark.sql.autoBroadcastJoinThreshold': '-1',
+        'spark.sql.shuffle.partitions': '1',
+        'spark.rapids.sql.batchSizeBytes': str(target_size),
+        'spark.rapids.sql.join.useShuffledAsymmetricHashJoin': 'true',
+        'spark.rapids.sql.metrics.level': 'DEBUG',
+    }
+
+    def query(spark):
+        small = gen_df(spark, [
+            ('small_key', RepeatSeqGen([0, 1, 2, 3, 99], data_type=LongType())),
+            ('small_value', RepeatSeqGen([11, 22, 33, 44, 55], data_type=LongType())),
+        ], length=5, num_slices=1)
+        large = gen_df(spark, [
+            ('large_key', RepeatSeqGen(list(range(8)), data_type=LongType())),
+            ('large_value', RepeatSeqGen(list(range(100, 116)), data_type=LongType())),
+        ], length=5000, num_slices=1)
+        small.write.mode('overwrite').parquet(spark_tmp_path + '/small')
+        large.write.mode('overwrite').parquet(spark_tmp_path + '/large')
+        small = spark.read.parquet(spark_tmp_path + '/small')
+        large = spark.read.parquet(spark_tmp_path + '/large')
+        if join_type == 'left_outer':
+            joined = small.join(large.hint('shuffle_hash'),
+                                small.small_key == large.large_key, join_type)
+        else:
+            joined = large.hint('shuffle_hash').join(small,
+                                small.small_key == large.large_key, join_type)
+        return joined.select('small_value', 'large_value')
+
+    def check_reversal(_, plan):
+        joins = [n for n in collect_plan_nodes(plan, include_wrapped=True)
+                 if n.getClass().getSimpleName() == 'GpuShuffledAsymmetricHashJoinExec']
+        assert len(joins) == 1, str(plan)
+        join = joins[0]
+        output = join.output()
+        expected = (['small_value', 'large_value'] if join_type == 'left_outer'
+                    else ['large_value', 'small_value'])
+        assert [output.apply(i).name() for i in range(output.size())] == expected, str(plan)
+        # The natural build input has 5000 rows and cannot fit. A single partition and
+        # a sub-target build size establish that execution flipped to the five-row side.
+        build_bytes = join.metrics().apply('buildDataSize').value()
+        assert 0 < build_bytes <= target_size, str(plan)
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        query, conf=conf, require_non_empty=True, gpu_plan_assertion=check_reversal)
 
 
 # Struct keys with different field names should fall back to CPU

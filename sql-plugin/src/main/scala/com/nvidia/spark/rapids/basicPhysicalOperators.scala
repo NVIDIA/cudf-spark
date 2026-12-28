@@ -479,10 +479,19 @@ abstract class AbstractProjectSplitIterator(iter: Iterator[ColumnarBatch],
         }
         if (numSplits <= 1) {
           cb
+        } else if (cb.numCols() == 0) {
+          // Rows-only batches have no cuDF table to slice, but their projection can still expand.
+          withResource(cb) { _ =>
+            val rows = cb.numRows()
+            val rowsPerSplit = math.ceil(rows.toDouble / numSplits).toInt
+            val splitStarts = rowsPerSplit until rows by rowsPerSplit
+            numSplitsMetric += splitStarts.size
+            splitStarts.foreach { start =>
+              pending.enqueue(new JustRowsColumnarBatch(math.min(rowsPerSplit, rows - start)))
+            }
+            new ColumnarBatch(Array.empty, rowsPerSplit)
+          }
         } else {
-          // this should never happen but it is here just in case
-          require(cb.numCols() > 0,
-            "About to perform cuDF table operations with a rows-only batch.")
           numSplitsMetric += numSplits - 1
           val sb = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
           val schema = sb.dataTypes
@@ -873,23 +882,16 @@ class PreProjectSplitIterator(
    * calcNumSplit will return the number of splits that we need for the input, in the case
    * that we can detect that a projection using `boundExprs` would expand the output above
    * `GpuDeviceManager.getSplitUntilSize`.
-   *
-   * @note In the corner case that `cb` is rows-only (no columns), this function returns 0 and the
-   * caller must be prepared to handle that case.
    */
   override def calcNumSplits(cb: ColumnarBatch): Int = {
-    if (cb.numCols() == 0) {
-      0 // rows-only batches should not be split
-    } else {
-      val sizeEstimator = new PreSplitOutSizeEstimator(cb, boundExprs)
-      // If the minimum size is too large we will split before doing the project, to help avoid
-      // extreme cases where the output size is so large that we cannot split it afterwards.
-      val splitsForOut = math.max(1, ceilDiv(sizeEstimator.calcMinOutputSize(), splitUntilSize))
-      // Need to consider individual column size limit. If a cudf column has an
-      // offset buffer, its size should be <= Int.MaxValue (~2G). See
-      // https://github.com/NVIDIA/spark-rapids/issues/14099
-      math.max(splitsForOut, ceilDiv(sizeEstimator.getMaxOffsetColumnSize, Int.MaxValue)).toInt
-    }
+    val sizeEstimator = new PreSplitOutSizeEstimator(cb, boundExprs)
+    // If the minimum size is too large we will split before doing the project, to help avoid
+    // extreme cases where the output size is so large that we cannot split it afterwards.
+    val splitsForOut = math.max(1, ceilDiv(sizeEstimator.calcMinOutputSize(), splitUntilSize))
+    // Need to consider individual column size limit. If a cudf column has an
+    // offset buffer, its size should be <= Int.MaxValue (~2G). See
+    // https://github.com/NVIDIA/spark-rapids/issues/14099
+    math.max(splitsForOut, ceilDiv(sizeEstimator.getMaxOffsetColumnSize, Int.MaxValue)).toInt
   }
 }
 
