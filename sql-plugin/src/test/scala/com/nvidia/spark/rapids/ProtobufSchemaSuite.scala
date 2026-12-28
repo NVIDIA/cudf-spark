@@ -365,18 +365,44 @@ class ProtobufSchemaSuite extends AnyFunSuite {
     assert(flat.left.toOption.exists(_.contains("Enum aliases are not supported")))
   }
 
-  test("validator preserves raw and empty bytes defaults in the JNI payload") {
+  test("validator distinguishes raw, empty and absent bytes defaults in the JNI payload") {
     val field = StructField("payload", BinaryType)
-    for (bytes <- Seq(Array[Byte](0, 0x80.toByte, 0xff.toByte), Array.empty[Byte])) {
+    val raw = Array[Byte](0, 0x80.toByte, 0xff.toByte)
+    for (bytes <- Seq(Some(raw), Some(Array.empty[Byte]), None)) {
       val info = ProtobufSchemaExtractor.extractFieldInfo(field,
         FakeFieldDescriptor("payload", 1, "BYTES",
-          defaultValue = Some(ProtobufDefaultValue.BinaryValue(bytes))),
+          defaultValue = bytes.map(ProtobufDefaultValue.BinaryValue(_))),
         enumsAsInts = false).fold(fail(_), identity)
       val flat = ProtobufSchemaValidator.toFlattenedFieldDescriptor(
         "payload", field, info, -1, 0, DType.LIST.getTypeId.getNativeId, isOutput = true)
         .fold(fail(_), identity)
-      assert(flat.hasDefaultValue)
-      assert(flat.defaultString.sameElements(bytes))
+      assert(flat.hasDefaultValue == bytes.isDefined)
+      bytes match {
+        case Some(value) => assert(flat.defaultString.sameElements(value))
+        case None => assert(flat.defaultString == null)
+      }
+      assert(ProtobufSchemaValidator.toFlattenedSchemaArrays(
+        Array(flat)).toJniDescriptor.numFields() == 1)
+    }
+  }
+
+  test("validator checks unread bytes and string defaults without retaining their payloads") {
+    for ((sparkType, protoType, dtype, default) <- Seq(
+      (BinaryType, "BYTES", DType.LIST, ProtobufDefaultValue.BinaryValue(Array[Byte](1))),
+      (StringType, "STRING", DType.STRING, ProtobufDefaultValue.StringValue("abc")))) {
+      val field = StructField("payload", sparkType)
+      val info = ProtobufSchemaExtractor.extractFieldInfo(field,
+        FakeFieldDescriptor("payload", 1, protoType, defaultValue = Some(default)),
+        enumsAsInts = false).fold(fail(_), identity)
+      def flatten(fieldInfo: ProtobufFieldInfo) =
+        ProtobufSchemaValidator.toFlattenedFieldDescriptor(
+          "payload", field, fieldInfo, -1, 0, dtype.getTypeId.getNativeId, isOutput = false)
+
+      val flat = flatten(info).fold(fail(_), identity)
+      assert(!flat.hasDefaultValue)
+      assert(flat.defaultString == null)
+      assert(flatten(info.copy(defaultValue = Some(ProtobufDefaultValue.IntValue(1L))))
+        .left.toOption.exists(_.contains("Incompatible default value")))
     }
   }
 

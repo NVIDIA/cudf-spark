@@ -123,6 +123,14 @@ def _decode(from_protobuf_fn, desc, message, options=None):
         from_protobuf_fn, f.col("bin"), f"test.{message}", desc_path, desc_bytes, options)
 
 
+def _one_partition_df(spark, rows):
+    """Build the rows in a single partition, so the decoder sees them in one batch.
+    `coalesce(1)` is not enough: it merges partitions after the rows are already columnar,
+    which leaves the existing batches separate."""
+    return spark.createDataFrame(spark.sparkContext.parallelize(rows, 1),
+                                 schema="idx int, bin binary")
+
+
 def _get_field_by_path(expr, path):
     current = expr
     for name in path:
@@ -806,11 +814,13 @@ def _build_bytes_default_descriptor_set_bytes(spark):
         _msg("BytesChild", fields),
         _msg("BytesDefault", fields + [
             _field("child", 6, "MESSAGE", type_name=".test.BytesChild"),
+            _field("items", 7, "MESSAGE", label="repeated", type_name=".test.BytesChild"),
         ]),
     ])
 
 
-@pytest.mark.parametrize("paths", [None, ["id", "child.id"]], ids=["all", "unread_bytes"])
+@pytest.mark.parametrize("paths", [None, ["id", "child.id", "items.id"]],
+                         ids=["all", "unread_bytes"])
 @ignore_order(local=True)
 def test_from_protobuf_bytes_defaults(local_tmp_path, from_protobuf_fn, paths):
     desc = _setup_protobuf_desc(
@@ -821,22 +831,59 @@ def test_from_protobuf_bytes_defaults(local_tmp_path, from_protobuf_fn, paths):
                _encode_length_delimited_field(4, b"") +
                _encode_varint_field(5, 7))
     empty_child = _encode_length_delimited_field(6, b"")
+    empty_item = _encode_length_delimited_field(7, b"")
+    items = empty_item + _encode_length_delimited_field(7, present) + empty_item
+    first = _encode_length_delimited_field(1, b"first")
     rows = [
-        (0, b""),
-        (1, empty_child),
-        (2, present + _encode_length_delimited_field(6, present)),
+        (0, b""),  # Root defaults, absent child and empty array.
+        (1, empty_child),  # Present child with defaults.
+        (2, present + _encode_length_delimited_field(6, present) + items),  # Mixed item defaults.
+        # An empty child fragment must not reset an earlier value during merge.
         (3, _encode_varint_field(5, 8) + _encode_length_delimited_field(
-            6, _encode_varint_field(5, 9)) + empty_child),
-        (4, None),
+            6, first + _encode_varint_field(5, 9)) + empty_child),
+        (4, first + _encode_length_delimited_field(1, b"")),  # Last scalar wins, even if empty.
+        (5, None),  # Null input stays null even with defaults.
     ]
 
     def run_on_spark(spark):
         decoded = _decode(from_protobuf_fn, desc, "BytesDefault")
         return _one_partition_df(spark, rows).select("idx", *_select_paths(decoded, paths))
 
+    if paths is None:
+        cpu_rows = {row["idx"]: row["decoded"] for row in
+                    with_cpu_session(lambda spark: run_on_spark(spark).collect())}
+        assert cpu_rows[0]["ascii"] == b"abc" and cpu_rows[0]["raw"] == b"\x00\x80\xff"
+        assert cpu_rows[0]["empty"] == b"" and cpu_rows[0]["plain"] is None
+        assert cpu_rows[0]["child"] is None and cpu_rows[0]["items"] == []
+        assert cpu_rows[1]["child"]["ascii"] == b"abc"
+        assert cpu_rows[2]["ascii"] == b""
+        assert [item["ascii"] for item in cpu_rows[2]["items"]] == [b"abc", b"", b"abc"]
+        assert cpu_rows[3]["child"]["ascii"] == b"first"
+        assert cpu_rows[4]["ascii"] == b""
+        assert cpu_rows[5] is None
     assert_gpu_and_cpu_are_equal_collect(run_on_spark)
     if paths is not None:
-        _assert_gpu_output_paths(run_on_spark, [["id", "child", "child.id"]])
+        _assert_gpu_output_paths(run_on_spark, [["id", "child", "child.id", "items", "items.id"]])
+
+
+@pytest.mark.parametrize("payloads", [
+    pytest.param([], id="empty"),
+    pytest.param([None, None], id="all_null"),
+    pytest.param([b"", _encode_length_delimited_field(1, b"value")], id="absent_child"),
+    pytest.param([b"", _encode_length_delimited_field(2, b"bad")[:-1],
+                  _encode_length_delimited_field(6, b"")], id="malformed"),
+])
+@ignore_order(local=True)
+def test_from_protobuf_bytes_defaults_batch(local_tmp_path, from_protobuf_fn, payloads):
+    desc = _setup_protobuf_desc(
+        local_tmp_path, "bytes_default.desc", _build_bytes_default_descriptor_set_bytes)
+
+    def run_on_spark(spark):
+        df = _one_partition_df(spark, list(enumerate(payloads)))
+        decoded = _decode(from_protobuf_fn, desc, "BytesDefault", {"mode": "PERMISSIVE"})
+        return df.select("idx", decoded.alias("decoded"))
+
+    assert_gpu_and_cpu_are_equal_collect(run_on_spark)
 
 
 def _build_wire_variants_descriptor_set_bytes(spark):
@@ -1148,14 +1195,6 @@ def _build_repeated_nested_empty_message_descriptor_set_bytes(spark):
             _field("child", 2, "MESSAGE", label="repeated", type_name=".test.Child"),
         ]),
     ])
-
-
-def _one_partition_df(spark, rows):
-    """Build the rows in a single partition, so the decoder sees them in one batch.
-    `coalesce(1)` is not enough: it merges partitions after the rows are already columnar,
-    which leaves the existing batches separate."""
-    return spark.createDataFrame(spark.sparkContext.parallelize(rows, 1),
-                                 schema="idx int, bin binary")
 
 
 def _empty_label(label):

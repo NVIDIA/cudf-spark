@@ -25,7 +25,8 @@ object ProtobufSchemaValidator {
       defaultInt: Long,
       defaultFloat: Double,
       defaultBool: Boolean,
-      defaultString: Array[Byte])
+      defaultString: Array[Byte],
+      hasDefaultValue: Boolean)
 
   /**
    * Converts supported field metadata and explicit defaults to JNI payloads, or Left on rejection.
@@ -43,7 +44,7 @@ object ProtobufSchemaValidator {
       ProtobufSchemaExtractor
         .getWireType(fieldInfo.protoTypeName, fieldInfo.encoding)
         .flatMap { wireType =>
-          encodeDefaultValue(path, field.dataType, fieldInfo).map { defaults =>
+          encodeDefaultValue(path, field.dataType, fieldInfo, isOutput).map { defaults =>
             val enumValidValues = fieldInfo.enumMetadata.map(_.validValues).orNull
             val enumNames =
               if (fieldInfo.encoding == ENC_ENUM_STRING) {
@@ -61,7 +62,7 @@ object ProtobufSchemaValidator {
               encoding = fieldInfo.encoding,
               isRepeated = fieldInfo.isRepeated,
               isRequired = fieldInfo.isRequired,
-              hasDefaultValue = fieldInfo.hasDefaultValue,
+              hasDefaultValue = defaults.hasDefaultValue,
               isOutput = isOutput,
               defaultInt = defaults.defaultInt,
               defaultFloat = defaults.defaultFloat,
@@ -164,8 +165,14 @@ object ProtobufSchemaValidator {
   private def encodeDefaultValue(
       path: String,
       dataType: DataType,
-      fieldInfo: ProtobufFieldInfo): Either[String, JniDefaultValues] = {
-    val empty = JniDefaultValues(0L, 0.0, defaultBool = false, null)
+      fieldInfo: ProtobufFieldInfo,
+      isOutput: Boolean): Either[String, JniDefaultValues] = {
+    val empty = JniDefaultValues(0L, 0.0, defaultBool = false, null, fieldInfo.hasDefaultValue)
+
+    // defaultString also carries raw BYTES. hasDefaultValue distinguishes empty bytes from null.
+    def encodeBytes(bytes: => Array[Byte]): JniDefaultValues =
+      if (isOutput) empty.copy(defaultString = bytes) else empty.copy(hasDefaultValue = false)
+
     fieldInfo.defaultValue match {
       case None => Right(empty)
       case Some(defaultValue) =>
@@ -188,9 +195,9 @@ object ProtobufSchemaValidator {
           case (DoubleType, ProtobufDefaultValue.DoubleValue(value)) =>
             Right(empty.copy(defaultFloat = value))
           case (StringType, ProtobufDefaultValue.StringValue(value)) =>
-            Right(empty.copy(defaultString = value.getBytes("UTF-8")))
-          case (BinaryType, ProtobufDefaultValue.BinaryValue(bytes)) =>
-            Right(empty.copy(defaultString = bytes))
+            Right(encodeBytes(value.getBytes("UTF-8")))
+          case (BinaryType, bytes: ProtobufDefaultValue.BinaryValue) =>
+            Right(encodeBytes(bytes.value))
           case (StringType, ProtobufDefaultValue.EnumValue(number, name)) =>
             Right(empty.copy(
               defaultInt = number.toLong,
