@@ -25,6 +25,7 @@ import com.nvidia.spark.rapids.window._
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionRetryable
 import org.apache.spark.sql.rapids.execution.python.GpuWindowInPandasExecBase
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -56,10 +57,16 @@ case class GpuWindowInPandasExec(
   override def output: Seq[Attribute] = projectList
     .map(_.asInstanceOf[NamedExpression].toAttribute)
 
+  override protected def initializeResultExpressions(partIndex: Int): Unit = {
+    GpuNondeterministic.initializeAll(outReferences, partIndex)
+  }
+
   override def projectResult(joinedBatch: ColumnarBatch): ColumnarBatch = {
     // Project the data
     withResource(joinedBatch) { joinBatch =>
-      GpuProjectExec.project(joinBatch, outReferences)
+      GpuExpressionRetryable.withNoRetryContext(outRetryables) {
+        GpuProjectExec.project(joinBatch, outReferences)
+      }
     }
   }
 
@@ -79,5 +86,7 @@ case class GpuWindowInPandasExec(
     GpuBindReferences.bindGpuReferences(
       projectList.map(_.transform(unboundToRefMap)), child.output, allMetrics)
   }
+
+  private lazy val outRetryables = GpuExpressionsUtils.collectRetryables(outReferences)
 
 }

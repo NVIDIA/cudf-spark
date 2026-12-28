@@ -17,8 +17,9 @@ helpers such as `delta_lake_utils.py`) narrow to `DELTA_LAKE_ONLY`; single-DBR
 shim files (`carryForward=none` on both base and merge) or single-DBR
 `delta-lake/delta-spark<shim>/` modules narrow to that DBR; all other selected
 changes run both test parts (`CI_PART1`, `CI_PART2`).
-`[reduced-it]` changes the tests, not selection (under `[reduced-it]`, targeted
-runs accept collected-but-all-skipped targets via `targeted_skipped_ok`);
+`[reduced-it]` changes the tests, not selection (targeted runs require every
+requested target to be collected with zero failures and Spark readiness
+confirmed, logging skipped targets without falling back to full parts);
 `[skip ci]` wins. A verified no-impact change needs no cluster.
 Each runtime/part job in **GPU CI** runs its own workload and
 shows its build and test logs. Failed or missing results block the **GPU CI gate**.
@@ -83,6 +84,7 @@ selected cancelled cell, its missing result still blocks the gate.
   bastion credentials are needed.
 
 While a phase runs, the Actions console names it: `Databricks build still running`
-or `Databricks test still running`. After each phase it shows stdout and stderr tails. Failed
-phases also show bounded diagnostic excerpts. No cloud credentials are passed
-to the source under test.
+or `Databricks test still running`. After each phase it shows stdout and stderr tails in
+collapsed groups. Failed phases also show ungrouped diagnostic excerpts, including
+per-case JUnit failure context for Scala unit tests and pytest integration tests. No cloud
+credentials are passed to the source under test.

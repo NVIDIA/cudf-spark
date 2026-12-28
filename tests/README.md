@@ -105,10 +105,16 @@ when include tags do not select that tag.
 ### Spark 4.2.0 Migrated Suites
 
 Spark 4.2.0 (`buildver=420`, Scala 2.13) uses the default unit-test execution and SQL configuration.
-Register inherited Spark suites in the Spark 420 `RapidsTestSettings`; Spark 330
-retains its own registry and suites. Run the suites through the existing Maven and
-ScalaTest unit-test workflow using `-f scala2.13 -Dbuildver=420`. The Scala 2.13
-premerge stage runs 350, 401 and 420 through that same workflow.
+Spark 420 and 330 retain their own `RapidsTestSettings` registries for version-specific suites.
+For suites shared across OSS versions, mix in `SharedSuite` and override `suiteSettings` with a
+`def` returning the suite's companion. Spark registers tests before suite fields initialize.
+The companion extends `SuiteTestSettings[YourSuite]` to register the suite automatically.
+Choose `strictGpuValidation` according to the inherited tests' purpose and check the target GPU
+operators explicitly where a case allows CPU work.
+
+Run the suites through the existing Maven and ScalaTest unit-test workflow using
+`-f scala2.13 -Dbuildver=420`. The Scala 2.13 premerge stage runs 350, 401 and 420 through that
+same workflow.
 
 ### Large Host Memory Tests
 

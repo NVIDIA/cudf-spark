@@ -17,9 +17,11 @@
 package com.nvidia.spark.rapids
 
 import java.io.{File, FileNotFoundException}
+import java.nio.charset.StandardCharsets
 
+import com.nvidia.spark.rapids.Arm.withResource
 import org.apache.hadoop.fs.Path
-import org.apache.hadoop.hive.ql.exec.vector.StructColumnVector
+import org.apache.hadoop.hive.ql.exec.vector.{BytesColumnVector, StructColumnVector}
 import org.apache.orc.{CompressionKind, OrcFile, OrcProto, TypeDescription}
 
 import org.apache.spark.SparkConf
@@ -87,6 +89,32 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
   testSparkResultsAreEqual("schema evolution with all top-level fields missing",
     frameFromOrcWithSchema("schema-can-prune.orc", StructType(Seq(
       StructField("missing", StringType))))) { frame => frame }
+
+  private def writeCharAndVarcharOrc(spark: SparkSession, file: File): Unit = {
+    val schema = TypeDescription.fromString("struct<c:char(8),v:varchar(8)>")
+    val batch = schema.createRowBatch()
+    val values = Seq("x\t  ", "x\n", "x ", "", "\t", " x \r\n ", "é\t", "1234567\t")
+    batch.cols.foreach { column =>
+      val strings = column.asInstanceOf[BytesColumnVector]
+      values.zipWithIndex.foreach { case (value, i) =>
+        strings.setVal(i, value.getBytes(StandardCharsets.UTF_8))
+      }
+      strings.noNulls = false
+      strings.isNull(values.size) = true
+    }
+    batch.size = values.size + 1
+    val options = OrcFile.writerOptions(spark.sparkContext.hadoopConfiguration).setSchema(schema)
+    withResource(OrcFile.createWriter(new Path(file.toURI), options)) { writer =>
+      writer.addRowBatch(batch)
+    }
+  }
+
+  testSparkReadResultsAreEqual("ORC CHAR as STRING trims only trailing ASCII spaces",
+    file => spark => spark.read.schema("c STRING, v STRING").orc(file.getCanonicalPath),
+    writeCharAndVarcharOrc,
+    conf = new SparkConf().set(SQLConf.USE_V1_SOURCE_LIST.key, "orc"),
+    repart = 0,
+    existClasses = "GpuFileSourceScanExec") { frame => frame }
 
   private def writeNestedEmptyStructOrc(spark: SparkSession, base: File): Unit = {
     assert(base.mkdirs())
