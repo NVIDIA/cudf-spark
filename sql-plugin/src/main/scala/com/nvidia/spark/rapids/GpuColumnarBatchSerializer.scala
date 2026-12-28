@@ -22,6 +22,7 @@ import java.nio.ByteBuffer
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
 
+import _root_.io.netty.buffer.{ByteBufInputStream, ByteBufOutputStream}
 import ai.rapids.cudf.{Cuda, HostColumnVector, HostMemoryBuffer, JCudfSerialization}
 import ai.rapids.cudf.JCudfSerialization.SerializedTableHeader
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -86,13 +87,19 @@ trait BaseSerializedTableIterator extends Iterator[(Int, ColumnarBatch)] {
   def peekNextBatchSize(): Option[Long]
 }
 
-class SerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
+class SerializedBatchIterator(
+    dIn: DataInputStream,
+    deserTime: GpuMetric,
+    byteBufTracker: Option[ByteBufStreamTracker] = None)
   extends BaseSerializedTableIterator {
+  def this(dIn: DataInputStream, deserTime: GpuMetric) = this(dIn, deserTime, None)
+
   private[this] var nextHeader: Option[SerializedTableHeader] = None
   private[this] var streamClosed: Boolean = false
 
+  if (byteBufTracker.isDefined) byteBufTracker.get.register(dIn)
   // Don't install the callback if in a unit test
-  Option(TaskContext.get()).foreach { tc =>
+  else Option(TaskContext.get()).foreach { tc =>
     onTaskCompletion(tc) {
       dIn.close()
       streamClosed = true
@@ -109,8 +116,10 @@ class SerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
           if (header.wasInitialized) {
             nextHeader = Some(header)
           } else {
-            dIn.close()
-            streamClosed = true
+            try dIn.close() finally {
+              byteBufTracker.foreach(_.onStreamClosed(dIn))
+              streamClosed = true
+            }
             nextHeader = None
           }
         }
@@ -196,11 +205,13 @@ private class GpuColumnarBatchSerializerInstance(metrics: Map[String, GpuMetric]
   private val serTime = metrics(METRIC_SHUFFLE_SER_STREAM_TIME)
   private val deserTime = metrics(METRIC_SHUFFLE_DESER_STREAM_TIME)
   private val stalledByInputStream = metrics(METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM)
-
+  private[rapids] val byteBufTracker = new ByteBufStreamTracker()
 
   override def serializeStream(out: OutputStream): SerializationStream = new SerializationStream {
-    private[this] val dOut: DataOutputStream =
-      new DataOutputStream(new BufferedOutputStream(out))
+    private[this] val dOut: DataOutputStream = out match {
+      case _: ByteBufOutputStream => new DataOutputStream(out)
+      case _ => new DataOutputStream(new BufferedOutputStream(out))
+    }
 
     override def writeValue[T: ClassTag](value: T): SerializationStream = serTime.ns {
       val batch = value.asInstanceOf[ColumnarBatch]
@@ -276,12 +287,10 @@ private class GpuColumnarBatchSerializerInstance(metrics: Map[String, GpuMetric]
 
   override def deserializeStream(in: InputStream): DeserializationStream = {
     new DeserializationStream {
-      private[this] val wrappedIn = new InputStreamWrapper(in, stalledByInputStream)
-      private[this] val dIn: DataInputStream =
-        new DataInputStream(new BufferedInputStream(wrappedIn))
+      private[this] val (dIn, tracker) = byteBufTracker.openDataInput(in, stalledByInputStream)
 
       override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] = {
-        new SerializedBatchIterator(dIn, deserTime)
+        new SerializedBatchIterator(dIn, deserTime, tracker)
       }
 
       override def asIterator: Iterator[Any] = {
@@ -305,9 +314,7 @@ private class GpuColumnarBatchSerializerInstance(metrics: Map[String, GpuMetric]
         throw new UnsupportedOperationException
       }
 
-      override def close(): Unit = {
-        dIn.close()
-      }
+      override def close(): Unit = byteBufTracker.closeDataInput(dIn, tracker.isDefined)
     }
   }
 
@@ -400,6 +407,8 @@ private class KudoSerializerInstance(
   private val serCopyBufferTime = metrics(METRIC_SHUFFLE_SER_COPY_BUFFER_TIME)
   private val deserTime = metrics(METRIC_SHUFFLE_DESER_STREAM_TIME)
   private val stalledByInputStream = metrics(METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM)
+  private[rapids] val sharedState = new KudoSharedBufferState()
+  private[rapids] val byteBufTracker = new ByteBufStreamTracker(() => sharedState.close())
 
   private lazy val kudo = if (dataTypes.nonEmpty) {
     Some(new KudoSerializer(GpuColumnVector.from(dataTypes)))
@@ -507,13 +516,10 @@ private class KudoSerializerInstance(
 
   override def deserializeStream(in: InputStream): DeserializationStream = {
     new DeserializationStream {
-      private[this] val wrappedIn = new InputStreamWrapper(in, stalledByInputStream)
-      private[this] val dIn: DataInputStream =
-        new DataInputStream(new BufferedInputStream(wrappedIn))
+      private[this] val (dIn, tracker) = byteBufTracker.openDataInput(in, stalledByInputStream)
 
-      override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] = {
-        new KudoSerializedBatchIterator(dIn, deserTime)
-      }
+      override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] =
+        sharedState.newIterator(dIn, deserTime, tracker)
 
       override def asIterator: Iterator[Any] = {
         // This method is never called by shuffle code.
@@ -536,9 +542,7 @@ private class KudoSerializerInstance(
         throw new UnsupportedOperationException
       }
 
-      override def close(): Unit = {
-        dIn.close()
-      }
+      override def close(): Unit = byteBufTracker.closeDataInput(dIn, tracker.isDefined)
     }
   }
 
@@ -560,6 +564,8 @@ private class KudoGpuSerializerInstance(
   private val serTime = metrics(METRIC_SHUFFLE_SER_STREAM_TIME)
   private val deserTime = metrics(METRIC_SHUFFLE_DESER_STREAM_TIME)
   private val stalledByInputStream = metrics(METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM)
+  private[rapids] val sharedState = new KudoSharedBufferState()
+  private[rapids] val byteBufTracker = new ByteBufStreamTracker(() => sharedState.close())
 
   override def serializeStream(out: OutputStream): SerializationStream = new SerializationStream {
 
@@ -573,15 +579,25 @@ private class KudoGpuSerializerInstance(
               val data = vector.getWrap
               val dataLen = data.getLength
               dataSize += dataLen
-              var remaining = dataLen.toInt
-              val temp = new Array[Byte](math.min(8192, remaining))
-              var at = 0
-              while (remaining > 0) {
-                val read = math.min(remaining, temp.length)
-                data.getBytes(temp, 0, at, read)
-                out.write(temp, 0, read)
-                at = at + read
-                remaining = remaining - read
+              val len = Math.toIntExact(dataLen)
+              out match {
+                case bbOut: ByteBufOutputStream =>
+                  if (len > 0) {
+                    val buf = bbOut.buffer()
+                    buf.ensureWritable(len)
+                    buf.writeBytes(data.asByteBuffer(0, len))
+                  }
+                case _ =>
+                  var remaining = len
+                  val temp = new Array[Byte](math.min(8192, remaining))
+                  var at = 0
+                  while (remaining > 0) {
+                    val read = math.min(remaining, temp.length)
+                    data.getBytes(temp, 0, at, read)
+                    out.write(temp, 0, read)
+                    at = at + read
+                    remaining = remaining - read
+                  }
               }
               flush()
             case other =>
@@ -625,13 +641,10 @@ private class KudoGpuSerializerInstance(
 
   override def deserializeStream(in: InputStream): DeserializationStream = {
     new DeserializationStream {
-      private[this] val wrappedIn = new InputStreamWrapper(in, stalledByInputStream)
-      private[this] val dIn: DataInputStream =
-        new DataInputStream(new BufferedInputStream(wrappedIn))
+      private[this] val (dIn, tracker) = byteBufTracker.openDataInput(in, stalledByInputStream)
 
-      override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] = {
-        new KudoSerializedBatchIterator(dIn, deserTime)
-      }
+      override def asKeyValueIterator: Iterator[(Int, ColumnarBatch)] =
+        sharedState.newIterator(dIn, deserTime, tracker)
 
       override def asIterator: Iterator[Any] = {
         // This method is never called by shuffle code.
@@ -654,9 +667,7 @@ private class KudoGpuSerializerInstance(
         throw new UnsupportedOperationException
       }
 
-      override def close(): Unit = {
-        dIn.close()
-      }
+      override def close(): Unit = byteBufTracker.closeDataInput(dIn, tracker.isDefined)
     }
   }
 
@@ -721,8 +732,89 @@ object KudoSerializedTableColumn {
     java.lang.Boolean.getBoolean("ai.rapids.kudo.debug.ser.checkSchema")
 }
 
-class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
+private[rapids] final class ByteBufStreamTracker(onCloseExtra: () => Unit = () => ())
+  extends AutoCloseable {
+  private var activeStream: Closeable = _
+  private var registeredTc: TaskContext = _
+  private[rapids] var taskCompletionRegistrations: Int = 0
+  def hasTaskCleanup: Boolean = registeredTc != null
+
+  def register(stream: Closeable): Unit = {
+    if (activeStream != null && (activeStream ne stream)) activeStream.safeClose()
+    activeStream = stream
+    Option(TaskContext.get()).foreach { tc =>
+      if (registeredTc ne tc) {
+        if (registeredTc != null) onCloseExtra()
+        registeredTc = tc
+        taskCompletionRegistrations += 1
+        onTaskCompletion(tc)(close())
+      }
+    }
+  }
+
+  def onStreamClosed(stream: Closeable): Unit = if (activeStream eq stream) activeStream = null
+
+  def openDataInput(
+      in: InputStream, stalled: GpuMetric): (DataInputStream, Option[ByteBufStreamTracker]) = {
+    val wrapped = new InputStreamWrapper(in, stalled)
+    if (!in.isInstanceOf[ByteBufInputStream]) {
+      (new DataInputStream(new BufferedInputStream(wrapped)), None)
+    } else {
+      val dIn = new DataInputStream(wrapped)
+      register(dIn)
+      (dIn, Some(this))
+    }
+  }
+
+  def closeDataInput(dIn: DataInputStream, tracked: Boolean): Unit =
+    try dIn.close() finally if (tracked) {
+      onStreamClosed(dIn)
+      if (!hasTaskCleanup) onCloseExtra()
+    }
+
+  override def close(): Unit = {
+    val stream = activeStream
+    activeStream = null
+    registeredTc = null
+    Seq[AutoCloseable](
+      () => if (stream != null) stream.close(), () => onCloseExtra()).safeClose()
+  }
+}
+
+private[rapids] final class KudoSharedBufferState extends AutoCloseable {
+  val firstBatchesSizes = new ArrayBuffer[Long](5)
+  var sharedBuffer: Option[HostMemoryBuffer] = None
+  var sharedBufferAllocatedSize: Int = 0
+  var sharedBufferCurrentUse: Int = 0
+  var sharedAllocations: Int = 0
+  lazy val copyScratch = new Array[Byte](64 * 1024)
+
+  def newIterator(dIn: DataInputStream, deserTime: GpuMetric,
+      tracker: Option[ByteBufStreamTracker]): KudoSerializedBatchIterator =
+    tracker.map(t => new KudoSerializedBatchIterator(dIn, deserTime, this, !t.hasTaskCleanup,
+      tracker)).getOrElse(new KudoSerializedBatchIterator(dIn, deserTime))
+
+  override def close(): Unit = {
+    val buf = sharedBuffer
+    sharedBuffer = None
+    firstBatchesSizes.clear()
+    sharedBufferAllocatedSize = 0
+    sharedBufferCurrentUse = 0
+    buf.foreach(_.close())
+  }
+}
+
+class KudoSerializedBatchIterator(
+    dIn: DataInputStream,
+    deserTime: GpuMetric,
+    state: KudoSharedBufferState = new KudoSharedBufferState(),
+    ownsState: Boolean = true,
+    byteBufTracker: Option[ByteBufStreamTracker] = None)
   extends BaseSerializedTableIterator {
+  def this(dIn: DataInputStream, deserTime: GpuMetric) =
+    this(dIn, deserTime, new KudoSharedBufferState(), ownsState = true, None)
+
+  import state._
   private[this] var nextHeader: Option[KudoTableHeader] = None
   private[this] var streamClosed: Boolean = false
 
@@ -732,22 +824,19 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
 
   // Used to track the first 5 batch sizes and decide if to use a shared HostMemoryBuffer.
   // After seeing 5 batches, we estimate the shared buffer size based on average batch size.
-  private[this] val firstBatchesSizes = new ArrayBuffer[Long](5)
   private[this] val sharedBufferSampleCount: Int = 5
-  private[this] var sharedBuffer: Option[HostMemoryBuffer] = None
   private[this] val sharedBufferTriggerSize: Int = 1 << 20 // 1MB
   private[this] val sharedBufferMinSize: Int = 1 << 20 // 1MB minimum
   private[this] val sharedBufferMaxSize: Int = 20 << 20 // 20MB maximum
-  private[this] var sharedBufferAllocatedSize: Int = 0 // actual allocated size (dynamic)
-  private[this] var sharedBufferCurrentUse: Int = 0
 
+  if (byteBufTracker.isDefined) byteBufTracker.get.register(dIn)
   // Don't install the callback if in a unit test
-  Option(TaskContext.get()).foreach { tc =>
+  else Option(TaskContext.get()).foreach { tc =>
     onTaskCompletion(tc) {
       Seq[AutoCloseable](
         () => dIn.close(),
         () => streamClosed = true,
-        () => sharedBuffer.map(_.close())
+        () => if (ownsState) state.close()
       ).safeClose()
     }
   }
@@ -762,10 +851,9 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
           if (header.isDefined) {
             nextHeader = header
           } else {
-            dIn.close()
-            sharedBuffer.foreach(_.close())
-            sharedBuffer = None
-            streamClosed = true
+            Seq[AutoCloseable](
+              () => dIn.close(), () => byteBufTracker.foreach(_.onStreamClosed(dIn)),
+              () => if (ownsState) state.close(), () => streamClosed = true).safeClose()
             nextHeader = None
           }
         }
@@ -774,12 +862,14 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
     }
   }
 
-  private def allocateHostWithRetry(size: Int): HostMemoryBuffer = {
-    withRetryNoSplit[HostMemoryBuffer] {
+  private def allocateHostWithRetry(size: Int, countShared: Boolean = false): HostMemoryBuffer = {
+    val buf = withRetryNoSplit[HostMemoryBuffer] {
       // This buffer will later be concatenated into another host buffer before being
       // sent to the GPU, so no need to use pinned memory for these buffers.
       HostMemoryBuffer.allocate(size, false)
     }
+    if (countShared) sharedAllocations += 1
+    buf
   }
 
   private def readNextBatch(): ColumnarBatch = deserTime.ns {
@@ -806,7 +896,7 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
                     val avgSize = firstBatchesSizes.sum / firstBatchesSizes.length
                     sharedBufferAllocatedSize = math.min(sharedBufferMaxSize,
                       math.max(sharedBufferMinSize, (avgSize * 10).toInt))
-                    sharedBuffer = Some(allocateHostWithRetry(sharedBufferAllocatedSize))
+                    sharedBuffer = Some(allocateHostWithRetry(sharedBufferAllocatedSize, true))
                     sharedBufferCurrentUse = 0
                   }
                 }
@@ -822,9 +912,10 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
             } else {
               if (sharedBufferCurrentUse + header.getTotalDataLen > sharedBufferAllocatedSize) {
                 // If not enough room left, we need to allocate a new shared buffer.
-                sharedBuffer.get.close()
+                sharedBuffer.foreach(_.close())
+                sharedBuffer = None
                 sharedBufferCurrentUse = 0
-                sharedBuffer = Some(allocateHostWithRetry(sharedBufferAllocatedSize))
+                sharedBuffer = Some(allocateHostWithRetry(sharedBufferAllocatedSize, true))
               }
               val ret = sharedBuffer.get.slice(sharedBufferCurrentUse,
                 header.getTotalDataLen)
@@ -835,7 +926,19 @@ class KudoSerializedBatchIterator(dIn: DataInputStream, deserTime: GpuMetric)
         }
 
         closeOnExcept(buffer) { _ =>
-          buffer.copyFromStream(0, dIn, header.getTotalDataLen)
+          if (byteBufTracker.isEmpty) {
+            buffer.copyFromStream(0, dIn, header.getTotalDataLen)
+          } else {
+            var pos = 0L
+            var rem = header.getTotalDataLen
+            while (rem > 0) {
+              val n = math.min(rem, copyScratch.length)
+              dIn.readFully(copyScratch, 0, n)
+              buffer.setBytes(pos, copyScratch, 0, n)
+              pos += n
+              rem -= n
+            }
+          }
           KudoSerializedTableColumn.from(header, buffer)
         }
       } else {
