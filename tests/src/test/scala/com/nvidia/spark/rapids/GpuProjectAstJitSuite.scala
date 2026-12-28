@@ -22,6 +22,7 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.ProjectAstTestUtils.collectExpressions
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.jni.GpuRetryOOM
 import org.mockito.Mockito.{doThrow, mock, times, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -918,6 +919,38 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
           assert(replay.getSuppressed.exists(_.isInstanceOf[CudfException]))
           assertResult(2)(input.getColumn(0).getRefCount)
         }
+      }
+    }
+  }
+
+  test("only checked groups replay cuDF failures and retryable OOMs escape") {
+    val program = mock(classOf[AstJitProgram])
+    val replays = new LocalGpuMetric
+    def root(ansi: Boolean): GpuAstJitExpression = {
+      val sum = GpuAdd(boundRef(0, IntegerType), boundRef(1, IntegerType), ansi)()
+      val jit = new GpuAstJitExpression(sum) {
+        override protected def compileJitProgram(
+            table: Table,
+            expressions: Array[CompiledExpression]): AstJitProgram = program
+      }
+      jit.injectMetrics(Map(AST_JIT_FALLBACK_ATTEMPTS -> replays))
+      jit
+    }
+    withResource(gpuTable(ColumnVector.fromInts(2), ColumnVector.fromInts(3))) { input =>
+      withResource(GpuColumnVector.from(input, Array[DataType](IntegerType, IntegerType))) { cb =>
+        def run(ansi: Boolean): Seq[java.lang.Long] = withResource(root(ansi)) { expr =>
+          withResource(GpuAstJitExpression.computeColumns(Seq(expr), input, cb)) { output =>
+            collectLongs(output.column(0).asInstanceOf[GpuColumnVector].getBase)
+          }
+        }
+        doThrow(classOf[CudfException]).when(program).computeTable(input)
+        intercept[CudfException] { run(ansi = false) }
+        assertResult(0L)(replays.value)
+        assertResult(longs(5L))(run(ansi = true))
+        doThrow(new GpuRetryOOM("retry")).when(program).computeTable(input)
+        intercept[GpuRetryOOM] { run(ansi = true) }
+        assertResult(1L)(replays.value)
+        assertResult(2)(input.getColumn(0).getRefCount)
       }
     }
   }

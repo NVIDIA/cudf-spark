@@ -227,6 +227,8 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
     }
 
     dataType match {
+      // A mixed JIT group can replay on this path. 0 - (+0.0) would lose the sign.
+      case FloatType | DoubleType => input.getBase.unaryOp(UnaryOp.NEGATE)
       case dt: DecimalType =>
         val zeroLit = Decimal(0L, dt.precision, dt.scale)
         withResource(GpuScalar.from(zeroLit, dt)) { scalar =>

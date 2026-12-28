@@ -100,6 +100,7 @@ object GpuMetric extends Logging {
   val AST_JIT_EVAL_ATTEMPTS = "astJitEvalAttempts"
   val AST_JIT_EVAL_ROWS = "astJitEvalRows"
   val AST_JIT_EVAL_TIME = "astJitEvalTime"
+  val AST_JIT_FALLBACK_ATTEMPTS = "astJitFallbackAttempts"
   val BUFFER_TIME = "bufferTime"
   val BUFFER_TIME_BUBBLE = "bufferTimeBubble"
   val SCAN_TIME = "scanTime"

@@ -147,9 +147,9 @@ object GpuAstJitExpression {
     }
   }
 
-  // Java does not expose the failing expression or its intermediate operands. Replay
-  // just this deterministic group to get the usual Spark error and SQL context. Never
-  // intercept CUDA exceptions (subclasses), retry OOMs or errors in unrelated groups.
+  // The Java binding does not identify the failing Spark expression. Replay just this
+  // deterministic group to get the regular GPU error and SQL context. Do not catch
+  // CUDA errors, retry OOMs or more specific exceptions such as column size overflow.
   private def withAnsiFallback[T](group: Seq[GpuAstJitExpression])(jit: => T)(regular: => T): T = {
     try {
       jit
@@ -157,6 +157,7 @@ object GpuAstJitExpression {
       case e: CudfException if e.getClass == classOf[CudfException] && group.exists { root =>
           GpuAnsi.needBasicOpOverflowCheck(root.dataType) && root.child.hasSideEffects
         } =>
+        group.head.fallbackAttempts += 1
         try {
           regular
         } catch {
@@ -314,6 +315,7 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
   private[this] var evalAttempts: GpuMetric = NoopMetric
   private[this] var evalRows: GpuMetric = NoopMetric
   private[this] var evalTime: GpuMetric = NoopMetric
+  private var fallbackAttempts: GpuMetric = NoopMetric
 
   override def injectMetrics(metrics: Map[String, GpuMetric]): Unit = {
     super.injectMetrics(metrics)
@@ -323,6 +325,7 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
     evalAttempts = metrics.getOrElse(AST_JIT_EVAL_ATTEMPTS, NoopMetric)
     evalRows = metrics.getOrElse(AST_JIT_EVAL_ROWS, NoopMetric)
     evalTime = metrics.getOrElse(AST_JIT_EVAL_TIME, NoopMetric)
+    fallbackAttempts = metrics.getOrElse(AST_JIT_FALLBACK_ATTEMPTS, NoopMetric)
   }
 
   override private[rapids] def withComputeMetrics[T](rows: Long)(body: => T): T = {
