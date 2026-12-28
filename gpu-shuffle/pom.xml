@@ -14,10 +14,6 @@
   See the License for the specific language governing permissions and
   limitations under the License.
 -->
-<!--
-  GSM (GpuShuffleManager) map output store: ingest, per-partition compression,
-  compressed-memory LRU and disk drain. Java only, no Spark plugin or shuffle manager code.
--->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
@@ -31,7 +27,7 @@
     </parent>
 
     <artifactId>cudf-spark-gpu-shuffle_2.12</artifactId>
-    <name>GpuShuffleManager (GSM) store</name>
+    <name>GpuShuffleManager</name>
     <version>27.02.0-SNAPSHOT</version>
 
     <properties>
