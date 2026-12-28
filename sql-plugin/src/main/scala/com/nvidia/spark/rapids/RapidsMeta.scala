@@ -37,7 +37,7 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.TimeZoneDB
+import org.apache.spark.sql.rapids.{GpuRegExpReplaceWithBackref, GpuRegExpTernaryBase, GpuRLike, TimeZoneDB}
 import org.apache.spark.sql.rapids.aggregate.{CpuToGpuAggregateBufferConverter, GpuToCpuAggregateBufferConverter}
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinMetaBase, GpuBroadcastNestedLoopJoinMetaBase}
 import org.apache.spark.sql.types.{ArrayType, DataType, DateType, IntegerType, LongType, MapType, StringType, StructType}
@@ -723,35 +723,50 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     }
   }
 
-  private def canFilterInBatches(filter: FilterExec): Boolean = {
-    // A partial hash aggregate drains the whole projection before shuffling its results.
-    // Multi-file readers can reorder the input, so only admit ordinary per-file scans.
-    def drainedByAgg = plan.isInstanceOf[ProjectExec] &&
+  private def canFilterInBatches(
+      filter: FilterExec,
+      source: SparkPlanMeta[_],
+      condition: GpuExpression): Boolean = {
+    // A partial hash aggregate drains the projection before shuffling its results.
+    // For streaming consumers, even Spark's Parquet batches can be prefetched by
+    // HostColumnarToGpu before LIMIT or isEmpty stops the scan.
+    val drainedByAgg = plan.isInstanceOf[ProjectExec] &&
       plan.expressions.forall(_.deterministic) &&
       parent.exists(p => p.wrapped.isInstanceOf[HashAggregateExec] &&
         p.parent.exists(_.wrapped.isInstanceOf[ShuffleExchangeExec]))
 
-    filter.child match {
-      case _: RangeExec => safeRangeComparison(filter.condition) || drainedByAgg
+    // Simple predicates cost less on the CPU than transferring batches just to filter
+    // them. Check the converted expression, since RLIKE can simplify to a prefix test.
+    def hasRegex = condition.exists {
+      case _: GpuRLike | _: GpuRegExpTernaryBase | _: GpuRegExpReplaceWithBackref => true
+      case _ => false
+    }
+
+    source.wrapped match {
+      case _: RangeExec =>
+        source.canThisBeReplaced &&
+          (if (drainedByAgg) hasRegex else safeRangeComparison(filter.condition))
       case scan: FileSourceScanExec =>
-        drainedByAgg && conf.isParquetPerFileReadEnabled && !conf.isParquetHybridScanEnabled &&
-          scan.relation.fileFormat.isInstanceOf[ParquetFileFormat]
+        drainedByAgg && hasRegex && scan.supportsColumnar &&
+          scan.relation.fileFormat.isInstanceOf[ParquetFileFormat] &&
+          !DataTypeUtils.hasDateOrTimestampType(scan.requiredSchema)
       case _ => false
     }
   }
 
-  private def canAccelerateFilterInput: Boolean = childPlans match {
+  private def eligibleFilterSource: Option[SparkPlanMeta[_]] = childPlans match {
     case Seq(input) if input.canThisBeReplaced && !input.hasDirectCpuBridgeExpressions =>
       input.wrapped match {
-        case f: FilterExec if f.condition.deterministic && canFilterInBatches(f) &&
-            input.childPlans.head.canThisBeReplaced =>
+        case f: FilterExec if f.condition.deterministic =>
+          val source = input.childPlans.head
           input.childExprs.head.convertToGpu() match {
-            case e: GpuExpression => !e.hasSideEffects
-            case _ => false
+            case e: GpuExpression if !e.hasSideEffects && canFilterInBatches(f, source, e) =>
+              Some(source)
+            case _ => None
           }
-        case _ => false
+        case _ => None
       }
-    case _ => false
+    case _ => None
   }
 
   // Only allow a single chain of consumers that GPU rules cannot remove. Ancestors
@@ -985,11 +1000,20 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     }
 
     rowConsumerReasons.foreach { reason =>
-      val local = (plan.isInstanceOf[ProjectExec] || plan.isInstanceOf[FilterExec]) &&
-        !plan.conf.adaptiveExecutionEnabled && canAccelerateFilterInput &&
-        tryKeepConsumersOnRows(reason)
-      if (!local) {
-        entirePlanMustRunOnCpu(reason)
+      // AQE tags both the initial plan and each stage. The materialized CPU shuffle
+      // isolates the row consumers on the map side from subsequent adaptive rewrites.
+      val source = plan match {
+        case _: ProjectExec | _: FilterExec => eligibleFilterSource
+        case _ => None
+      }
+      source match {
+        case Some(input) if tryKeepConsumersOnRows(reason) =>
+          if (input.wrapped.isInstanceOf[FileSourceScanExec]) {
+            // A GPU reader can rebase a physical DATE before converting it to a requested
+            // INT. Spark reads the raw days. Keep Spark's decoder and filter its batches.
+            input.willNotWorkOnGpu("preserve Spark Parquet decoding below a row-wise expression")
+          }
+        case _ => entirePlanMustRunOnCpu(reason)
       }
     }
 

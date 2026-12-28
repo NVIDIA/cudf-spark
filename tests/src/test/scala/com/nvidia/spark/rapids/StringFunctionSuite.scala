@@ -16,6 +16,10 @@
 
 package com.nvidia.spark.rapids
 
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.example.data.simple.SimpleGroupFactory
+import org.apache.parquet.hadoop.example.ExampleParquetWriter
+import org.apache.parquet.schema.MessageTypeParser
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkConf
@@ -23,6 +27,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.execution.{RangeExec, RowToColumnarExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.functions.{col, lower, upper}
 import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuRegExpUtils}
@@ -261,49 +266,109 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
     }, conf)
   }
 
-  test("per-file Parquet filtering keeps dynamic substring_index group keys on rows") {
+  test("Parquet filtering keeps dynamic substring_index group keys on rows across AQE stages") {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
       withCpuSparkSession { spark =>
         spark.range(0, 5, 1, 2).selectExpr("id",
           "if(id <= 1, -2147483648, if(id = 2, 2, 1)) AS cnt").write.parquet(path)
       }
-      def query(spark: SparkSession): DataFrame = {
+      val regex = "cast(id as string) rlike '^[1-9][0-9]*$'"
+      def query(spark: SparkSession, predicate: String): DataFrame = {
         // The filter removes id=0 and COALESCE skips the remaining minimum count on id=1.
-        spark.read.parquet(path).where("id > 0").selectExpr(
+        spark.read.parquet(path).where(predicate).selectExpr(
           "coalesce(if(id = 1, 'ok', null), substring_index('a_b_c', '_', cnt)) AS k")
           .groupBy("k").count()
       }
-      Seq("PERFILE", "AUTO").foreach { reader =>
+      val modes = Seq(("PERFILE", false, regex), ("PERFILE", true, regex),
+        ("AUTO", false, regex), ("AUTO", true, regex), ("COALESCING", true, regex),
+        ("MULTITHREADED", true, regex), ("AUTO", true, "id > 0"))
+      modes.foreach { case (reader, adaptive, predicate) =>
         val conf = minCountFilterConf
           .set("spark.sql.sources.useV1SourceList", "parquet")
           .set("spark.sql.files.maxPartitionBytes", "4m")
-          .set("spark.sql.adaptive.enabled", "false")
+          .set("spark.sql.adaptive.enabled", adaptive.toString)
           .set("spark.sql.shuffle.partitions", "2")
           .set(RapidsConf.PARQUET_READER_TYPE.key, reader)
           .set(RapidsConf.PARQUET_HYBRID_SCAN_ENABLED.key, "false")
           .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
             "FileSourceScanExec,ColumnarToRowExec,FilterExec,ProjectExec," +
-              "HashAggregateExec,ShuffleExchangeExec")
+              "HashAggregateExec,ShuffleExchangeExec,AQEShuffleReadExec")
         val expected = withCpuSparkSession(
-          spark => query(spark).collect().toList.sortBy(_.getString(0)), conf)
+          spark => query(spark, predicate).collect().toList.sortBy(_.getString(0)), conf)
         assert(expected == List(Row("a", 2L), Row("a_b", 1L), Row("ok", 1L)))
         withGpuSparkSession(spark => {
-          val df = query(spark)
+          val df = query(spark, predicate)
           assert(df.collect().toList.sortBy(_.getString(0)) == expected)
           val plan = df.queryExecution.executedPlan
-          if (reader == "PERFILE") {
-            ExecutionPlanCaptureCallback.assertContains(plan, "GpuFileSourceScanExec")
-            ExecutionPlanCaptureCallback.assertContains(plan, "GpuFilterExec")
-            ExecutionPlanCaptureCallback.assertContains(plan, "ProjectExec")
-            ExecutionPlanCaptureCallback.assertContains(plan, "HashAggregateExec")
-            ExecutionPlanCaptureCallback.assertContains(plan, "ShuffleExchangeExec")
-            ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
-          } else {
+          if (adaptive) {
+            // Spark 3.3 keeps isFinalPlan private. AdaptiveQueryExecSuite uses the same
+            // plan header to check the final state on versions without a public getter.
+            assert(ExecutionPlanCaptureCallback.containsFinalAdaptivePlan(plan) ||
+              plan.toString.startsWith("AdaptiveSparkPlan isFinalPlan=true"), plan)
+            val executed = plan.asInstanceOf[AdaptiveSparkPlanExec].executedPlan
+            assert(TestUtils.findOperator(executed, _.isInstanceOf[QueryStageExec]).nonEmpty)
+          }
+          if (predicate != regex) {
+            // Avoid a round trip to the GPU for a simple comparison.
             assertRowPlan(plan)
+          } else {
+            val exchange = TestUtils.findOperator(plan, _.isInstanceOf[ShuffleExchangeExec])
+              .getOrElse(fail(s"Expected a CPU shuffle:\n$plan"))
+            ExecutionPlanCaptureCallback.assertContains(exchange, "GpuFilterExec")
+            ExecutionPlanCaptureCallback.assertContains(exchange, "ProjectExec")
+            ExecutionPlanCaptureCallback.assertContains(exchange, "HashAggregateExec")
+            ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
+            ExecutionPlanCaptureCallback.assertContains(exchange, "FileSourceScanExec")
+            ExecutionPlanCaptureCallback.assertNotContain(exchange, "GpuFileSourceScanExec")
+            assert(spark.conf.get(RapidsConf.PARQUET_READER_TYPE.key) == reader)
           }
         }, conf)
       }
+    }
+  }
+
+  test("a GPU filter preserves Spark decoding of physical Parquet dates as integers") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      // Spark reads a DATE requested as INT as raw epoch days, without a rebase check.
+      val schema = MessageTypeParser.parseMessageType(
+        "message rows { required int32 d (DATE); required int32 cnt; }")
+      Arm.withResource(ExampleParquetWriter.builder(new Path(path)).withType(schema)
+          .withDictionaryEncoding(false).build()) { writer =>
+        val groups = new SimpleGroupFactory(schema)
+        Seq("1500-01-01", "2020-01-01").foreach { date =>
+          writer.write(groups.newGroup().append("d", java.time.LocalDate.parse(date)
+            .toEpochDay.toInt).append("cnt", 1))
+        }
+      }
+      val conf = minCountFilterConf
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.adaptive.enabled", "false")
+        .set("spark.sql.shuffle.partitions", "2")
+        .set(RapidsConf.PARQUET_READER_TYPE.key, "PERFILE")
+        .set(RapidsConf.PARQUET_HYBRID_SCAN_ENABLED.key, "false")
+        .set("spark.sql.parquet.datetimeRebaseModeInRead", "EXCEPTION")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "ProjectExec,FileSourceScanExec,ColumnarToRowExec,HashAggregateExec," +
+            "ShuffleExchangeExec,AQEShuffleReadExec")
+      def query(spark: SparkSession): DataFrame = {
+        spark.read.schema("d INT, cnt INT").parquet(path)
+          .where("regexp_extract(cast(cnt as string), '([0-9]+)', 1) = '1'")
+          .selectExpr("substring_index(concat(cast(d as string), '_x'), '_', cnt) AS k")
+          .groupBy("k").count()
+      }
+      val expected = withCpuSparkSession(spark => query(spark).collect().toSet, conf)
+      assert(expected == Set(Row("-171664", 1L), Row("18262", 1L)))
+      withGpuSparkSession(spark => {
+        val df = query(spark)
+        assert(df.collect().toSet == expected)
+        val plan = df.queryExecution.executedPlan
+        ExecutionPlanCaptureCallback.assertContains(plan, "GpuFilterExec")
+        ExecutionPlanCaptureCallback.assertContains(plan, "FileSourceScanExec")
+        ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuFileSourceScanExec")
+        ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
+      }, conf)
     }
   }
 
