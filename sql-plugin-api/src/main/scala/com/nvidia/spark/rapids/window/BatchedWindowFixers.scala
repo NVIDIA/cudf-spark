@@ -98,7 +98,7 @@ trait BatchedRunningWindowFixer extends AutoCloseable with Retryable {
 }
 
 /**
- * Holds a running-window Scalar state with safe checkpoint/restore semantics across OOM retries.
+ * Holds a window Scalar state with safe checkpoint/restore semantics across OOM retries.
  * A checkpointed Scalar remains open until restored or explicitly cleared after batch completion.
  */
 private[window] final class RetryableScalar extends AutoCloseable {
@@ -204,7 +204,10 @@ private[window] final class RetryableScalar extends AutoCloseable {
  * </code>
  * which can be output because we were able to fix up all of the PARTS in that batch.
  */
-trait BatchedUnboundedToUnboundedWindowFixer extends AutoCloseable {
+trait BatchedUnboundedToUnboundedWindowFixer extends AutoCloseable with Retryable {
+  /** Release any resources retained by checkpoint() after a successful attempt. */
+  def clearCheckpoint(): Unit = ()
+
   /**
    * Called to fix up a batch. There is no guarantee on the order the batches are fixed. The only
    * ordering guarantee is that the state will be updated for all batches before any are "fixed"

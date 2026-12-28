@@ -23,7 +23,7 @@ import ai.rapids.cudf
 import ai.rapids.cudf.Scalar
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource, withResourceIfAllowed}
-import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry}
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRestoreOnRetry, withRetry}
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 
 import org.apache.spark.rdd.RDD
@@ -54,13 +54,10 @@ class GpuCachedDoublePassWindowIterator(
 
   override def isRunningBatched: Boolean = true
 
-  // firstPassIter returns tuples where the first element is the result of calling
-  // computeBasicWindow on a batch, and the second element is a projection of boundPartitionSpec
-  // against the batch
-  // close() closes both, as withRetry asks when pending attempts are abandoned. close() only
-  // runs at task completion, when each retry iterator also frees its own pending pieces.
-  private var firstPassIter
-      : Option[Iterator[(Array[cudf.ColumnVector], ColumnarBatch)] with AutoCloseable] = None
+  // Each successful piece has a batch to cache and, if it crossed a partition boundary,
+  // the new partition key. Only publish these once the attempt has succeeded.
+  private type FirstPassResult = (SpillableColumnarBatch, Option[Array[Scalar]])
+  private var firstPassIter: Option[Iterator[FirstPassResult] with AutoCloseable] = None
   private var postProcessedIter: Option[Iterator[ColumnarBatch] with AutoCloseable] = None
   private var readyForPostProcessing = mutable.Queue[SpillableColumnarBatch]()
   private var firstPassProcessed = mutable.Queue[SpillableColumnarBatch]()
@@ -118,12 +115,14 @@ class GpuCachedDoublePassWindowIterator(
       case _ => None
     }.toMap
 
+  private lazy val fixers = fixerIndexMap.values.toVector
+
   // Do any post processing fixup for the batch before it is sent out the door
-  def postProcess(cb: ColumnarBatch): ColumnarBatch = {
+  private def postProcess(cb: ColumnarBatch, key: Array[Scalar]): ColumnarBatch = {
     val computedWindows = GpuColumnVector.extractBases(cb)
     withResource(GpuProjectExec.project(cb, boundPartitionSpec)) { parts =>
       val partColumns = GpuColumnVector.extractBases(parts)
-      withResourceIfAllowed(arePartsEqual(lastPartsProcessing, partColumns)) { samePartitionMask =>
+      withResourceIfAllowed(arePartsEqual(key, partColumns)) { samePartitionMask =>
         withResource(ArrayBuffer[cudf.ColumnVector]()) { newColumns =>
           boundWindowOps.indices.foreach { idx =>
             val column = computedWindows(idx)
@@ -148,30 +147,28 @@ class GpuCachedDoublePassWindowIterator(
     }
   }
 
-  def swapFirstPassIsReadyForPost(): Unit = {
-    // Swap the caching so it is ready to be used for updating
-    fixerIndexMap.values.foreach(_.swap())
-
-    // Swap the parts so we know what mask to use for updating
-    lastPartsProcessing.foreach(_.close())
-    lastPartsProcessing = lastPartsCaching
-    lastPartsCaching = Array.empty
-
-    // Swap the queues so we are ready to dequeue the data
-    // Before we swap this must be empty, or we are dropping data...
-    assert(readyForPostProcessing.isEmpty)
-    readyForPostProcessing = firstPassProcessed
-    firstPassProcessed = mutable.Queue[SpillableColumnarBatch]()
+  private def publishPartition(nextKey: Array[Scalar]): Unit = {
+    closeOnExcept(nextKey) { _ =>
+      // Swapping before the previous output queue drains would drop rows.
+      assert(readyForPostProcessing.isEmpty)
+      val nextQueue = mutable.Queue[SpillableColumnarBatch]()
+      lastPartsProcessing.foreach(_.close())
+      lastPartsProcessing = lastPartsCaching
+      lastPartsCaching = nextKey
+      readyForPostProcessing = firstPassProcessed
+      firstPassProcessed = nextQueue
+    }
   }
 
   // The last batch was already processed so everything in processed needs to be moved to
   // readyForPostProcessing
-  def lastBatch(): Unit = swapFirstPassIsReadyForPost()
+  def lastBatch(): Unit = {
+    fixers.foreach(_.swap())
+    publishPartition(Array.empty)
+  }
 
-  private def cacheInFixers(computedWindows: Array[cudf.ColumnVector],
-      fixers: Map[Int, FixerPair],
-      rowIndex: Int): Unit =
-    fixers.foreach {
+  private def cacheInFixers(computedWindows: Array[cudf.ColumnVector], rowIndex: Int): Unit =
+    fixerIndexMap.foreach {
       case (columnIndex, fixer) =>
         val column = computedWindows(columnIndex)
         withResource(column.getScalarElement(rowIndex)) { scalar =>
@@ -179,13 +176,42 @@ class GpuCachedDoublePassWindowIterator(
         }
     }
 
-  def saveBatchForPostProcessing(batch: ColumnarBatch): Unit = {
-    firstPassProcessed += SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-  }
+  private def computeFirstPass(basic: Array[cudf.ColumnVector],
+      parts: ColumnarBatch): FirstPassResult = {
+    val partColumns = GpuColumnVector.extractBases(parts)
+    val last = parts.numRows() - 1
+    val firstLastEqual = areRowPartsEqual(lastPartsCaching, partColumns, Seq(0, last))
+    val firstEqual = firstLastEqual(0)
+    val lastEqual = firstLastEqual(1)
 
-  def saveBatchForPostProcessing(basic: Array[cudf.ColumnVector]): Unit = {
-    closeOnExcept(makeBatch(basic)) { batch =>
-      saveBatchForPostProcessing(batch)
+    fixers.foreach(_.checkpoint())
+    withRestoreOnRetry(fixers) {
+      if (firstEqual) {
+        // The first partition continues the one we were collecting.
+        cacheInFixers(basic, 0)
+      }
+      if (!lastEqual) {
+        // Finish the previous partition and start collecting the new one. The queue and
+        // partition keys are still untouched, so a retry only needs to restore the fixers.
+        fixers.foreach(_.swap())
+        cacheInFixers(basic, last)
+      }
+
+      val output = if (firstEqual && !lastEqual) {
+        // Fix the leading partition now. The trailing partition may need fixing again later.
+        withResource(makeBatch(basic)) { batch =>
+          postProcess(batch, lastPartsCaching)
+        }
+      } else {
+        makeBatch(basic)
+      }
+      val cached = closeOnExcept(output) { _ =>
+        SpillableColumnarBatch(output, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+      }
+      closeOnExcept(cached) { _ =>
+        val nextKey = if (lastEqual) None else Some(getScalarRow(last, partColumns))
+        (cached, nextKey)
+      }
     }
   }
 
@@ -200,10 +226,12 @@ class GpuCachedDoublePassWindowIterator(
     }
     val sp = SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
     firstPassIter = Some(closeOnExcept(sp) { _ =>
-      withRetry(sp, splitSpillableInHalfByRows) { sp =>
-        withResource(sp.getColumnarBatch()) { batch =>
-          closeOnExcept(computeBasicWindow(batch)) { basic =>
-            (basic, GpuProjectExec.project(batch, boundPartitionSpec))
+      withRetry(sp, splitSpillableInHalfByRows) { attempt =>
+        withResource(attempt.getColumnarBatch()) { batch =>
+          withResource(computeBasicWindow(batch)) { basic =>
+            withResource(GpuProjectExec.project(batch, boundPartitionSpec)) { parts =>
+              computeFirstPass(basic, parts)
+            }
           }
         }
       }
@@ -212,58 +240,13 @@ class GpuCachedDoublePassWindowIterator(
 
   private def firstPassHasPending: Boolean = firstPassIter.exists(_.hasNext)
 
-  // Compute the window operation for the next piece of the current batch and cache/update
-  // caches as needed.
   private[rapids] def firstPassProcessNext(): Unit = {
-    val fixers = fixerIndexMap
-    val (basic, parts) = firstPassIter.get.next()
-    // The piece can be smaller than the batch that was passed to firstPassStart if it was split
-    val numRows = parts.numRows()
-
-    withResource(basic) { _ =>
-      withResource(parts) { _ =>
-        val partColumns = GpuColumnVector.extractBases(parts)
-
-        val firstLastEqual = areRowPartsEqual(lastPartsCaching, partColumns, Seq(0, numRows - 1))
-        val firstEqual = firstLastEqual(0)
-        val lastEqual = firstLastEqual(1)
-        if (firstEqual) {
-          // This batch is a continuation of the previous batch so we need to update the
-          // fixer with info from it.
-          // This assumes that the window is unbounded to unbounded. We will need to update
-          // APIs in the future and rename things if we want to support more than this.
-          cacheInFixers(basic, fixers, 0)
-        }
-
-        // If the last part entry in this batch does not match the last entry in the previous batch
-        // then we need to start post-processing the batches.
-        if (!lastEqual) {
-          // We swap the fixers and queues so we are ready to start on the next partition by group
-          swapFirstPassIsReadyForPost()
-          // Collect/Cache the needed info from the end of this batch
-          cacheInFixers(basic, fixers, numRows - 1)
-          saveLastPartsCaching(getScalarRow(numRows - 1, partColumns))
-
-          if (firstEqual) {
-            // Process the batch now, but it will only be for the first part of the batch
-            // the last part may need to be fixed again, so put it into the queue for
-            // when the next round finishes.
-            val processedBatch = withResource(makeBatch(basic)) { basicBatch =>
-              postProcess(basicBatch)
-            }
-            closeOnExcept(processedBatch) { processedBatch =>
-              saveBatchForPostProcessing(processedBatch)
-            }
-          } else {
-            // We split on a partition boundary, so just need to save it
-            saveBatchForPostProcessing(basic)
-          }
-        } else {
-          // No need to save the parts, it was equal...
-          saveBatchForPostProcessing(basic)
-        }
-      }
+    val (cached, nextKey) = firstPassIter.get.next()
+    closeOnExcept(cached) { _ =>
+      nextKey.foreach(publishPartition)
+      firstPassProcessed += cached
     }
+    fixers.foreach(_.clearCheckpoint())
   }
 
   private def cacheBatchIfNeeded(): Unit = {
@@ -300,7 +283,7 @@ class GpuCachedDoublePassWindowIterator(
           splitSpillableInHalfByRows) { sb =>
           withResource(sb.getColumnarBatch()) { cb =>
             val ret = NvtxIdWithMetrics(NvtxRegistry.DOUBLE_BATCHED_WINDOW_POST, opTime) {
-              postProcess(cb)
+              postProcess(cb, lastPartsProcessing)
             }
             numOutputBatches += 1
             numOutputRows += ret.numRows()

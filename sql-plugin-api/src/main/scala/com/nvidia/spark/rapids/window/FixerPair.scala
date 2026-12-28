@@ -18,10 +18,32 @@ package com.nvidia.spark.rapids.window
 
 import ai.rapids.cudf
 import ai.rapids.cudf.Scalar
+import com.nvidia.spark.Retryable
 
-class FixerPair(op: GpuUnboundToUnboundWindowWithFixer) extends AutoCloseable {
+class FixerPair(op: GpuUnboundToUnboundWindowWithFixer) extends AutoCloseable with Retryable {
   var fixing: BatchedUnboundedToUnboundedWindowFixer = op.newUnboundedToUnboundedFixer
   var collecting: BatchedUnboundedToUnboundedWindowFixer = op.newUnboundedToUnboundedFixer
+
+  // First-pass work only resumes once the previous output queue has drained. The old
+  // fixing state is no longer needed, but the collector must survive even a retry after swap().
+  private var savedCollector = collecting
+
+  override def checkpoint(): Unit = {
+    savedCollector = collecting
+    savedCollector.checkpoint()
+  }
+
+  override def restore(): Unit = {
+    if (fixing eq savedCollector) {
+      // Drop the new partition's partial state and undo the swap.
+      fixing = collecting
+      collecting = savedCollector
+      fixing.reset()
+    }
+    collecting.restore()
+  }
+
+  def clearCheckpoint(): Unit = savedCollector.clearCheckpoint()
 
   def updateState(scalar: Scalar): Unit = {
     collecting.updateState(scalar)

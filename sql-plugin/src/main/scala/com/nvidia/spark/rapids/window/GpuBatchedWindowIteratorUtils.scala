@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,15 +22,6 @@ import com.nvidia.spark.rapids.Arm.{withResource, withResourceIfAllowed}
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
 
 object GpuBatchedWindowIteratorUtils {
-  def cudfAnd(lhs: cudf.ColumnVector,
-      rhs: cudf.ColumnVector): cudf.ColumnVector = {
-    withResource(lhs) { lhs =>
-      withResource(rhs) { rhs =>
-        lhs.and(rhs)
-      }
-    }
-  }
-
   def areRowPartsEqual(
       scalars: Seq[Scalar],
       columns: Seq[cudf.ColumnVector],
@@ -62,28 +53,38 @@ object GpuBatchedWindowIteratorUtils {
       scalars: Seq[Scalar],
       columns: Seq[cudf.ColumnVector]): cudf.ColumnVector = {
     val dType = scalars.head.getType
-    if (dType == DType.FLOAT32 || dType == DType.FLOAT64) {
-      // We need to handle nans and nulls
-      scalars.zip(columns).map {
-        case (scalar, column) =>
-          withResource(scalar.equalToNullAware(column)) { eq =>
-            dType match {
-              case DType.FLOAT32 if scalar.getFloat.isNaN =>
-                withResource(column.isNan) { isNan =>
-                  isNan.or(eq)
-                }
-              case DType.FLOAT64 if scalar.getDouble.isNaN =>
-                withResource(column.isNan) { isNan =>
-                  isNan.or(eq)
-                }
-              case _ => eq.incRefCount()
-            }
+    def maskFor(scalar: Scalar, column: cudf.ColumnVector): cudf.ColumnVector = {
+      if (dType == DType.FLOAT32 || dType == DType.FLOAT64) {
+        // We need to handle nans and nulls
+        withResource(scalar.equalToNullAware(column)) { eq =>
+          dType match {
+            case DType.FLOAT32 if scalar.getFloat.isNaN =>
+              withResource(column.isNan) { isNan =>
+                isNan.or(eq)
+              }
+            case DType.FLOAT64 if scalar.getDouble.isNaN =>
+              withResource(column.isNan) { isNan =>
+                isNan.or(eq)
+              }
+            case _ => eq.incRefCount()
           }
-      }.reduce(cudfAnd)
-    } else {
-      scalars.zip(columns).map {
-        case (scalar, column) => scalar.equalToNullAware(column)
-      }.reduce(cudfAnd)
+        }
+      } else {
+        scalar.equalToNullAware(column)
+      }
+    }
+
+    // Build one mask at a time so an OOM creating or combining masks cannot strand
+    // the masks for other keys.
+    val keys = scalars.iterator.zip(columns.iterator)
+    val (firstScalar, firstColumn) = keys.next()
+    keys.foldLeft(maskFor(firstScalar, firstColumn)) {
+      case (mask, (scalar, column)) =>
+        withResource(mask) { _ =>
+          withResource(maskFor(scalar, column)) { next =>
+            mask.and(next)
+          }
+        }
     }
   }
 
