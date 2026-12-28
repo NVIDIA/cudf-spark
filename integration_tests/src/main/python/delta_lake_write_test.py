@@ -364,9 +364,7 @@ def test_delta_write_explicit_stats_columns_edge_cases(spark_tmp_path, edge_case
     with_cpu_session(check, conf=conf)
 
 
-@allow_non_gpu("AlterTableRenameColumnExec", "AlterTableAddColumnsExec",
-               "AlterTableSetPropertiesExec", "CreateTableExec", "ExecutedCommandExec",
-               *delta_meta_allow)
+@allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -414,7 +412,9 @@ def test_delta_write_explicit_stats_columns_physical_name_collision(spark_tmp_pa
          .coalesce(1).write.format("delta").mode("append").save(path))
 
     with_cpu_session(lambda spark: append(spark, data_path + "/CPU", cpu_phys_a), conf=conf)
-    with_gpu_session(lambda spark: append(spark, data_path + "/GPU", gpu_phys_a), conf=conf)
+    assert_rapids_delta_write(
+        lambda spark: append(spark, data_path + "/GPU", gpu_phys_a),
+        conf=conf, require_non_empty=True)
 
     def check(spark):
         def read_logical_stats(path):
