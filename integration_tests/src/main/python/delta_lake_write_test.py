@@ -130,12 +130,12 @@ def test_delta_write_statistics_quoted_column_names(spark_tmp_path):
     with_cpu_session(lambda spark: assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path))
 
 
-@allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@allow_non_gpu("AppendDataExecV1", "CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
 @delta_lake
 @ignore_order(local=True)
 @pytest.mark.skipif(
-    not is_oss_delta_lake_33_to_43(),
-    reason="Explicit statistics columns require OSS Delta 3.3+")
+    not (is_oss_delta_lake_33_to_43() or is_databricks173_or_later()),
+    reason="Explicit statistics columns require OSS Delta 3.3+ or DBR 17.3+")
 @pytest.mark.parametrize("column_mapping", [None, "name"], ids=["no_mapping", "name_mapping"])
 @pytest.mark.parametrize("stats_columns,whole_struct", [
     pytest.param("NeStEd.HiGh,SeLeCtEd,nEsTeD.LoW", False, id="nested_paths"),
@@ -144,6 +144,10 @@ def test_delta_write_statistics_quoted_column_names(spark_tmp_path):
 def test_delta_write_explicit_stats_columns(
         spark_tmp_path, column_mapping, stats_columns, whole_struct):
     data_path = spark_tmp_path + "/EXPLICIT_COLUMN_STATISTICS"
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+    })
     properties = [
         f"'delta.dataSkippingStatsColumns' = '{stats_columns}'",
         "'delta.dataSkippingNumIndexedCols' = '1'",
@@ -167,7 +171,7 @@ def test_delta_write_explicit_stats_columns(
             "FROM range(60)").collect()
 
     assert_gpu_and_cpu_writes_are_equal_collect(
-        write, read_delta_path, data_path, conf=_delta_confs)
+        write, read_delta_path, data_path, conf=conf)
 
     def check(spark):
         def normalize_values(values, schema):
@@ -232,7 +236,7 @@ def test_delta_write_explicit_stats_columns(
         assert file_stats["maxValues"] == expected_max_values
         assert file_stats["nullCount"] == expected_null_count
 
-    with_cpu_session(check, conf=_delta_confs)
+    with_cpu_session(check, conf=conf)
 
 
 @allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
@@ -250,11 +254,7 @@ def test_delta_write_explicit_stats_columns(
         "'delta.dataSkippingStatsColumns' = 'a,nested', "
         "'delta.dataSkippingNumIndexedCols' = '1'",
         False,
-        id="explicit_columns",
-        marks=pytest.mark.skipif(
-            not is_oss_delta_lake_33_to_43(),
-            reason="Explicit statistics columns on path writes are not yet supported on DBR "
-                   "(https://github.com/NVIDIA/cudf-spark/issues/17651)")),
+        id="explicit_columns"),
 ])
 def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property, include_first):
     data_path = spark_tmp_path + "/MISSING_STRUCT_COLUMN_STATISTICS"
@@ -299,6 +299,271 @@ def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property,
         assert stats[0]["minValues"] == expected_min_values
         assert stats[0]["maxValues"] == expected_max_values
         assert stats[0]["nullCount"] == expected_null_count
+
+    with_cpu_session(check, conf=conf)
+
+
+@allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not (is_oss_delta_lake_33_to_43() or is_databricks173_or_later()),
+    reason="Explicit statistics columns require OSS Delta 3.3+ or DBR 17.3+")
+@pytest.mark.parametrize("edge_case", ["empty_list", "parent_child_overlap"])
+def test_delta_write_explicit_stats_columns_edge_cases(spark_tmp_path, edge_case):
+    data_path = spark_tmp_path + f"/EXPLICIT_STATS_EDGE_{edge_case}"
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+    })
+    if edge_case == "empty_list":
+        stats_props = (
+            "'delta.dataSkippingStatsColumns' = '', "
+            "'delta.dataSkippingNumIndexedCols' = '2'"
+        )
+    else:
+        stats_props = (
+            "'delta.dataSkippingStatsColumns' = 'NeStEd.LoW,nEsTeD', "
+            "'delta.dataSkippingNumIndexedCols' = '1'"
+        )
+
+    def write(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` ("
+            "first BIGINT, nested STRUCT<low: BIGINT, high: BIGINT, flag: BOOLEAN>) "
+            f"USING DELTA TBLPROPERTIES ({stats_props})").collect()
+        (spark.range(4)
+         .selectExpr(
+             "id + 100L AS first",
+             "named_struct('low', id, 'high', id + 10L, 'flag', id % 2 = 0) AS nested")
+         .coalesce(1).write.format("delta").mode("append").save(path))
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write, read_delta_path, data_path, conf=conf)
+
+    def check(spark):
+        assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path)
+        logs = read_delta_logs(spark, data_path + "/GPU/_delta_log/*.json")
+        stats = [
+            json.loads(action["add"]["stats"])
+            for actions in logs.values()
+            for action in actions
+            if "add" in action
+        ]
+        assert len(stats) == 1
+        file_stats = stats[0]
+        assert file_stats["numRecords"] == 4
+        if edge_case == "empty_list":
+            for key in ("minValues", "maxValues", "nullCount"):
+                assert key not in file_stats
+        else:
+            assert file_stats["minValues"] == {"nested": {"low": 0}}
+            assert file_stats["maxValues"] == {"nested": {"low": 3}}
+            assert file_stats["nullCount"] == {"nested": {"low": 0}}
+
+    with_cpu_session(check, conf=conf)
+
+
+@allow_non_gpu("AlterTableRenameColumnExec", "AlterTableAddColumnsExec",
+               "AlterTableSetPropertiesExec", "CreateTableExec", "ExecutedCommandExec",
+               *delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not is_databricks173_or_later(),
+    reason="DBR CPU/GPU parity for physical-name collision requires DBR 17.3+")
+def test_delta_write_explicit_stats_columns_physical_name_collision(spark_tmp_path):
+    data_path = spark_tmp_path + "/EXPLICIT_STATS_PHYSICAL_COLLISION"
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+    })
+
+    def init_table(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` (a BIGINT, b BIGINT) USING DELTA "
+            "TBLPROPERTIES ('delta.columnMapping.mode' = 'name')").collect()
+        logs = read_delta_logs(spark, path + "/_delta_log/*.json")
+        metadata = [
+            action["metaData"]
+            for _, actions in sorted(logs.items())
+            for action in actions
+            if "metaData" in action
+        ][-1]
+        schema = json.loads(metadata["schemaString"])
+        phys_a = schema["fields"][0]["metadata"]["delta.columnMapping.physicalName"]
+        spark.sql(f"ALTER TABLE delta.`{path}` RENAME COLUMN a TO old_a").collect()
+        spark.sql(f"ALTER TABLE delta.`{path}` ADD COLUMNS (`{phys_a}` BIGINT)").collect()
+        spark.sql(
+            f"ALTER TABLE delta.`{path}` SET TBLPROPERTIES ("
+            f"'delta.dataSkippingStatsColumns' = '`{phys_a}`', "
+            "'delta.dataSkippingNumIndexedCols' = '1')").collect()
+        return phys_a
+
+    def setup(spark):
+        return (
+            init_table(spark, data_path + "/CPU"),
+            init_table(spark, data_path + "/GPU"),
+        )
+
+    cpu_phys_a, gpu_phys_a = with_cpu_session(setup, conf=conf)
+
+    def append(spark, path, colliding_name):
+        (spark.range(3)
+         .selectExpr(f"id AS old_a", "id + 10L AS b", f"id + 100L AS `{colliding_name}`")
+         .coalesce(1).write.format("delta").mode("append").save(path))
+
+    with_cpu_session(lambda spark: append(spark, data_path + "/CPU", cpu_phys_a), conf=conf)
+    with_gpu_session(lambda spark: append(spark, data_path + "/GPU", gpu_phys_a), conf=conf)
+
+    def check(spark):
+        def read_logical_stats(path):
+            logs = read_delta_logs(spark, path + "/_delta_log/*.json")
+            metadata = [
+                action["metaData"]
+                for _, actions in sorted(logs.items())
+                for action in actions
+                if "metaData" in action
+            ][-1]
+            schema = json.loads(metadata["schemaString"])
+            phys_to_logical = {
+                f["metadata"]["delta.columnMapping.physicalName"]: f["name"]
+                for f in schema["fields"]
+            }
+            adds = [
+                json.loads(action["add"]["stats"])
+                for actions in logs.values()
+                for action in actions
+                if "add" in action
+            ]
+            assert len(adds) == 1
+            st = adds[0]
+            return {
+                key: {phys_to_logical[k]: v for k, v in st[key].items()}
+                for key in ("minValues", "maxValues", "nullCount")
+            }
+
+        cpu_stats = read_logical_stats(data_path + "/CPU")
+        gpu_stats = read_logical_stats(data_path + "/GPU")
+        assert cpu_stats == {
+            "minValues": {cpu_phys_a: 100},
+            "maxValues": {cpu_phys_a: 102},
+            "nullCount": {cpu_phys_a: 0},
+        }
+        assert gpu_stats == {
+            "minValues": {gpu_phys_a: 100},
+            "maxValues": {gpu_phys_a: 102},
+            "nullCount": {gpu_phys_a: 0},
+        }
+        cpu_rows = sorted(
+            (r["old_a"], r["b"], r[cpu_phys_a])
+            for r in read_delta_path(spark, data_path + "/CPU").collect())
+        gpu_rows = sorted(
+            (r["old_a"], r["b"], r[gpu_phys_a])
+            for r in read_delta_path(spark, data_path + "/GPU").collect())
+        assert cpu_rows == gpu_rows
+
+    with_cpu_session(check, conf=conf)
+
+
+@allow_non_gpu("AppendDataExecV1", "CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not (is_oss_delta_lake_33_to_43() or is_databricks173_or_later()),
+    reason="Explicit statistics columns require OSS Delta 3.3+ or DBR 17.3+")
+@pytest.mark.parametrize("dml_op", ["update", "delete", "merge", "optimize"])
+def test_delta_dml_explicit_stats_columns(spark_tmp_path, dml_op):
+    data_path = spark_tmp_path + f"/EXPLICIT_STATS_DML_{dml_op}"
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.properties.defaults.autoOptimize.autoCompact": "false",
+        "spark.databricks.delta.update.enableForceBackgroundAutoCompact": "false",
+        "spark.databricks.delta.delete.enableForceBackgroundAutoCompact": "false",
+        "spark.rapids.sql.command.UpdateCommand": "true",
+        "spark.rapids.sql.command.UpdateCommandEdge": "true",
+        "spark.rapids.sql.command.DeleteCommand": "true",
+        "spark.rapids.sql.command.DeleteCommandEdge": "true",
+        "spark.rapids.sql.command.MergeIntoCommand": "true",
+        "spark.rapids.sql.command.MergeIntoCommandEdge": "true",
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": "false",
+        "spark.rapids.sql.command.OptimizeTableCommand": "true",
+        "spark.rapids.sql.command.OptimizeTableCommandEdge": "true",
+    })
+    if dml_op == "merge" and is_spark_400_or_later():
+        # Match delta_lake_merge_test.py until AQE MERGE support is resolved.
+        conf["spark.sql.adaptive.enabled"] = "false"
+    dv_prop = ", 'delta.enableDeletionVectors' = 'false'" \
+        if supports_delta_lake_deletion_vectors() else ""
+
+    def setup_table(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` ("
+            "first BIGINT, a BIGINT, nested STRUCT<low: BIGINT, high: BIGINT>) "
+            "USING DELTA TBLPROPERTIES ("
+            "'delta.dataSkippingStatsColumns' = 'a,nested', "
+            f"'delta.dataSkippingNumIndexedCols' = '1'{dv_prop})").collect()
+        batches = [(0, 3), (3, 5)] if dml_op == "optimize" else [(0, 5)]
+        for start, end in batches:
+            (spark.range(start, end)
+             .selectExpr(
+                 "id + 100L AS first",
+                 "id AS a",
+                 "named_struct('low', id + 10L, 'high', id + 20L) AS nested")
+             .coalesce(1).write.format("delta").mode("append").save(path))
+
+    with_cpu_session(lambda spark: (
+        setup_table(spark, data_path + "/CPU"),
+        setup_table(spark, data_path + "/GPU"),
+    ), conf=conf)
+
+    def run_dml(spark, path):
+        if dml_op == "update":
+            spark.sql(f"UPDATE delta.`{path}` SET a = a + 50 WHERE first >= 100").collect()
+        elif dml_op == "delete":
+            spark.sql(f"DELETE FROM delta.`{path}` WHERE first = 100").collect()
+        elif dml_op == "merge":
+            spark.sql(
+                f"MERGE INTO delta.`{path}` t "
+                "USING (SELECT 101L AS first, 99L AS a) s "
+                "ON t.first = s.first "
+                "WHEN MATCHED THEN UPDATE SET t.a = s.a").collect()
+        else:
+            spark.sql(f"OPTIMIZE delta.`{path}`").collect()
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        run_dml, read_delta_path, data_path, conf=conf)
+
+    def check(spark):
+        def summarize_latest_adds(path):
+            logs = read_delta_logs(spark, path + "/_delta_log/*.json")
+            latest_version = max(logs.keys())
+            adds = [
+                json.loads(action["add"]["stats"])
+                for action in logs[latest_version]
+                if "add" in action
+            ]
+            assert adds
+            for st in adds:
+                for key in ("minValues", "maxValues", "nullCount"):
+                    assert set(st[key].keys()) == {"a", "nested"}
+                    assert set(st[key]["nested"].keys()) == {"low", "high"}
+            return {
+                "numRecords": sum(st["numRecords"] for st in adds),
+                "min_a": min(st["minValues"]["a"] for st in adds),
+                "max_a": max(st["maxValues"]["a"] for st in adds),
+                "min_low": min(st["minValues"]["nested"]["low"] for st in adds),
+                "max_low": max(st["maxValues"]["nested"]["low"] for st in adds),
+                "min_high": min(st["minValues"]["nested"]["high"] for st in adds),
+                "max_high": max(st["maxValues"]["nested"]["high"] for st in adds),
+                "null_a": sum(st["nullCount"]["a"] for st in adds),
+                "null_low": sum(st["nullCount"]["nested"]["low"] for st in adds),
+                "null_high": sum(st["nullCount"]["nested"]["high"] for st in adds),
+            }
+
+        assert summarize_latest_adds(data_path + "/GPU") == \
+            summarize_latest_adds(data_path + "/CPU")
 
     with_cpu_session(check, conf=conf)
 
