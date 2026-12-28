@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pytest
+import re
 from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_collect, assert_gpu_and_cpu_error, assert_gpu_and_cpu_are_equal_sql
 from conftest import is_utc, get_test_tz, is_databricks_runtime
 from data_gen import *
@@ -1166,20 +1167,70 @@ def test_timestamp_seconds_decimal_rounding_overflow_priority(value, overflows):
             .selectExpr("timestamp_seconds(a)").collect(),
         conf={}, error_message=message)
 
+@pytest.mark.parametrize('values,first_overflows,first_needs_rounding', [
+    (('0.0000001', '9223372036854.7758071'), False, True),
+    (('9223372036854.7758071', '0.0000001'), True, True),
+    ((None, '1.0000000', '0.0000001', '9223372036854.7758071'), False, True),
+    ((None, '1.0000000', '9223372036854.7758071', '0.0000001'), True, True),
+    (('9223372036855.0000000', '0.0000001'), True, False),
+    (('0.0000001', '9223372036855.0000000'), False, True),
+])
+@allow_non_gpu(*non_utc_allow)
+def test_timestamp_seconds_decimal_mixed_batch_error_order(
+        values, first_overflows, first_needs_rounding):
+    expect_overflow = first_overflows and (not first_needs_rounding or is_spark_430_or_later())
+    message = timestamp_overflow_error_message('Overflow') if expect_overflow \
+        else 'Rounding necessary'
+    cases = ' '.join(
+        f"WHEN id = {idx} THEN " +
+        ("CAST(NULL AS DECIMAL(20,7))" if val is None else f"CAST('{val}' AS DECIMAL(20,7))")
+        for idx, val in enumerate(values))
+    query = f"SELECT timestamp_seconds(CASE {cases} END) FROM range(0, {len(values)}, 1, 1)"
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.sql(query).collect(),
+        conf={}, error_message=message)
+
+@allow_non_gpu(*non_utc_allow)
+def test_timestamp_seconds_decimal_all_null():
+    query = """
+        SELECT timestamp_seconds(
+          IF(id >= 0, CAST(NULL AS DECIMAL(20,7)), CAST('1.0000000' AS DECIMAL(20,7))))
+        FROM range(0, 3, 1, 1)
+    """
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: spark.sql(query))
+
 @pytest.mark.skipif(not is_spark_430_or_later(),
                     reason="DATETIME_OVERFLOW SQLSTATE 22008 for timestamp_seconds requires Spark 4.3+")
 @allow_non_gpu(*non_utc_allow)
 def test_timestamp_seconds_decimal_overflow_sqlstate():
-    script = """
+    overflow_first_script = """
         BEGIN
           DECLARE EXIT HANDLER FOR SQLSTATE '22008'
             SELECT 42 AS caught;
           SELECT timestamp_seconds(
-            CAST(9223372036854.7758071BD + id AS DECIMAL(20,7)))
-          FROM range(1);
+            IF(id = 0, 9223372036854.7758071BD, 0.0000001BD))
+          FROM range(0, 2, 1, 1);
         END
     """
-    assert_gpu_and_cpu_are_equal_collect(lambda spark: spark.sql(script))
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: spark.sql(overflow_first_script))
+
+    rounding_first_script = """
+        BEGIN
+          DECLARE EXIT HANDLER FOR SQLSTATE '22008'
+            SELECT 42 AS caught;
+          SELECT timestamp_seconds(
+            IF(id = 0, 0.0000001BD, 9223372036854.7758071BD))
+          FROM range(0, 2, 1, 1);
+        END
+    """
+    # The first row fails with Rounding necessary (not SQLSTATE 22008), so the 22008 handler
+    # must not catch it on either CPU or GPU. Spark 4.3.0's script handler lookup throws an
+    # NPE when inspecting an exception whose condition is null, while later releases may
+    # propagate Rounding necessary directly.
+    assert_gpu_and_cpu_error(
+        lambda spark: spark.sql(rounding_first_script).collect(),
+        conf={},
+        error_message=re.compile(r'Rounding necessary|because "condition" is null'))
 
 @allow_non_gpu(*non_utc_allow)
 def test_timestamp_seconds_decimal_exact_long_boundaries():
@@ -1189,7 +1240,7 @@ def test_timestamp_seconds_decimal_exact_long_boundaries():
         lambda spark: spark.createDataFrame(values, 'a decimal(20,7)')
             .selectExpr("cast(timestamp_seconds(a) as long)"))
 
-@pytest.mark.parametrize('data_gen', [DecimalGen(19, 6), DecimalGen(20, 6)], ids=idfn)
+@pytest.mark.parametrize('data_gen', [DecimalGen(19, 6), DecimalGen(20, 6), DecimalGen(38, 0)], ids=idfn)
 @allow_non_gpu(*non_utc_allow)
 def test_timestamp_seconds_decimal_overflow(data_gen):
     assert_gpu_and_cpu_error(
