@@ -78,16 +78,20 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     }
   }
 
+  private def drainWorker(): Unit = {
+    Cuda.DEFAULT_STREAM.sync()
+    eventually(Timeout(Span(30, Seconds)), Interval(Span(10, Millis))) {
+      assert(!GpuScalarCache.hasPendingReap)
+    }
+  }
+
   private def withWorker[T](work: => T)(check: FutureTask[T] => Unit): Unit = {
-    val device = Cuda.getDevice
-    val task = new FutureTask[T](() => {
-      Cuda.setDevice(device)
-      work
-    })
+    val task = new FutureTask[T](() => try work finally drainWorker())
     val worker = new Thread(task)
+    worker.setDaemon(true)
     worker.start()
     try check(task) finally {
-      worker.interrupt()
+      if (!task.isDone) worker.interrupt()
       worker.join(30000)
       assert(!worker.isAlive)
     }
@@ -97,23 +101,25 @@ class GpuScalarCacheSuite extends AnyFunSuite {
 
   private def waitForReap(before: Long): Unit =
     eventually(Timeout(Span(30, Seconds)), Interval(Span(10, Millis))) {
-      assert(GpuScalarCache.reapCount > before)
+      assert(GpuScalarCache.reapCount > before && !GpuScalarCache.hasPendingReap)
     }
 
   private def runPool(threads: Int)(whileAlive: => Unit = ()): Unit = {
     val pool = Executors.newFixedThreadPool(threads)
-    val device = Cuda.getDevice
     val ready = new CyclicBarrier(threads)
     try {
       List.fill(threads)(pool.submit[Int](() => {
-        Cuda.setDevice(device)
         assert(get(7) eq get(7))
+        drainWorker()
         ready.await(30, TimeUnit.SECONDS)
       })).foreach(_.get(30, TimeUnit.SECONDS))
       whileAlive
     } finally {
-      pool.shutdownNow()
-      assert(pool.awaitTermination(30, TimeUnit.SECONDS))
+      pool.shutdown()
+      if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+        pool.shutdownNow()
+        fail("Worker pool did not terminate within 30s")
+      }
     }
   }
 
@@ -123,22 +129,29 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     GpuScalarCache.initialize(1, id => {
       paused.countDown()
       assert(resume.await(30, TimeUnit.SECONDS))
-      Cuda.setDevice(id)
-    })
+      if (Cuda.getDevice != id) Cuda.setDevice(id)
+    }, owners = 2)
     (paused, resume)
   }
 
   cacheTest(1, "exited workers release their scalars and later workers still hit") {
+    GpuScalarCache.initialize(1, owners = 4)
     val before = Rmm.getTotalBytesAllocated
-    for (_ <- 1 to 80) withWorker(assert(get(7) eq get(7)))(_.get(30, TimeUnit.SECONDS))
+    val reaps = GpuScalarCache.reapCount
+    for (_ <- 1 to 8) withWorker(assert(get(7) eq get(7)))(_.get(30, TimeUnit.SECONDS))
+    assert(GpuScalarCache.reapCount >= reaps + 7)
+    val last = GpuScalarCache.reapCount
+    assert(get(9) eq get(9))
+    waitForReap(last)
     GpuScalarCache.shutdown()
     assert(Rmm.getTotalBytesAllocated == before)
   }
 
   cacheTest(1, "overflow with live owners bypasses lock until cooldown") {
+    GpuScalarCache.initialize(1, owners = 2)
     val gate = new CyclicBarrier(2)
-    def meet(): Unit = gate.await(10, TimeUnit.SECONDS)
-    runPool(64) {
+    def meet(): Unit = gate.await(30, TimeUnit.SECONDS)
+    runPool(2) {
       assert(get(1).getScalarHandle == 0)
       withWorker(GpuScalarCache.synchronized {
         meet()
@@ -161,9 +174,9 @@ class GpuScalarCacheSuite extends AnyFunSuite {
   cacheTest(1, "overflow worker retries registration after the reaper frees a slot") {
     val (paused, resume) = pauseNextReap()
     val gate = new CyclicBarrier(2)
-    def meet(): Unit = gate.await(10, TimeUnit.SECONDS)
+    def meet(): Unit = gate.await(30, TimeUnit.SECONDS)
     val kept = get(9)
-    runPool(63)()
+    runPool(1)()
     val before = GpuScalarCache.reapCount
     withWorker {
       assert(get(1).getScalarHandle == 0)
@@ -195,13 +208,17 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     withWorker(get(7))(t => dead = t.get(30, TimeUnit.SECONDS))
     assert(get(7) ne dead)
     assert(paused.await(30, TimeUnit.SECONDS))
-    withWorker(GpuScalarCache.shutdown { id =>
-      Cuda.setDevice(id)
-      stopping.countDown()
-    }) { task =>
+    withWorker {
+      Thread.currentThread().interrupt()
+      GpuScalarCache.shutdown { id =>
+        if (Cuda.getDevice != id) Cuda.setDevice(id)
+        stopping.countDown()
+      }
+      assert(Thread.interrupted())
+    } { task =>
       try {
         assert(stopping.await(30, TimeUnit.SECONDS) && dead.getScalarHandle != 0)
-        intercept[java.util.concurrent.TimeoutException](task.get(1, TimeUnit.SECONDS))
+        intercept[java.util.concurrent.TimeoutException](task.get(200, TimeUnit.MILLISECONDS))
       } finally resume.countDown()
       task.get(30, TimeUnit.SECONDS)
       assert(dead.getScalarHandle == 0)

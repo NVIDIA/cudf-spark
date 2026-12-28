@@ -17,15 +17,17 @@
 package com.nvidia.spark.rapids
 
 import java.lang.{Boolean => JBoolean, Byte => JByte, Double => JDouble, Float => JFloat, Long => JLong, Short => JShort}
+import java.lang.ref.WeakReference
 import java.math.BigInteger
 import java.time.{LocalDate, OffsetDateTime}
 import java.util
 import java.util.{List => JList, Objects}
-import java.util.concurrent.{CompletableFuture, ExecutorService}
+import java.util.concurrent.{CountDownLatch, ExecutorService, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
 import scala.collection.JavaConverters._
 import scala.reflect.runtime.universe.TypeTag
+import scala.util.control.NonFatal
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostColumnVector, Scalar}
 import ai.rapids.cudf.ast
@@ -58,14 +60,23 @@ import org.apache.spark.unsafe.types.UTF8String
  */
 private[rapids] object GpuScalarCache extends Logging {
   private case class Key(device: Int, dataType: DataType, bits: Any)
+  private val defaultSelect: Int => Unit = device =>
+    if (Cuda.getDevice != device) Cuda.setDevice(device)
   @volatile private var generation = 0L
   private val reapEpoch = new AtomicLong()
   private[rapids] def reapCount: Long = reapEpoch.get()
-  private class Lru(val owner: Thread, reap: Long = 0L)
+  private[rapids] def hasPendingReap: Boolean = pending.get() > 0
+  private class Lru(owner: Thread, reap: Long = 0L)
       extends util.LinkedHashMap[Key, Scalar](16, 0.75f, true) {
-    val epoch = generation
+    private val ownerRef = if (owner == null) null else new WeakReference(owner)
+    val isDisabled: Boolean = owner == null
+    val epoch: Long = generation
     private var cooldown = 1024
-    def isStale: Boolean = epoch != generation || (owner == null && {
+    def isDead: Boolean = {
+      val t = if (ownerRef == null) null else ownerRef.get()
+      t == null || !t.isAlive
+    }
+    def isStale: Boolean = epoch != generation || (isDisabled && {
       val stale = reap != reapEpoch.get() || cooldown <= 0
       if (!stale) cooldown -= 1
       stale
@@ -78,16 +89,21 @@ private[rapids] object GpuScalarCache extends Logging {
   }
   private val local = new ThreadLocal[Lru]
   private val pending = new AtomicInteger()
+  private val reaper: ExecutorService =
+    TrampolineUtil.newDaemonSingleThreadExecutor("GpuScalarCache")
   private var caches = List.empty[Lru]
-  private var reaper: ExecutorService = _
-  private var selectDevice: Int => Unit = _
+  private var selectDevice: Int => Unit = defaultSelect
+  private var maxOwners = 64
   @volatile private var capacity = 0
 
-  def initialize(maxEntries: Int, select: Int => Unit = Cuda.setDevice): Unit = synchronized {
-    if (reaper != null) shutdown()
+  def initialize(
+      maxEntries: Int,
+      select: Int => Unit = defaultSelect,
+      owners: Int = 64): Unit = synchronized {
+    if (capacity > 0 || caches.nonEmpty || pending.get() > 0) shutdown()
     generation += 1
     selectDevice = select
-    reaper = TrampolineUtil.newDaemonSingleThreadExecutor("GpuScalarCache")
+    maxOwners = owners
     capacity = maxEntries
   }
 
@@ -99,40 +115,53 @@ private[rapids] object GpuScalarCache extends Logging {
           Cuda.deviceSynchronize()
         }
       } catch {
-        case e: Exception => logWarning(s"Failed to drain scalars on device $device", e)
+        case NonFatal(e) => logWarning(s"Failed to drain scalars on device $device", e)
       }
     }
   }
 
-  def shutdown(select: Int => Unit = Cuda.setDevice): Unit = synchronized {
+  private def awaitReaper(): Unit = {
+    val done = new CountDownLatch(1)
+    reaper.execute(() => done.countDown())
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+    var interrupted = false
+    var finished = false
+    try {
+      while (!finished && System.nanoTime() - deadline < 0) {
+        try finished = done.await(math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
+        catch { case _: InterruptedException => interrupted = true }
+      }
+      if (!finished) logWarning("Timed out waiting for GpuScalarCache reaper to drain")
+    } finally if (interrupted) Thread.currentThread().interrupt()
+  }
+
+  def shutdown(select: Int => Unit = defaultSelect): Unit = synchronized {
     capacity = 0
     generation += 1
     val retained = caches
     caches = Nil
     release(retained, select)
-    if (reaper != null) {
-      // Registration enqueues under this monitor. Join the FIFO tail even if interrupted.
-      if (pending.get() > 0) CompletableFuture.runAsync(() => (), reaper).join()
-      reaper.shutdown()
-      reaper = null
-    }
+    // Registration enqueues under this monitor. Await the FIFO tail even if interrupted.
+    if (pending.get() > 0) awaitReaper()
   }
 
   private def register(): Lru = synchronized {
     val observedReap = reapEpoch.get()
-    val (dead, live) = caches.partition(c => !c.owner.isAlive)
+    val (dead, live) = caches.partition(_.isDead)
     if (dead.nonEmpty) {
+      val select = selectDevice
       pending.addAndGet(dead.size)
       reaper.execute(() => {
-        try release(dead, selectDevice) finally {
+        try release(dead, select) finally {
           pending.addAndGet(-dead.size)
           reapEpoch.incrementAndGet()
         }
       })
       caches = live
     }
-    val entries = if (capacity <= 0 || live.size + pending.get() >= 64) new Lru(null, observedReap)
-    else {
+    val entries = if (capacity <= 0 || live.size + pending.get() >= maxOwners) {
+      new Lru(null, observedReap)
+    } else {
       caches = new Lru(Thread.currentThread()) :: live
       caches.head
     }
@@ -144,7 +173,7 @@ private[rapids] object GpuScalarCache extends Logging {
     if (capacity <= 0) create else {
       val current = local.get()
       val entries = if (current == null || current.isStale) register() else current
-      if (entries.owner == null) create else {
+      if (entries.isDisabled) create else {
         val key = Key(Cuda.getDevice, t, bits)
         val hit = entries.synchronized { Option(entries.get(key)).map(_.incRefCount()) }
         hit.getOrElse {
