@@ -714,7 +714,7 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     onTaskCompletion(tc)(close())
   }
 
-  private var bufferingFuture: Option[Future[_]] = None
+  private var bufferingFuture: Option[Future[Boolean]] = None
 
   protected val tableOperator: SerializedTableOperator[T, CoalescedHostResult]
 
@@ -732,7 +732,8 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
   }
 
   private def prefetchNextBatch(): Unit = {
-    if (useAsync && prefetch && iter.hasNext) {
+    if (useAsync && prefetch &&
+        (serializedTables.isEmpty || batchByteSize < targetBatchByteSize)) {
       if (executor.isEmpty) {
         executor =
           Some(new ThrottlingExecutor(
@@ -745,10 +746,8 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
           ))
       }
       bufferingFuture = Option(executor.get.submit(
-        () => {
-          NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
-            bufferNextBatch()
-          }
+        () => NvtxRegistry.ASYNC_SHUFFLE_BUFFER {
+          (!serializedTables.isEmpty || iter.hasNext) && { bufferNextBatch(); true }
         },
         targetBatchByteSize // This is just a estimation, may overestimate.
       ))
@@ -760,11 +759,14 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
     if (pendingResultIter.exists(_.hasNext)) {
       true
     } else if (useAsync) {
-      // Don't do any heavy things here to support the async read by
-      // GpuShuffleAsyncCoalesceIterator.
-      // Suppose "iter.hasNext" reads in only a header which should be small
-      // enough to make this a very lightweight operation.
-      bufferingFuture.isDefined || !serializedTables.isEmpty || iter.hasNext
+      // Drain any in-flight host prefetch before checking the input iterator.
+      bufferingFuture match {
+        case Some(f) =>
+          val hasMore = NvtxRegistry.ASYNC_SHUFFLE_BUFFER(f.get())
+          if (!hasMore) bufferingFuture = None
+          hasMore
+        case None => !serializedTables.isEmpty || iter.hasNext
+      }
     } else {
       if (serializedTables.isEmpty && iter.hasNext) {
         NvtxRegistry.ASYNC_SHUFFLE_BUFFER {

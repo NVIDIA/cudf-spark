@@ -16,11 +16,14 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, EOFException}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, EOFException,
+  InputStream, PipedInputStream, PipedOutputStream}
 import java.math.RoundingMode
+import java.util.concurrent.{CountDownLatch, ExecutionException, TimeUnit}
 
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostMemoryBuffer, JCudfSerialization, Rmm, Table}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.io.async.TrafficController
 import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
 import com.nvidia.spark.rapids.jni.kudo.{KudoTable, KudoTableHeader}
@@ -33,6 +36,7 @@ import org.scalatest.time.{Seconds, Span}
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, IntegerType, StringType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -286,13 +290,13 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
       withResource(s.newInstance().serializeStream(out)) { st => st.writeKey(0); st.writeValue(cb) }
       out.toByteArray
     }
-    def deser(bytes: Seq[Array[Byte]], types: Array[DataType] = testTypes):
-        Iterator[ColumnarBatch] = {
-      val in = new ByteArrayInputStream(bytes.flatten.toArray)
+    def deserIn(in: InputStream, types: Array[DataType] = testTypes):
+        Iterator[ColumnarBatch] =
       new GpuColumnarBatchSerializer(noopMetrics, types, kudoMode, kudoEnabled, false)
         .newInstance().deserializeStream(in)
         .asKeyValueIterator.map(_._2).asInstanceOf[Iterator[ColumnarBatch]]
-    }
+    def deser(bytes: Seq[Array[Byte]], types: Array[DataType] = testTypes):
+        Iterator[ColumnarBatch] = deserIn(new ByteArrayInputStream(bytes.flatten.toArray), types)
   }
 
   private val allSerModes: Seq[SerMode] = Seq(
@@ -410,24 +414,32 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
   }
 
   test("failed next header or interrupted submission closes async input exactly once") {
+    TrafficController.shutdown()
     TrafficController.initialize(rapidsConf)
     try {
-      for (interrupt <- Seq(false, true)) {
+      for ((interrupt, target) <- Seq((false, 1L), (false, 0L), (true, 0L))) {
         var closes = 0
         val col = new SerializedTableColumn(new JCudfSerialization.SerializedTableHeader(1), null) {
           override def close(): Unit = closes += 1
         }
-        val input = Iterator.single(new ColumnarBatch(Array(col), 1)) ++ {
+        val first = Iterator.single(new ColumnarBatch(Array(col), 1)).map { cb =>
+          if (interrupt) Thread.currentThread().interrupt()
+          cb
+        }
+        val input = first ++ {
           if (!interrupt) throw new EOFException("truncated header")
-          Thread.currentThread().interrupt()
           Iterator.single(new ColumnarBatch(Array.empty, 1))
         }
-        withResource(new HostShuffleCoalesceIterator(input, 0L, useAsync = true)) { it =>
+        withResource(new HostShuffleCoalesceIterator(input, target, useAsync = true)) { it =>
           if (interrupt) {
             try intercept[InterruptedException](it.next())
             finally Thread.interrupted()
-          } else {
+          } else if (target > 0L) {
             intercept[EOFException](it.next())
+          } else {
+            withResource(it.next())(_ => ())
+            val ex = intercept[ExecutionException](it.hasNext)
+            assert(ex.getCause.isInstanceOf[EOFException])
           }
         }
         assertResult(1)(closes)
@@ -437,6 +449,24 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
       TrafficController.shutdown()
     }
   }
+
+  private def withAsyncTraffic[A](mode: SerMode, cap: Long = -1L)(f: RapidsConf => A): A = {
+    val conf = new RapidsConf(Map(
+      RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key -> mode.kudoEnabled.toString,
+      RapidsConf.SHUFFLE_KUDO_READ_MODE.key -> "CPU",
+      RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key -> "true",
+      RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key -> cap.toString))
+    TrafficController.shutdown()
+    TrafficController.initialize(conf)
+    try f(conf) finally { TrafficController.shutdown(); TrafficController.initialize(rapidsConf) }
+  }
+
+  private def asyncReader(
+      it: Iterator[ColumnarBatch], target: Long, conf: RapidsConf):
+      GpuShuffleAsyncCoalesceIterator =
+    GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
+      it, target, testTypes, CoalesceReadOption(conf), noopMetrics)
+      .asInstanceOf[GpuShuffleAsyncCoalesceIterator]
 
   for {
     mode <- allSerModes.filter(_.kudoMode == RapidsConf.ShuffleKudoMode.CPU)
@@ -449,39 +479,77 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
           val size = withResource(mode.deser(Seq(bytes)).next())(
             GpuShuffleCoalesceUtils.getSerializedBufferSize).toInt
           assert(size > 0)
-          val conf = new RapidsConf(Map(
-            RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key -> mode.kudoEnabled.toString,
-            RapidsConf.SHUFFLE_KUDO_READ_MODE.key -> "CPU",
-            RapidsConf.SHUFFLE_ASYNC_READ_ENABLED.key -> "true",
-            RapidsConf.ASYNC_READ_MAX_IN_FLIGHT_HOST_MEMORY_BYTES.key -> size.toString))
-          TrafficController.shutdown()
-          TrafficController.initialize(conf)
-          val caller = Thread.currentThread()
-          var callerReads = 0
-          val batches = mode.deser(Seq.fill(full)(bytes)) ++ Iterator.fill(zeros)(
-            makeZeroRowBatch(mode))
-          val input = batches.map { cb =>
-            if (Thread.currentThread() eq caller) callerReads += 1
-            cb
-          }
-          val it = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
-            input, size, testTypes, CoalesceReadOption(conf), noopMetrics)
-          withResource(it.asInstanceOf[GpuShuffleAsyncCoalesceIterator]) { reader =>
-            implicit val signaler: Signaler = ThreadSignaler
-            failAfter(Span(10, Seconds)) {
-              assert(reader.hasNext && callerReads == 0)
-              for (_ <- 1 to full) withResource(reader.next())(compareBatches(orig, _))
-              if (zeros > 0) withResource(reader.next()) { empty =>
-                assertResult(0)(empty.numRows())
-                assertResult(testTypes.toSeq)(GpuColumnVector.extractTypes(empty).toSeq)
-              }
-              assert(!reader.hasNext)
-              assertResult(if (full == 0) zeros else 1)(callerReads)
-              val outputs = full + (if (zeros > 0) 1 else 0)
-              assertResult(outputs - 1)(reader.executor.stats.numTasksScheduled)
+          withAsyncTraffic(mode, size) { conf =>
+            val caller = Thread.currentThread()
+            var callerReads = 0
+            val batches = mode.deser(Seq.fill(full)(bytes)) ++ Iterator.fill(zeros)(
+              makeZeroRowBatch(mode))
+            val input = batches.map { cb =>
+              if (Thread.currentThread() eq caller) callerReads += 1
+              cb
             }
+            withResource(asyncReader(input, size, conf)) { reader =>
+              implicit val signaler: Signaler = ThreadSignaler
+              failAfter(Span(10, Seconds)) {
+                assert(reader.hasNext && callerReads == 0)
+                for (_ <- 1 to full) withResource(reader.next())(compareBatches(orig, _))
+                if (zeros > 0) withResource(reader.next()) { empty =>
+                  assertResult(0)(empty.numRows())
+                  assertResult(testTypes.toSeq)(GpuColumnVector.extractTypes(empty).toSeq)
+                }
+                assert(!reader.hasNext)
+                assertResult(if (full == 0) zeros else 1)(callerReads)
+                val outputs = full + (if (zeros > 0) 1 else 0)
+                assertResult(outputs)(reader.executor.stats.numTasksScheduled)
+              }
+            }
+            assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
           }
-          assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
+        }
+      }
+    }
+  }
+
+  test("async JCudf returns ready first batch without holding GPU permit on blocking next header") {
+    withKudoSession {
+      withResource(buildBatch()) { orig =>
+        val jcudfMode = allSerModes.last
+        val batchBytes = jcudfMode.ser(orig)
+        val dataLen = new JCudfSerialization.SerializedTableHeader(
+          new DataInputStream(new ByteArrayInputStream(batchBytes))).getDataLen
+        for (cap <- Seq(-1L, dataLen)) withAsyncTraffic(jcudfMode, cap) { conf =>
+          val (tc1, tc2) = (new MockTaskContext(101L, 0), new MockTaskContext(102L, 1))
+          val pipedOut = new PipedOutputStream()
+          val pipedIn = new PipedInputStream(pipedOut, 64 * 1024)
+          var reader: GpuShuffleAsyncCoalesceIterator = null
+          try {
+            TrampolineUtil.setTaskContext(tc1)
+            pipedOut.write(batchBytes)
+            pipedOut.flush()
+            reader = asyncReader(jcudfMode.deserIn(pipedIn), dataLen, conf)
+            implicit val signaler: Signaler = ThreadSignaler
+            failAfter(Span(5, Seconds)) {
+              withResource(reader.next())(compareBatches(orig, _))
+              GpuSemaphore.releaseIfNecessary(tc1)
+              val otherAcquired = new CountDownLatch(1)
+              val other = new Thread(() => {
+                TrampolineUtil.setTaskContext(tc2)
+                try { GpuSemaphore.acquireIfNecessary(tc2); otherAcquired.countDown() }
+                finally { GpuSemaphore.releaseIfNecessary(tc2); TrampolineUtil.unsetTaskContext() }
+              })
+              other.start()
+              assert(otherAcquired.await(5, TimeUnit.SECONDS))
+              other.join(5000)
+              pipedOut.write(batchBytes)
+              pipedOut.close()
+              withResource(reader.next())(compareBatches(orig, _))
+              assert(!reader.hasNext)
+            }
+          } finally {
+            GpuSemaphore.releaseIfNecessary(tc1)
+            TrampolineUtil.unsetTaskContext()
+            Seq[AutoCloseable](pipedOut, reader, pipedIn).safeClose()
+          }
         }
       }
     }
