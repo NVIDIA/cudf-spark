@@ -36,14 +36,15 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, ExprId, If, NamedExpression, SortOrder}
 import org.apache.spark.sql.catalyst.expressions.aggregate._
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, UnspecifiedDistribution}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression}
+import org.apache.spark.sql.rapids.aggregate.{AggregateResultIds, CudfAggregate, GpuAggregateExpression}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -1195,6 +1196,35 @@ abstract class GpuBaseAggregateMeta[INPUT <: SparkPlan](
     rule: DataFromReplacementRule) extends SparkPlanMeta[INPUT](plan, conf, parent, rule) {
 
   val agg: BaseAggregateExec
+
+  // Spark removes FILTER from merge stages. Index the original filters once per plan node:
+  // dropDuplicates can produce one first() for every non-key column.
+  private lazy val firstLastFilters = {
+    val filters = mutable.HashMap.empty[(ExprId, Class[_]), Boolean]
+    val linkedPlan = agg.logicalLink.map {
+      case stage: LogicalQueryStage => stage.logicalPlan
+      case plan => plan
+    }
+    linkedPlan.collect { case a: Aggregate => a }.foreach { logical =>
+      logical.aggregateExpressions.foreach(_.foreach {
+        case ae: AggregateExpression if ae.aggregateFunction.isInstanceOf[First] ||
+            ae.aggregateFunction.isInstanceOf[Last] =>
+          AggregateResultIds.single(ae).foreach { id =>
+            val key: (ExprId, Class[_]) = (id, ae.aggregateFunction.getClass)
+            // Any filtered occurrence requires the packed merge.
+            filters(key) = ae.filter.isDefined || filters.getOrElse(key, false)
+          }
+        case _ =>
+      })
+    }
+    filters
+  }
+
+  // Keep the packed merge when the original filter cannot be determined.
+  private[rapids] def mayHaveFirstLastFilter(expr: AggregateExpression): Boolean =
+    AggregateResultIds.single(expr).forall { id =>
+      firstLastFilters.getOrElse((id, expr.aggregateFunction.getClass), true)
+    }
 
   val groupingExpressions: Seq[BaseExprMeta[_]] =
     agg.groupingExpressions.map(GpuOverrides.wrapExpr(_, conf, Some(this)))

@@ -21,8 +21,6 @@ import com.nvidia.spark.rapids.shims._
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
-import org.apache.spark.sql.catalyst.plans.logical.Aggregate
-import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids._
 import org.apache.spark.sql.rapids.aggregate._
@@ -365,24 +363,7 @@ private object GpuFirstLastMetaUtils {
                 case Partial | Complete =>
                   aggExpr.filter.isDefined
                 case PartialMerge | Final =>
-                  // Spark strips FILTER from merge stages. Match this function's resultId
-                  // in the logical aggregate, independently of other first/last calls.
-                  // Keep the packed merge if the original filter cannot be determined.
-                  // AQE can replace the final aggregate's logical link with its stage.
-                  val linkedPlan = aggExec.logicalLink.map {
-                    case stage: LogicalQueryStage => stage.logicalPlan
-                    case plan => plan
-                  }
-                  val filters = for {
-                    id <- AggregateResultIds.single(aggExpr)
-                    logical <- linkedPlan.collect { case a: Aggregate => a }
-                  } yield logical.aggregateExpressions.flatMap(_.collect {
-                    case ae: AggregateExpression
-                        if ae.aggregateFunction.getClass == aggExpr.aggregateFunction.getClass &&
-                            AggregateResultIds.single(ae).contains(id) =>
-                      ae.filter.isDefined
-                  })
-                  !filters.exists(flags => flags.nonEmpty && !flags.contains(true))
+                  aggExecMeta.mayHaveFirstLastFilter(aggExpr)
               }
             }
           case _ => true
