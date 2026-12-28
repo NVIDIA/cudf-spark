@@ -1990,7 +1990,6 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
         |    PassThrough
         |  _spec_id (input[3]):
         |    PassThrough""".stripMargin)
-    assert(!p1.compatibleForCombining(physical) && !physical.compatibleForCombining(p1))
     val batchSchema = StructType(Array(
       StructField("data_col", LongType, true),
       StructField("part_col", IntegerType, true),

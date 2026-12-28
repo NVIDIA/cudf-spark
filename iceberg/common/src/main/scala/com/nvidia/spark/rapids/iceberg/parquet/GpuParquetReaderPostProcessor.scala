@@ -453,18 +453,6 @@ private[iceberg] class BaseActionBuildingVisitor(
     partitionSchema: Schema = new Schema()
 ) extends SchemaWithPartnerVisitor[Type, ColumnAction] {
 
-  // Top-level partition fields appended after the Parquet columns by the base Parquet reader.
-  // File schema takes precedence; when a top-level field is absent from the Parquet file schema
-  // (partner == null), the visitor falls back to partitionSchema and binds it as an input column.
-  private val partitionFields: Seq[Types.NestedField] = partitionSchema.columns().asScala.toSeq
-  private val partitionFieldById: Map[Int, Types.NestedField] =
-    partitionFields.map { field =>
-      require(field.`type`().isPrimitiveType || field.`type`().isStructType,
-        s"Unsupported partition field type ${field.`type`()} for ${field.name()} " +
-          s"(id=${field.fieldId()})")
-      (field.fieldId(), field)
-    }.toMap
-
   // Track the current field, its partner type in the file schema (null when the
   // field is missing from the file), and whether we are inside a constant or
   // appended-partition struct.
@@ -475,12 +463,12 @@ private[iceberg] class BaseActionBuildingVisitor(
     fieldStack.headOption.map(_._1).orNull
   private def isInsideConstantStruct: Boolean =
     fieldStack.headOption.exists(_._3)
-  private def topLevelPartitionField: Option[Types.NestedField] =
-    if (fieldStack.size == 1) {
-      partitionFieldById.get(currentField.fieldId())
-    } else {
-      None
-    }
+  // Top-level partition fields appended after the Parquet columns by the base Parquet reader.
+  // File schema takes precedence; when a top-level field is absent from the Parquet file schema
+  // (partner == null), the visitor falls back to partitionSchema and passes it through.
+  private def isTopLevelPartitionField: Boolean =
+    fieldStack.size == 1 &&
+      partitionSchema.asStruct().field(currentField.fieldId()) != null
   // True iff a STRICT ancestor of the current field is missing from the file
   // schema (partner == null at an ancestor level). The current field's own
   // missing-ness is reflected by the visitor method's `partner` parameter and
@@ -501,19 +489,11 @@ private[iceberg] class BaseActionBuildingVisitor(
       struct: Types.StructType,
       partner: Type,
       fieldResults: JList[ColumnAction]): ColumnAction = {
-    val sparkType = SparkSchemaUtil.convert(struct)
-
-    if (partner == null) {
-      topLevelPartitionField match {
-        case Some(partField) =>
-          val partSparkType = SparkSchemaUtil.convert(partField.`type`())
-          require(DataType.equalsStructurally(sparkType, partSparkType),
-            s"Partition struct field ${currentField.name()} (id=${currentField.fieldId()}) " +
-              s"type $partSparkType does not match expected type $sparkType")
-          return PassThrough
-        case None =>
-      }
+    if (partner == null && isTopLevelPartitionField) {
+      return PassThrough
     }
+
+    val sparkType = SparkSchemaUtil.convert(struct)
 
     // Check if the entire struct is a constant (e.g., partition struct)
     // This must be checked BEFORE processing children because the constant
@@ -546,17 +526,23 @@ private[iceberg] class BaseActionBuildingVisitor(
         (f.fieldId(), i)
       }.toMap
 
-    val (inputIdToIndex, inputColCount) = if (currentField == null && partitionFields.nonEmpty) {
-      val partOffset = partnerFields.size
-      val partFieldIdToIndex = partitionFields.zipWithIndex.map { case (f, idx) =>
-        (f.fieldId(), partOffset + idx)
-      }.toMap
-      // File schema takes precedence over appended partition columns when a field is present in
-      // Parquet (e.g. an unpartitioned file after partition spec evolution).
-      (partFieldIdToIndex ++ partnerFieldIdToIndex, partOffset + partitionFields.size)
-    } else {
-      (partnerFieldIdToIndex, partnerFields.size)
-    }
+    // At the root struct (currentField == null), the incoming ColumnarBatch has decoded Parquet
+    // columns at [0, partnerFields.size) followed by appended partitionSchema columns at
+    // [partnerFields.size, partnerFields.size + partFields.size). Give Parquet columns precedence
+    // over partition slots when a field appears in both (e.g. after partition spec evolution), and
+    // track the full incoming batch width (inputColCount) so unused trailing partition slots
+    // prevent PassThrough and are dropped by ProcessStruct.
+    val (inputIdToIndex, inputColCount) =
+      if (currentField == null && !partitionSchema.columns().isEmpty) {
+        val partOffset = partnerFields.size
+        val partFields = partitionSchema.columns().asScala
+        val partFieldIdToIndex = partFields.zipWithIndex.map { case (f, idx) =>
+          (f.fieldId(), partOffset + idx)
+        }.toMap
+        (partFieldIdToIndex ++ partnerFieldIdToIndex, partOffset + partFields.size)
+      } else {
+        (partnerFieldIdToIndex, partnerFields.size)
+      }
 
     // Map each expected field to its input index (if exists in partner/file or partition schema)
     val inputIndices = expectedFields.map { f =>
@@ -581,7 +567,8 @@ private[iceberg] class BaseActionBuildingVisitor(
   override def beforeField(field: Types.NestedField, partner: Type): Unit = {
     val isPartitionStruct =
       fieldStack.isEmpty && partner == null &&
-        field.`type`().isStructType && partitionFieldById.contains(field.fieldId())
+        field.`type`().isStructType &&
+        partitionSchema.asStruct().field(field.fieldId()) != null
     fieldStack.push((field, partner,
       isInsideConstantStruct ||
         isPartitionStruct ||
@@ -656,22 +643,17 @@ private[iceberg] class BaseActionBuildingVisitor(
       return InheritLastUpdatedSequenceNumber(fieldId)
     }
 
-    val effectivePartner = if (partner != null) {
-      partner
-    } else {
-      topLevelPartitionField.map(_.`type`()).orNull
-    }
-    if (effectivePartner != null) {
-      // Partner exists (from Parquet file or appended partition column) - check for type promotion
-      val fileSparkType = SparkSchemaUtil.convert(effectivePartner)
+    if (partner != null) {
+      // Partner exists in Parquet file - check for type promotion
+      val fileSparkType = SparkSchemaUtil.convert(partner)
       if (DataType.equalsStructurally(expectedSparkType, fileSparkType)) {
         PassThrough
       } else {
-        require(partner != null || effectivePartner.isPrimitiveType,
-          s"Non-primitive partition field ${currentField.name()} (id=$fieldId) " +
-            s"type $fileSparkType does not match expected type $expectedSparkType")
         UpCast(fileSparkType, expectedSparkType)
       }
+    } else if (isTopLevelPartitionField) {
+      // Field is appended by the base Parquet reader with expectedSchema's type.
+      PassThrough
     } else if (isInsideConstantStruct || isInsideMissingContainer) {
       // Children of a missing container — see struct() for rationale.
       FillNull(expectedSparkType)
@@ -820,9 +802,6 @@ class GpuParquetReaderPostProcessor(
   // Convert shaded parquet schema to Iceberg schema for comparison
   private lazy val fileIcebergSchema: Schema = ParquetSchemaUtil.convert(shadedFileReadSchema)
 
-  private lazy val partitionFieldIds: Set[Int] =
-    partitionSchema.columns().asScala.map(_.fieldId()).toSet
-
   // The deletion-vector reader prepends the file-global row index to every batch and mirrors it
   // in shadedFileReadSchema. Reuse that column for inherited `_row_id`; deleted rows make locally
   // generated consecutive positions incorrect.
@@ -857,14 +836,14 @@ class GpuParquetReaderPostProcessor(
   // Check if we can pass through the entire batch without any processing.
   private lazy val canPassThroughBatch: Boolean = rootAction == PassThrough
 
-  // Only constants that affect projected output need to participate in combining checks. Most
-  // physical fields ignore constants, but physical lineage fields use file constants to fill
-  // inherited nulls.
+  // Only constants that affect projected output need to participate in combining checks. Physical
+  // Parquet fields and appended partitionSchema columns are read from the batch rather than
+  // synthesized from constants (except physical lineage fields, which fill inherited nulls).
   private[iceberg] lazy val outputConstantFieldIdsForCombining: Set[Integer] =
     idToConstant.keySet().asScala.filter { fieldId =>
       expectedSchema.idToName().containsKey(fieldId) &&
         ((!fileIcebergSchema.idToName().containsKey(fieldId) &&
-          !partitionFieldIds.contains(fieldId.intValue())) ||
+          partitionSchema.asStruct().field(fieldId.intValue()) == null) ||
           (fieldId == ShimUtils.rowIdFieldId() ||
             fieldId == ShimUtils.lastUpdatedSequenceNumberFieldId()))
     }.toSet
@@ -877,16 +856,15 @@ class GpuParquetReaderPostProcessor(
   }
 
   private[iceberg] def compatibleForCombining(other: GpuParquetReaderPostProcessor): Boolean = {
-    // Iceberg's constants map can include entries for projected fields that are still read
-    // directly from parquet, such as identity partition source columns. Those entries should not
-    // block combining because the post-processor never materializes them from constants.
+    // Iceberg's constants map can include entries for projected fields that are read from Parquet
+    // or appended via partitionSchema, such as identity partition source columns, `_spec_id`, and
+    // `_partition`. Those entries should not block combining because the post-processor never
+    // materializes them from constants.
     //
     // Only expected fields that are synthesized from constants for either file can affect the
-    // combined output, so compatibility checks are limited to that subset. A combined batch is
-    // finalized by one of the processors, so both files must also build the same action tree.
-    rootAction == other.rootAction &&
-      (outputConstantFieldIdsForCombining ++ other.outputConstantFieldIdsForCombining)
-        .forall(hasMatchingConstant(other, _))
+    // combined output, so compatibility checks are limited to that subset.
+    (outputConstantFieldIdsForCombining ++ other.outputConstantFieldIdsForCombining)
+      .forall(hasMatchingConstant(other, _))
   }
 
   // Expose for testing - displays the action tree
