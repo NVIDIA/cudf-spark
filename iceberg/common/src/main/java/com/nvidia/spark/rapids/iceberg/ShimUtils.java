@@ -183,6 +183,12 @@ public class ShimUtils {
 
     public static SchemaWithPartnerVisitor<Type, ColumnAction> newActionBuildingVisitor(
             Map<Integer, ?> idToConstant) {
-        return IMPL.newActionBuildingVisitor(idToConstant);
+        return newActionBuildingVisitor(idToConstant, new Schema());
+    }
+
+    public static SchemaWithPartnerVisitor<Type, ColumnAction> newActionBuildingVisitor(
+            Map<Integer, ?> idToConstant,
+            Schema partitionSchema) {
+        return IMPL.newActionBuildingVisitor(idToConstant, partitionSchema);
     }
 }

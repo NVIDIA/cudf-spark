@@ -19,14 +19,17 @@ package com.nvidia.spark.rapids.iceberg.iceberg110x
 import java.util.{Map => JMap}
 
 import com.nvidia.spark.rapids.iceberg.parquet.{BaseActionBuildingVisitor, ColumnAction}
+import org.apache.iceberg.Schema
 import org.apache.iceberg.types.{Type, Types}
 
 /**
  * Iceberg visits Variant separately from primitive types, and its default callback throws.
  * Route Variant through the shared leaf action builder to apply the same missing-field rules.
  */
-private[iceberg] class ActionBuildingVisitor(idToConstant: JMap[Integer, _])
-    extends BaseActionBuildingVisitor(idToConstant) {
+private[iceberg] class ActionBuildingVisitor(
+    idToConstant: JMap[Integer, _],
+    partitionSchema: Schema = new Schema())
+    extends BaseActionBuildingVisitor(idToConstant, partitionSchema) {
 
   override def variant(variant: Types.VariantType, partner: Type): ColumnAction = {
     buildLeafAction(variant, partner)

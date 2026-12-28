@@ -449,8 +449,23 @@ private[iceberg] object MissingFieldActionBuilder {
  * Tracks current field context to handle missing leaf fields and containers.
  */
 private[iceberg] class BaseActionBuildingVisitor(
-    idToConstant: JMap[Integer, _]
+    idToConstant: JMap[Integer, _],
+    partitionSchema: Schema = new Schema()
 ) extends SchemaWithPartnerVisitor[Type, ColumnAction] {
+
+  // Top-level partition fields appended after the Parquet columns by the base Parquet reader.
+  // Only fields present in this file's idToConstant are active; inactive slots (after partition
+  // spec evolution) stay unbound so they resolve from Parquet or missing-field rules and their
+  // placeholder columns are dropped at the root struct.
+  private val partitionFields: Seq[Types.NestedField] = partitionSchema.columns().asScala.toSeq
+  private val activePartitionFields: Map[Int, Types.NestedField] =
+    partitionFields.collect {
+      case field if idToConstant.containsKey(field.fieldId()) =>
+        require(field.`type`().isPrimitiveType || field.`type`().isStructType,
+          s"Unsupported partition field type ${field.`type`()} for ${field.name()} " +
+            s"(id=${field.fieldId()})")
+        (field.fieldId(), field)
+    }.toMap
 
   // Track the current field, its partner type in the file schema (null when the
   // field is missing from the file), and whether we are inside a constant struct.
@@ -461,6 +476,12 @@ private[iceberg] class BaseActionBuildingVisitor(
     fieldStack.headOption.map(_._1).orNull
   private def isInsideConstantStruct: Boolean =
     fieldStack.headOption.exists(_._3)
+  private def activeTopLevelPartitionField: Option[Types.NestedField] =
+    if (fieldStack.size == 1) {
+      activePartitionFields.get(currentField.fieldId())
+    } else {
+      None
+    }
   // True iff a STRICT ancestor of the current field is missing from the file
   // schema (partner == null at an ancestor level). The current field's own
   // missing-ness is reflected by the visitor method's `partner` parameter and
@@ -482,6 +503,16 @@ private[iceberg] class BaseActionBuildingVisitor(
       partner: Type,
       fieldResults: JList[ColumnAction]): ColumnAction = {
     val sparkType = SparkSchemaUtil.convert(struct)
+
+    activeTopLevelPartitionField match {
+      case Some(partField) =>
+        val partSparkType = SparkSchemaUtil.convert(partField.`type`())
+        require(DataType.equalsStructurally(sparkType, partSparkType),
+          s"Partition struct field ${currentField.name()} (id=${currentField.fieldId()}) " +
+            s"type $partSparkType does not match expected type $sparkType")
+        return PassThrough
+      case None =>
+    }
 
     // Check if the entire struct is a constant (e.g., partition struct)
     // This must be checked BEFORE processing children because the constant
@@ -506,22 +537,37 @@ private[iceberg] class BaseActionBuildingVisitor(
 
     val actions = fieldResults.asScala.toSeq
     val expectedFields = struct.fields().asScala
+    val partnerFields = partner.asStructType().fields().asScala
 
     // Build input indices mapping from expected field ID to partner (file) field position
     val partnerFieldIdToIndex: Map[Int, Int] =
-      partner.asStructType().fields().asScala.zipWithIndex.map { case (f, i) =>
-        f.fieldId() -> i
+      partnerFields.zipWithIndex.map { case (f, i) =>
+        (f.fieldId(), i)
       }.toMap
 
-    // Map each expected field to its input index (if exists in partner/file)
+    val (inputIdToIndex, inputColCount) = if (currentField == null && partitionFields.nonEmpty) {
+      val partOffset = partnerFields.size
+      val activePartIndices = partitionFields.zipWithIndex.collect {
+        case (f, idx) if idToConstant.containsKey(f.fieldId()) =>
+          require(!partnerFieldIdToIndex.contains(f.fieldId()),
+            s"Active partition field ${f.name()} (id=${f.fieldId()}) must not also " +
+              "appear in the Parquet file read schema")
+          (f.fieldId(), partOffset + idx)
+      }
+      (partnerFieldIdToIndex ++ activePartIndices, partOffset + partitionFields.size)
+    } else {
+      (partnerFieldIdToIndex, partnerFields.size)
+    }
+
+    // Map each expected field to its input index (if exists in partner/file or active partition)
     val inputIndices = expectedFields.map { f =>
-      partnerFieldIdToIndex.get(f.fieldId())
+      inputIdToIndex.get(f.fieldId())
     }.toSeq
 
     // Check if all PassThrough AND indices are sequential - can simplify to PassThrough
     // Note: must have at least one field and all must come from input to pass through
-    val canPassThrough = actions.nonEmpty && 
-      expectedFields.size == partner.asStructType().fields().size() &&
+    val canPassThrough = actions.nonEmpty &&
+      expectedFields.size == inputColCount &&
       actions.forall(_ == PassThrough) &&
       inputIndices.forall(_.isDefined) &&
       inputIndices.zipWithIndex.forall { case (optIdx, i) => optIdx.contains(i) }
@@ -534,6 +580,11 @@ private[iceberg] class BaseActionBuildingVisitor(
   }
 
   override def beforeField(field: Types.NestedField, partner: Type): Unit = {
+    if (fieldStack.isEmpty && activePartitionFields.contains(field.fieldId())) {
+      require(partner == null,
+        s"Active partition field ${field.name()} (id=${field.fieldId()}) must not also " +
+          "appear in the Parquet file read schema")
+    }
     fieldStack.push((field, partner,
       isInsideConstantStruct ||
         (field.`type`().isStructType && idToConstant.containsKey(field.fieldId()))))
@@ -607,12 +658,17 @@ private[iceberg] class BaseActionBuildingVisitor(
       return InheritLastUpdatedSequenceNumber(fieldId)
     }
 
-    if (partner != null) {
-      // Partner exists - check for type promotion
-      val fileSparkType = SparkSchemaUtil.convert(partner)
+    val activePartType = activeTopLevelPartitionField.map(_.`type`())
+    val effectivePartner = activePartType.getOrElse(partner)
+    if (effectivePartner != null) {
+      // Partner exists (from Parquet file or appended partition column) - check for type promotion
+      val fileSparkType = SparkSchemaUtil.convert(effectivePartner)
       if (DataType.equalsStructurally(expectedSparkType, fileSparkType)) {
         PassThrough
       } else {
+        require(activePartType.isEmpty || effectivePartner.isPrimitiveType,
+          s"Non-primitive partition field ${currentField.name()} (id=$fieldId) " +
+            s"type $fileSparkType does not match expected type $expectedSparkType")
         UpCast(fileSparkType, expectedSparkType)
       }
     } else if (isInsideConstantStruct || isInsideMissingContainer) {
@@ -763,21 +819,8 @@ class GpuParquetReaderPostProcessor(
   // Convert shaded parquet schema to Iceberg schema for comparison
   private lazy val fileIcebergSchema: Schema = ParquetSchemaUtil.convert(shadedFileReadSchema)
 
-  // Map active partition field IDs (those present in this file's idToConstant) to their
-  // Iceberg field definition and appended input column index after the decoded Parquet columns.
-  // Inactive partition slots (absent from idToConstant after partition spec evolution) are
-  // omitted here so the base action resolves them from Parquet or missing-field rules instead
-  // of binding to their null placeholder column.
-  private lazy val activePartitionFields: Map[Int, (Types.NestedField, Int)] = {
-    val offset = fileIcebergSchema.columns().size()
-    partitionSchema.columns().asScala.zipWithIndex.collect {
-      case (field, idx) if idToConstant.containsKey(field.fieldId()) =>
-        require(!fileIcebergSchema.idToName().containsKey(field.fieldId()),
-          s"Active partition field ${field.name()} (id=${field.fieldId()}) must not also " +
-            "appear in the Parquet file read schema")
-        (field.fieldId(), (field, offset + idx))
-    }.toMap
-  }
+  private lazy val partitionFieldIds: Set[Int] =
+    partitionSchema.columns().asScala.map(_.fieldId()).toSet
 
   // The deletion-vector reader prepends the file-global row index to every batch and mirrors it
   // in shadedFileReadSchema. Reuse that column for inherited `_row_id`; deleted rows make locally
@@ -796,61 +839,15 @@ class GpuParquetReaderPostProcessor(
     }
   }
 
-  // Pre-compute action tree by visiting expected schema with file schema as partner, then bind
-  // any active partition columns appended by the base Parquet reader.
+  // Pre-compute action tree by visiting expected schema with file schema as partner
   private lazy val rootAction: ColumnAction = buildActionTimeMetric.ns {
-    val visitor = ShimUtils.newActionBuildingVisitor(idToConstant)
+    val visitor = ShimUtils.newActionBuildingVisitor(idToConstant, partitionSchema)
     val accessors = new FileSchemaAccessors()
-    val baseAction = SchemaWithPartnerVisitor.visit(
+    SchemaWithPartnerVisitor.visit(
       expectedSchema.asStruct(),
       fileIcebergSchema.asStruct(),
       visitor,
       accessors)
-    bindPartitionColumns(baseAction)
-  }
-
-  private def bindPartitionColumns(baseAction: ColumnAction): ColumnAction = {
-    val partColCount = partitionSchema.columns().size()
-    if (partColCount == 0) {
-      baseAction
-    } else {
-      val (baseActions, baseIndices) = baseAction match {
-        case PassThrough =>
-          (Seq.fill(expectedFields.size)(PassThrough: ColumnAction),
-            expectedFields.indices.map(Some(_)))
-        case ProcessStruct(actions, indices) =>
-          (actions, indices)
-        case other =>
-          throw new IllegalStateException(
-            "Root action must be ProcessStruct or PassThrough, but got: " +
-              other.getClass.getSimpleName)
-      }
-      val (actions, indices) = expectedFields.zipWithIndex.map { case (field, i) =>
-        activePartitionFields.get(field.fieldId()) match {
-          case Some((partField, inputIdx)) =>
-            val partSparkType = SparkSchemaUtil.convert(partField.`type`())
-            val action: ColumnAction =
-              if (DataType.equalsStructurally(expectedSparkTypes(i), partSparkType)) {
-                PassThrough
-              } else {
-                require(partField.`type`().isPrimitiveType,
-                  s"Non-primitive partition field ${field.name()} (id=${field.fieldId()}) " +
-                    s"type $partSparkType does not match expected type ${expectedSparkTypes(i)}")
-                UpCast(partSparkType, expectedSparkTypes(i))
-              }
-            (action, Some(inputIdx))
-          case None =>
-            (baseActions(i), baseIndices(i))
-        }
-      }.toVector.unzip
-
-      val totalInputCols = fileIcebergSchema.columns().size() + partColCount
-      val canPassThrough = actions.nonEmpty &&
-        expectedFields.size == totalInputCols &&
-        actions.forall(_ == PassThrough) &&
-        indices.zipWithIndex.forall { case (optIdx, i) => optIdx.contains(i) }
-      if (canPassThrough) PassThrough else ProcessStruct(actions, indices)
-    }
   }
 
   private lazy val expectedFields = expectedSchema.asStruct().fields().asScala
@@ -866,7 +863,7 @@ class GpuParquetReaderPostProcessor(
     idToConstant.keySet().asScala.filter { fieldId =>
       expectedSchema.idToName().containsKey(fieldId) &&
         ((!fileIcebergSchema.idToName().containsKey(fieldId) &&
-          !activePartitionFields.contains(fieldId.intValue())) ||
+          !partitionFieldIds.contains(fieldId.intValue())) ||
           (fieldId == ShimUtils.rowIdFieldId() ||
             fieldId == ShimUtils.lastUpdatedSequenceNumberFieldId()))
     }.toSet
