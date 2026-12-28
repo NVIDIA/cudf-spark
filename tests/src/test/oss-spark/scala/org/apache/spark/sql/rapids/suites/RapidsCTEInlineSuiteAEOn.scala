@@ -16,12 +16,15 @@
 
 package org.apache.spark.sql.rapids.suites
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.CTEInlineSuiteAEOn
 import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, SharedSuite, SuiteTestSettings}
 
 class RapidsCTEInlineSuiteAEOn
     extends CTEInlineSuiteAEOn with RapidsSQLTestsTrait with SharedSuite {
   override protected def suiteSettings = RapidsCTEInlineSuiteAEOn
+
+  override def sparkConf: SparkConf = retainShuffleFiles(super.sparkConf)
 }
 
 object RapidsCTEInlineSuiteAEOn

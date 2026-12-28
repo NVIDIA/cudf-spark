@@ -16,6 +16,7 @@
 
 package org.apache.spark.sql.rapids.suites
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.parquet.ParquetSchemaPruningSuite
@@ -29,6 +30,8 @@ class RapidsParquetSchemaPruningSuite
     with RapidsSchemaPruningTestUtils
     with SharedSuite {
   override protected def suiteSettings = RapidsParquetSchemaPruningSuite
+
+  override def sparkConf: SparkConf = retainShuffleFiles(super.sparkConf)
 
   override protected def checkScan(
       df: DataFrame,

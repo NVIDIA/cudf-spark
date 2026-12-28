@@ -34,7 +34,7 @@ class RapidsOrcV2SchemaPruningSuite
   override protected def suiteSettings = RapidsOrcV2SchemaPruningSuite
 
   override def sparkConf: SparkConf =
-    super.sparkConf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
+    retainShuffleFiles(super.sparkConf).set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
 
   override protected def checkScan(
       df: DataFrame,

@@ -16,6 +16,7 @@
 
 package org.apache.spark.sql.rapids.suites
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.datasources.orc.OrcV1SchemaPruningSuite
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
@@ -28,6 +29,8 @@ class RapidsOrcV1SchemaPruningSuite
     with RapidsSchemaPruningTestUtils
     with SharedSuite {
   override protected def suiteSettings = RapidsOrcV1SchemaPruningSuite
+
+  override def sparkConf: SparkConf = retainShuffleFiles(super.sparkConf)
 
   override protected def checkScan(
       df: DataFrame,

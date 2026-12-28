@@ -82,6 +82,12 @@ trait RapidsSQLTestsBaseTrait extends SharedSparkSession with RapidsTestsBaseTra
     }
   }
 
+  // Spark 4.1+ can delete shuffle files after each action in testing mode. Suites that run
+  // multiple actions on the same DataFrame need the original round-robin shuffle output:
+  // the GPU cannot safely recompute it after a reader has started.
+  protected def retainShuffleFiles(conf: SparkConf): SparkConf =
+    conf.setIfMissing("spark.sql.classic.shuffleDependency.fileCleanup.enabled", "false")
+
   override def sparkConf: SparkConf = {
     RapidsSQLTestsBaseTrait.nativeSparkConf(super.sparkConf, warehouse,
       suiteSettings.strictGpuValidation)
