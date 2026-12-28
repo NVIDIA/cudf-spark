@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
 import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy, UnaryExecNode}
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionRetryable
 import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -207,8 +208,8 @@ case class GpuRapidsProcessDeltaMergeJoinExec(
     val localNoopCopyOutput = boundNoopCopyOutput
     val localDeleteRowOutput = boundDeleteRowOutput
     val localRowDroppedColumnIndex = rowDroppedColumnIndex
-    child.executeColumnar().mapPartitions { iter =>
-      new GpuRapidsProcessDeltaMergeJoinIterator(
+    child.executeColumnar().mapPartitionsWithIndex { (partIndex, iter) =>
+      val mergeIter = new GpuRapidsProcessDeltaMergeJoinIterator(
         iter = iter,
         inputTypes = localInputTypes,
         output = localOutput,
@@ -225,6 +226,8 @@ case class GpuRapidsProcessDeltaMergeJoinExec(
         deleteRowOutput = localDeleteRowOutput,
         metrics = allMetrics,
         rowDroppedColumnIndex = localRowDroppedColumnIndex)
+      mergeIter.initializeNondeterministic(partIndex)
+      mergeIter
     }
   }
 
@@ -253,6 +256,13 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     extends Iterator[ColumnarBatch] with AutoCloseable {
 
   private[this] val intermediateTypes: Array[DataType] = noopCopyOutput.map(_.dataType).toArray
+  private[this] val allExprs: Seq[Expression] =
+    outputExprs ++ Seq(targetRowHasNoMatch, sourceRowHasNoMatch) ++
+      matchedConditions ++ matchedOutputs.flatten.flatten ++
+      notMatchedConditions ++ notMatchedOutputs.flatten.flatten ++
+      notMatchedBySourceConditions ++ notMatchedBySourceOutputs.flatten.flatten ++
+      noopCopyOutput ++ deleteRowOutput
+  private[this] val retryables = GpuExpressionsUtils.collectRetryables(allExprs)
   private[this] var nextBatch: Option[ColumnarBatch] = None
   private[this] val opTime = metrics.getOrElse(GpuMetric.OP_TIME_LEGACY, NoopMetric)
   private[this] val numOutputRows = metrics.getOrElse(GpuMetric.NUM_OUTPUT_ROWS, NoopMetric)
@@ -266,6 +276,10 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     onTaskCompletion(tc) {
       close()
     }
+  }
+
+  def initializeNondeterministic(partIndex: Int): Unit = {
+    GpuNondeterministic.initializeAll(allExprs, partIndex)
   }
 
   override def hasNext: Boolean = {
@@ -291,7 +305,9 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     while (iter.hasNext) {
         val input = iter.next()
         val batch = withResource(new NvtxWithMetrics("process merge", NvtxColor.CYAN, opTime)) {
-          _ => processSingleBatch(input)
+          _ => GpuExpressionRetryable.withNoRetryContext(retryables) {
+            processSingleBatch(input)
+          }
         }
       if (batch.numRows > 0) {
         numOutputRows += batch.numRows

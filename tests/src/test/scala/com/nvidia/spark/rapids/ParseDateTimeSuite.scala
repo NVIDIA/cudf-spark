@@ -29,6 +29,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.functions.{col, to_date, to_timestamp, unix_timestamp}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuToTimestamp
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 
 class ParseDateTimeSuite extends SparkQueryCompareTestSuite with BeforeAndAfterEach {
@@ -204,6 +205,23 @@ class ParseDateTimeSuite extends SparkQueryCompareTestSuite with BeforeAndAfterE
     df => {
       val formatString = "u" // we do not support this legacy format on GPU
       df.withColumn("c1", unix_timestamp(col("c0"), formatString))
+    }
+  }
+
+  test("EXCEPTION rejects CORRECTED-only AM/PM parser formats at runtime") {
+    Seq("a", "mm:ss a").foreach { sparkFormat =>
+      val error = intercept[IllegalArgumentException] {
+        GpuToTimestamp.parseStringAsTimestamp(
+          lhs = null,
+          sparkFormat = sparkFormat,
+          strfFormat = "",
+          dtype = ai.rapids.cudf.DType.TIMESTAMP_MICROSECONDS,
+          failOnError = false,
+          exceptionPolicy = true,
+          zoneId = ZoneId.of("UTC"))
+      }
+      assert(error.getMessage.contains(
+        s"EXCEPTION parsing format '$sparkFormat' is not supported on the GPU"))
     }
   }
 

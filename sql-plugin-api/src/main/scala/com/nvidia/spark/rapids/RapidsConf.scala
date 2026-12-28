@@ -932,8 +932,13 @@ class RapidsConf(rawConf: Map[String, String]) {
 
   lazy val shuffleUcxHostBounceBuffersCount: Int = get(SHUFFLE_UCX_BOUNCE_BUFFERS_HOST_COUNT)
 
-  lazy val shuffleUcxCleanupOnQueryEndEnabled: Boolean =
-    get(SHUFFLE_UCX_CLEANUP_ON_QUERY_END_ENABLED)
+  lazy val queryEndReclaimPolicy: QueryEndReclaimPolicy =
+    QueryEndReclaimPolicy.fromNames(get(RECLAIM_ON_QUERY_END))
+
+  lazy val queryEndReclaimDriverGcDelayMs: Int = get(RECLAIM_ON_QUERY_END_DRIVER_GC_DELAY)
+
+  lazy val queryEndReclaimDriverGcMinIntervalMs: Int =
+    get(RECLAIM_ON_QUERY_END_DRIVER_GC_MIN_INTERVAL)
 
   lazy val shuffleMaxClientThreads: Int = get(SHUFFLE_MAX_CLIENT_THREADS)
 
