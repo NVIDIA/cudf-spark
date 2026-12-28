@@ -38,7 +38,7 @@ public final class FileIOConfig implements Serializable {
     public static final String PREFIX = "spark.cudf.sql.fileio.";
     public static final String IMPL_KEY = PREFIX + "impl";
     // HadoopFileIO lives in the SQL plugin with its optimized readers and task metrics.
-    static final String HADOOP_IMPL = "com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO";
+    public static final String HADOOP_IMPL = "com.nvidia.spark.rapids.fileio.hadoop.HadoopFileIO";
     private static final String HADOOP_SIMPLE_NAME = "HadoopFileIO";
 
     private final String impl;

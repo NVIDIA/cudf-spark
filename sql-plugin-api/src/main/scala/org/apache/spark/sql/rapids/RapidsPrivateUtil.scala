@@ -17,8 +17,7 @@ package org.apache.spark.sql.rapids
 
 import scala.io.Source
 
-import com.nvidia.spark.rapids.{ConfEntry, ConfEntryWithDefault, OptionalConfEntry}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.{ConfEntry, ConfEntryWithDefault, OptionalConfEntry, ShimLoader}
 import com.nvidia.spark.rapids.internal.config.CudfConfKeys
 
 import org.apache.spark.internal.config.ConfigEntry
@@ -37,15 +36,21 @@ object RapidsPrivateUtil {
   }
 
   private def getPrivateConfigs(resourceName: String, isStartup: Boolean): Seq[ConfEntry[_]] = {
-    // Will register configs, call this at most once for each resource
-    withResource(Source.fromResource(resourceName).bufferedReader()) { r =>
-      val className = r.readLine().trim
-      Class.forName(className)
-        .getDeclaredConstructor()
-        .newInstance()
-        .asInstanceOf[Iterable[ConfigEntry[_]]]
-        .map(c => convert(c, isStartup)).toSeq
+    // Will register configs, call this at most once for each resource.
+    // The private module is packaged in the parallel worlds, which this root class's own loader
+    // cannot see, so read the resource and load the class through the shim class loader.
+    val loader = ShimLoader.getShimClassLoader()
+    val reader = Source.fromResource(resourceName, loader).bufferedReader()
+    val className = try {
+      reader.readLine().trim
+    } finally {
+      reader.close()
     }
+    loader.loadClass(className)
+      .getDeclaredConstructor()
+      .newInstance()
+      .asInstanceOf[Iterable[ConfigEntry[_]]]
+      .map(c => convert(c, isStartup)).toSeq
   }
 
   private def isCommonlyUsed(confName: String): Boolean = {

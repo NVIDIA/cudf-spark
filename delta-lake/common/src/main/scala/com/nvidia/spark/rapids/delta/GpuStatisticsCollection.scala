@@ -328,7 +328,8 @@ object GpuStatisticsCollection {
       slot: Int,
       statFunc: (ColumnView, DataType, InternalRow, Int) => Unit,
       isForAllTypes: Boolean): Int = {
-    require(struct.getType.equals(DType.STRUCT), s"Expected struct column, found ${struct.getType}")
+    require(struct == null || struct.getType.equals(DType.STRUCT),
+      s"Expected struct column, found ${struct.getType}")
     var nextSlot = slot
     structSchema.foreach { field =>
       val fieldPath = parentFields :+ field.name
