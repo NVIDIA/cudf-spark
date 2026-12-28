@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable
 
-import ai.rapids.cudf.{DType, Table}
+import ai.rapids.cudf.{CudfException, DType, Table}
 import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
@@ -26,10 +26,11 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuAnsi
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionEquals
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DateType, DecimalType,
   DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, TimestampType}
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 
 object GpuAstJitExpression {
   /** Extracts an AST JIT wrapper after unwrapping any top-level aliases. */
@@ -146,16 +147,42 @@ object GpuAstJitExpression {
     }
   }
 
+  // Java does not expose the failing expression or its intermediate operands. Replay
+  // just this deterministic group to get the usual Spark error and SQL context. Never
+  // intercept CUDA exceptions (subclasses), retry OOMs or errors in unrelated groups.
+  private def withAnsiFallback[T](group: Seq[GpuAstJitExpression])(jit: => T)(regular: => T): T = {
+    try {
+      jit
+    } catch {
+      case e: CudfException if e.getClass == classOf[CudfException] && group.exists { root =>
+          GpuAnsi.needBasicOpOverflowCheck(root.dataType) && root.child.hasSideEffects
+        } =>
+        try {
+          regular
+        } catch {
+          case overflow: ArithmeticException =>
+            overflow.addSuppressed(e)
+            throw overflow
+        }
+    }
+  }
+
   private[rapids] def computeColumns(
       expressions: Seq[GpuAstJitExpression],
-      table: Table): ColumnarBatch = {
+      table: Table,
+      input: ColumnarBatch): ColumnarBatch = {
     require(expressions.nonEmpty, "AST JIT requires at least one expression")
-    val owner = expressions.head
-    val program = owner.getJitProgram(expressions, table)
-    owner.withComputeMetrics(table.getRowCount) {
-      withResource(program.computeTable(table)) { result =>
-        GpuColumnVector.from(result, expressions.map(_.dataType).toArray)
+    withAnsiFallback(expressions) {
+      val owner = expressions.head
+      val program = owner.getJitProgram(expressions, table)
+      owner.withComputeMetrics(table.getRowCount) {
+        withResource(program.computeTable(table)) { result =>
+          GpuColumnVector.from(result, expressions.map(_.dataType).toArray)
+        }
       }
+    } {
+      val columns = expressions.safeMap(_.child.columnarEval(input)).toArray[ColumnVector]
+      new ColumnarBatch(columns, input.numRows())
     }
   }
 
@@ -306,6 +333,13 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
   }
 
   override def disableTieredProjectCombine: Boolean = true
+
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector =
+    GpuAstJitExpression.withAnsiFallback(Seq(this)) {
+      super.columnarEval(batch)
+    } {
+      child.columnarEval(batch)
+    }
 
   override protected def compileNvtxId: NvtxId = NvtxRegistry.COMPILE_AST_JIT
 
