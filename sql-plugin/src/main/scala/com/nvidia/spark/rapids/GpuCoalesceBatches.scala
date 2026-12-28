@@ -802,6 +802,8 @@ class GpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   }
 
   override def cleanupConcatIsDone(): Unit = {
+    // A concat takes every batch, so any left here were gathered before the input failed.
+    batches.safeClose()
     batches.clear()
   }
 
