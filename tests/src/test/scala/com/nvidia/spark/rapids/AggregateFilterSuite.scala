@@ -20,11 +20,10 @@ import com.nvidia.spark.rapids.shims.AggregationTagging
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Final, Partial,
-  PartialMerge}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, Partial, PartialMerge}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
-import org.apache.spark.sql.rapids.aggregate.{GpuFirst, GpuLast}
+import org.apache.spark.sql.rapids.aggregate.{GpuAggregateExpression, GpuFirst, GpuLast}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.{DataFrame, SparkSession}
 
 /** FILTER and empty-partition regression tests for first and last (issue #16955). */
@@ -432,7 +431,7 @@ class AggregateFilterSuite extends SparkQueryCompareTestSuite {
   // so first must be null and last 20 on both engines.
   private val tinyBatchConf = new SparkConf()
     .set("spark.sql.shuffle.partitions", "4")
-    .set("spark.rapids.sql.batchSizeBytes", "64")
+    .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "64")
 
   private def setupMergeNullsSingle(spark: SparkSession): Unit =
     spark.range(0, 30, 1, 1).selectExpr(
@@ -483,7 +482,8 @@ class AggregateFilterSuite extends SparkQueryCompareTestSuite {
     ).createOrReplaceTempView("t5")
 
   // Walk through AQE and query stages to verify each first/last merge separately.
-  private def firstLastMergeFlags(plan: SparkPlan): Seq[(AggregateMode, String, Boolean)] = {
+  private def firstLastStages(
+      plan: SparkPlan): Seq[Seq[(GpuAggregateExpression, String, Boolean)]] = {
     def nodes(node: SparkPlan): Seq[SparkPlan] = node match {
       case adaptive: AdaptiveSparkPlanExec => nodes(adaptive.executedPlan)
       case stage: QueryStageExec =>
@@ -493,12 +493,12 @@ class AggregateFilterSuite extends SparkQueryCompareTestSuite {
     nodes(plan).collect { case e: GpuHashAggregateExec =>
       e.aggregateExpressions.flatMap { ae =>
         ae.origAggregateFunction match {
-          case f: GpuFirst => Some((ae.mode, "first", f.mayHaveUnsetValueSet))
-          case l: GpuLast => Some((ae.mode, "last", l.mayHaveUnsetValueSet))
+          case f: GpuFirst => Some((ae, "first", f.mayHaveUnsetValueSet))
+          case l: GpuLast => Some((ae, "last", l.mayHaveUnsetValueSet))
           case _ => None
         }
       }
-    }.flatten
+    }.filter(_.nonEmpty)
   }
 
   for (aqe <- Seq(false, true)) {
@@ -513,15 +513,24 @@ class AggregateFilterSuite extends SparkQueryCompareTestSuite {
           (df.collect(), df.queryExecution.executedPlan)
         }, conf)
         compareResults(true, 0.0, cpuRows, gpuRows)
-        val flags = firstLastMergeFlags(plan)
+        val stages = firstLastStages(plan)
+        val flags = stages.flatten
         val required = if (distinct) Seq(Partial, PartialMerge, Final) else Seq(Partial, Final)
-        assert(flags.map(_._1).toSet == required.toSet, s"Unexpected modes in $flags\n$plan")
-        required.foreach { mode =>
-          val observed = flags.collect { case (`mode`, name, packed) => (name, packed) }
-          // DISTINCT may introduce multiple PartialMerge stages. Each must retain
-          // all first/last expressions, including both variants of first(v).
-          assert(observed.grouped(expected.size).forall(_.sorted == expected.sorted),
-            s"Expected $expected in each $mode stage, found $observed\n$plan")
+        assert(flags.map(_._1.mode).toSet == required.toSet, s"Unexpected modes in $flags\n$plan")
+        // Spark drops FILTER from merge stages. Match each call to its own Partial,
+        // so swapping the flags of two first(v) expressions cannot pass.
+        val partialFilters = flags.collect {
+          case (ae, name, _) if ae.mode == Partial => (ae.resultId, (name, ae.filter.isDefined))
+        }.toMap
+        assert(partialFilters.values.toSeq.sorted == expected.sorted,
+          s"Expected $expected in Partial, found $partialFilters\n$plan")
+        // DISTINCT may introduce multiple PartialMerge stages. Check each node separately.
+        stages.foreach { stage =>
+          val observed = stage.map {
+            case (ae, name, packed) => (ae.resultId, (name, packed))
+          }
+          assert(observed.size == expected.size && observed.toMap == partialFilters,
+            s"Expected $partialFilters in ${stage.head._1.mode}, found $observed\n$plan")
         }
       }
     }
@@ -568,7 +577,7 @@ class AggregateFilterSuite extends SparkQueryCompareTestSuite {
       val rows = df.collect()
       (rows, df.queryExecution.executedPlan)
     }, fourPartitions)
-    val flags = firstLastMergeFlags(gpuPlan)
+    val flags = firstLastStages(gpuPlan).flatten
     assert(flags.nonEmpty,
       s"GPU plan has no GpuFirst/GpuLast for query:\n$query\n$gpuPlan")
     assert(flags.forall(_._3),
