@@ -309,6 +309,24 @@ class SerializationSuite extends AnyFunSuite
     }
   }
 
+  test("broadcast readers fail after close, and a second close does nothing") {
+    withResource(buildBatch()) { gpuExpected =>
+      val broadcast = makeBroadcastBatch(gpuExpected)
+      // `withBroadcast` closes it a second time
+      withBroadcast(broadcast) { _ =>
+        withResource(broadcast.batch.getColumnarBatch) { gpuBatch =>
+          TestUtils.compareBatches(gpuExpected, gpuBatch)
+        }
+        broadcast.closeInternal()
+        intercept[IllegalStateException](broadcast.batch)
+        intercept[IllegalStateException](broadcast.hostBatch)
+        withResource(new ObjectOutputStream(new ByteArrayOutputStream())) { oos =>
+          intercept[IllegalStateException](broadcast.doWriteObject(oos))
+        }
+      }
+    }
+  }
+
   test("GpuSerializableBatch round-trips a GPU batch through Java serialization") {
     // buildBatch() makes a fresh batch each call; GpuSerializableBatch.writeObject consumes
     // (closes) the batch it wraps, so wrap an independent copy and compare against `expected`.

@@ -405,7 +405,7 @@ case class GpuArrowEvalPythonExec(
       conf.getConfString("spark.sql.pyspark.udf.logging.logLevel", "WARNING")
 
     val inputRDD = child.executeColumnar()
-    inputRDD.mapPartitions { iter =>
+    inputRDD.mapPartitionsWithIndex { (partIndex, iter) =>
       val context = TaskContext.get()
       val (pyFuncs, inputs) = udfs.map(collectFunctions).unzip
 
@@ -418,6 +418,7 @@ case class GpuArrowEvalPythonExec(
 
       val boundReferences = GpuBindReferences.bindReferences(udfArgs.flattenedArgs,
         childOutput, localMetrics)
+      GpuNondeterministic.initializeAll(boundReferences, partIndex)
       val batchProducer = new BatchProducer(
         new RebatchingRoundoffIterator(iter, inputSchema, targetBatchSize, numInputRows,
           numInputBatches))
