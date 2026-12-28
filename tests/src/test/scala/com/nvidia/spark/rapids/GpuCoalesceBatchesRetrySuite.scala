@@ -21,6 +21,7 @@ import scala.collection.mutable.ArrayBuffer
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.spill.SpillFramework
 import org.mockito.Mockito._
 import org.scalatestplus.mockito.MockitoSugar
 
@@ -79,6 +80,18 @@ class GpuCoalesceBatchesRetrySuite
       buildHostBatchesToCoalesce(),
       goal = goal,
       injectRetry)
+  }
+
+  test("an input that fails part-way through a batch leaves nothing in the spill store") {
+    val failingInput = buildBatchesToCoalesce().iterator ++ new Iterator[ColumnarBatch] {
+      override def hasNext: Boolean = throw new IllegalStateException("the input failed")
+      override def next(): ColumnarBatch = throw new NoSuchElementException()
+    }
+    val iter = new GpuCoalesceIterator(failingInput, Array[DataType](LongType), TargetSize(1024),
+      NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric, "test")
+    val error = intercept[IllegalStateException](iter.next())
+    assertResult("the input failed")(error.getMessage)
+    assertResult(0, "batches left in the store")(SpillFramework.stores.deviceStore.numHandles)
   }
 
   test("coalesce gpu batches without failures") {
