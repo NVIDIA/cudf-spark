@@ -29,6 +29,10 @@ class FixerPair(op: GpuUnboundToUnboundWindowWithFixer) extends AutoCloseable wi
   private var savedCollector = collecting
 
   override def checkpoint(): Unit = {
+    if (savedCollector ne collecting) {
+      // After a swap, the new collector cannot release the old collector's checkpoint.
+      savedCollector.clearCheckpoint()
+    }
     savedCollector = collecting
     savedCollector.checkpoint()
   }

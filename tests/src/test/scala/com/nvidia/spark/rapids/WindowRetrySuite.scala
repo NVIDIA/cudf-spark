@@ -33,6 +33,30 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 class WindowRetrySuite
     extends RmmSparkRetrySuiteBase
         with MockitoSugar {
+  test("mixed window keys compare NaN and null using each key's type") {
+    // This integer has the bit pattern of a float NaN but must be compared as an integer.
+    val key = Int.box(0x7fc00000)
+    val table = new Table.TestBuilder()
+      .column(key, key, key, key, key, 1, key)
+      .column(Float.box(Float.NaN), Float.NaN, null, null, 1.0f, Float.NaN, Float.NaN)
+      .column(Double.box(Double.NaN), Double.NaN, null, null, Double.NaN, Double.NaN, 1.0d)
+      .column("a", "a", "a", "a", "a", "a", "a")
+      .build()
+    withResource(table) { _ =>
+      for (order <- Seq(Seq(0, 1, 2, 3), Seq(1, 0, 2, 3), Seq(2, 3, 1, 0))) {
+        val columns = order.map(table.getColumn)
+        def matches(row: Int): Seq[Boolean] = {
+          withResource(GpuBatchedWindowIteratorUtils.getScalarRow(row, columns)) { keys =>
+            GpuBatchedWindowIteratorUtils.areRowPartsEqual(
+              keys.toSeq, columns, 0 until table.getRowCount.toInt).toSeq
+          }
+        }
+        assertResult(Seq(true, true, false, false, false, false, false))(matches(0))
+        assertResult(Seq(false, false, true, true, false, false, false))(matches(2))
+      }
+    }
+  }
+
   private def buildInputBatch() = {
     val windowTable = new Table.TestBuilder()
       .column(1.asInstanceOf[java.lang.Integer], 1, 1, 1)

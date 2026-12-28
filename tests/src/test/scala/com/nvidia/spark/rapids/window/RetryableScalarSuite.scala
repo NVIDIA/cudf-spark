@@ -16,9 +16,11 @@
 
 package com.nvidia.spark.rapids.window
 
-import ai.rapids.cudf.{ColumnVector, DType, Scalar}
+import ai.rapids.cudf.{BinaryOp, ColumnVector, DType, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
 import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.types.LongType
 
 class RetryableScalarSuite extends AnyFunSuite {
 
@@ -213,6 +215,65 @@ class RetryableScalarSuite extends AnyFunSuite {
       state.clearCheckpoint()
       assert(second.getScalarHandle === 0L)
       assert(state.get.isEmpty)
+    }
+  }
+
+  test("checkpoint after a swap releases the old collector's checkpoint") {
+    val op = new GpuUnboundToUnboundWindowWithFixer {
+      override def newUnboundedToUnboundedFixer: BatchedUnboundedToUnboundedWindowFixer =
+        new BatchedUnboundedToUnboundedBinaryFixer(BinaryOp.NULL_MAX, LongType)
+    }
+    withResource(new FixerPair(op)) { pair =>
+      val first = Scalar.fromLong(1L)
+      withResource(first) { _ => pair.updateState(first) }
+      pair.checkpoint()
+      pair.swap()
+      pair.checkpoint()
+      // The old collector still needs its current value for fix-up until the next swap.
+      assert(first.getScalarHandle !== 0L)
+      pair.swap()
+      assert(first.getScalarHandle === 0L)
+    }
+  }
+
+  test("count restore only consumes an active checkpoint once") {
+    withResource(new CountUnboundedToUnboundedFixer(errorOnOverflow = false)) { count =>
+      def assertCount(expected: Long): Unit = {
+        withResource(ColumnVector.fromLongs(0L)) { input =>
+          withResource(count.fixUp(Right(true), input)) { output =>
+            withResource(output.getScalarElement(0)) { value =>
+              assertResult(expected)(value.getLong)
+            }
+          }
+        }
+      }
+
+      withResource(Scalar.fromLong(1L)) { one =>
+        count.updateState(one)
+        count.restore()
+        assertCount(1L)
+
+        count.reset()
+        count.checkpoint()
+        count.updateState(one)
+        count.restore()
+        count.updateState(one)
+        assertCount(1L)
+
+        count.checkpoint()
+        count.updateState(one)
+        count.restore()
+        assertCount(1L)
+        count.updateState(one)
+        count.restore()
+        assertCount(2L)
+
+        count.checkpoint()
+        count.updateState(one)
+        count.clearCheckpoint()
+        count.restore()
+        assertCount(3L)
+      }
     }
   }
 }

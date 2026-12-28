@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids.window
 import ai.rapids.cudf
 import ai.rapids.cudf.{DType, Scalar}
 import com.nvidia.spark.rapids.Arm.{withResource, withResourceIfAllowed}
+import com.nvidia.spark.rapids.GpuScalar
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
 
 object GpuBatchedWindowIteratorUtils {
@@ -52,25 +53,11 @@ object GpuBatchedWindowIteratorUtils {
   private def computeMask(
       scalars: Seq[Scalar],
       columns: Seq[cudf.ColumnVector]): cudf.ColumnVector = {
-    val dType = scalars.head.getType
     def maskFor(scalar: Scalar, column: cudf.ColumnVector): cudf.ColumnVector = {
-      if (dType == DType.FLOAT32 || dType == DType.FLOAT64) {
-        // We need to handle nans and nulls
-        withResource(scalar.equalToNullAware(column)) { eq =>
-          dType match {
-            case DType.FLOAT32 if scalar.getFloat.isNaN =>
-              withResource(column.isNan) { isNan =>
-                isNan.or(eq)
-              }
-            case DType.FLOAT64 if scalar.getDouble.isNaN =>
-              withResource(column.isNan) { isNan =>
-                isNan.or(eq)
-              }
-            case _ => eq.incRefCount()
-          }
-        }
-      } else {
-        scalar.equalToNullAware(column)
+      // Each key can have a different type. Spark treats all NaNs as equal, distinct from null.
+      scalar.getType match {
+        case DType.FLOAT32 | DType.FLOAT64 if GpuScalar.isNan(scalar) => column.isNan
+        case _ => scalar.equalToNullAware(column)
       }
     }
 

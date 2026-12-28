@@ -868,10 +868,25 @@ class CountUnboundedToUnboundedFixer(errorOnOverflow: Boolean)
     extends BatchedUnboundedToUnboundedWindowFixer {
   private var previousValue: Option[Long] = None
   private var savedValue: Option[Long] = None
+  // None is also a valid checkpoint before the first count is collected.
+  private var hasCheckpoint = false
 
-  override def checkpoint(): Unit = savedValue = previousValue
+  override def checkpoint(): Unit = {
+    savedValue = previousValue
+    hasCheckpoint = true
+  }
 
-  override def restore(): Unit = previousValue = savedValue
+  override def restore(): Unit = {
+    if (hasCheckpoint) {
+      previousValue = savedValue
+      clearCheckpoint()
+    }
+  }
+
+  override def clearCheckpoint(): Unit = {
+    savedValue = None
+    hasCheckpoint = false
+  }
 
   override def reset(): Unit = {
     previousValue = None
@@ -895,7 +910,10 @@ class CountUnboundedToUnboundedFixer(errorOnOverflow: Boolean)
     }
   }
 
-  override def close(): Unit = reset()
+  override def close(): Unit = {
+    clearCheckpoint()
+    reset()
+  }
 
   override def fixUp(samePartitionMask: Either[ColumnVector, Boolean],
       column: ColumnVector): ColumnVector = {
