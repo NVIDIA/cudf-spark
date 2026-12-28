@@ -717,6 +717,33 @@ class HostColumnToGpuRetrySuite extends RmmSparkRetrySuiteBase {
     }
   }
 
+  test("HostToGpuCoalesceIterator frees deferred host buffers on task completion") {
+    val spark = SparkSession.builder()
+      .master("local[1]")
+      .appName("HostColumnToGpuRetrySuite")
+      .getOrCreate()
+    withResource(spark) { _ =>
+      // Unlimited host memory always reports zero usage.
+      HostAlloc.initialize(1L << 30)
+      val hostUsageBefore = HostAlloc.getUsageRatio()
+      val ints = new OnHeapColumnVector(8, IntegerType)
+      ints.putInts(0, 8, 1)
+      withResource(new ColumnarBatch(Array[ColumnVector](ints), 8)) { input =>
+        TestUtils.withMockTaskContext(completesTask = true) {
+          val iter = hostCoalesceIter(Iterator.single(input), schema, useArrowCopyOpt = false)
+          RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 2,
+            RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          withResource(iter.next()) { first =>
+            assertResult(2)(first.numRows())
+          }
+          assert(iter.hasNext)
+          assert(HostAlloc.getUsageRatio() > hostUsageBefore)
+        }
+        assertResult(hostUsageBefore)(HostAlloc.getUsageRatio())
+      }
+    }
+  }
+
   Seq(false, true).foreach { releaseWhilePulling =>
     test(s"HostToGpuCoalesceIterator semaphore handling across deferred splits " +
         s"(releaseSemaphoreWhilePulling=$releaseWhilePulling)") {
