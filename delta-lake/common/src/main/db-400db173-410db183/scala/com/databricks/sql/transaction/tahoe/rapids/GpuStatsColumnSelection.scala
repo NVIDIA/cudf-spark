@@ -16,13 +16,11 @@
 
 package com.databricks.sql.transaction.tahoe.rapids
 
-import java.util.Locale
-
 import com.databricks.sql.transaction.tahoe.actions.Metadata
 import com.databricks.sql.transaction.tahoe.stats.StatisticsCollection
-import com.nvidia.spark.rapids.delta.shims.ShimDeltaColumnMapping
+import com.nvidia.spark.rapids.delta.GpuStatsColumnSelectionSupport
 
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.StructType
 
 /**
  * The schema and indexed-column limit used by
@@ -40,56 +38,10 @@ object GpuStatsColumnSelection {
     spec.deltaStatsColumnNamesOpt match {
       case Some(columnNames) =>
         val paths = columnNames.map(_.nameParts)
-        GpuStatsColumnSelection(selectPhysicalSchema(metadata.dataSchema, paths), -1)
+        GpuStatsColumnSelection(
+          GpuStatsColumnSelectionSupport.selectPhysicalSchema(metadata.dataSchema, paths), -1)
       case None =>
         GpuStatsColumnSelection(indexedColumnSchema, spec.numIndexedColsOpt.get)
     }
-  }
-
-  private def selectPhysicalSchema(
-      schema: StructType,
-      paths: Seq[Seq[String]]): StructType = {
-    // Match logical names case-insensitively before mapping selected fields to physical names,
-    // matching Databricks Runtime StatisticsCollection and avoiding physical-name collisions
-    // after column renames.
-    val pathsByField = paths.filter(_.nonEmpty).groupBy(_.head.toLowerCase(Locale.ROOT))
-    StructType(schema.flatMap { field =>
-      pathsByField.get(field.name.toLowerCase(Locale.ROOT)).flatMap { matchingPaths =>
-        val remainingPaths = matchingPaths.map(_.tail)
-        val selectedType = field.dataType match {
-          case dataType if remainingPaths.forall(_.isEmpty) =>
-            Some(dataType match {
-              case nested: StructType => mapPhysicalNames(nested)
-              case other => other
-            })
-          case nested: StructType =>
-            val selectedNested = selectPhysicalSchema(nested, remainingPaths)
-            if (selectedNested.nonEmpty) {
-              Some(selectedNested)
-            } else {
-              None
-            }
-          case _ =>
-            None
-        }
-        selectedType.map(dataType => copyWithPhysicalName(field, dataType))
-      }
-    })
-  }
-
-  private def mapPhysicalNames(schema: StructType): StructType = {
-    StructType(schema.map { field =>
-      val dataType = field.dataType match {
-        case nested: StructType => mapPhysicalNames(nested)
-        case other => other
-      }
-      copyWithPhysicalName(field, dataType)
-    })
-  }
-
-  private def copyWithPhysicalName(field: StructField, dataType: DataType): StructField = {
-    field.copy(
-      name = ShimDeltaColumnMapping.getPhysicalName(field),
-      dataType = dataType)
   }
 }
