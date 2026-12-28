@@ -15,7 +15,7 @@
  */
 package org.apache.spark.rdd
 
-import java.io.{ByteArrayOutputStream, ObjectOutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream}
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.withResource
@@ -25,8 +25,9 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, NamedExpression,
   SortOrder}
 import org.apache.spark.sql.execution.{SparkPlan, SubqueryExec}
-import org.apache.spark.sql.rapids.{GpuGreaterThan, GpuScalarSubquery}
+import org.apache.spark.sql.rapids.{GpuGreaterThan, GpuScalarSubquery, GpuWriteJobStatsTracker}
 import org.apache.spark.sql.types.LongType
+import org.apache.spark.util.SerializableConfiguration
 
 class GpuColumnarRddSuite extends AnyFunSuite {
   private def check(op: GpuExec, allowed: Seq[SparkPlan] = Nil): Unit = {
@@ -35,7 +36,8 @@ class GpuColumnarRddSuite extends AnyFunSuite {
       val rdd = op.doExecuteColumnar()
       assert(rdd.isInstanceOf[MapPartitionsRDD[_, _]])
       assert(rdd.scope.isEmpty)
-      val stream = new ObjectOutputStream(new ByteArrayOutputStream()) {
+      val bytes = new ByteArrayOutputStream()
+      val stream = new ObjectOutputStream(bytes) {
         enableReplaceObject(true)
         override protected def replaceObject(obj: AnyRef): AnyRef = obj match {
           case plan: SparkPlan if !allowed.exists(_.exists(_ eq plan)) =>
@@ -44,6 +46,9 @@ class GpuColumnarRddSuite extends AnyFunSuite {
         }
       }
       withResource(stream)(_.writeObject(rdd))
+      val deserialized = withResource(
+        new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray)))(_.readObject())
+      assert(deserialized.isInstanceOf[MapPartitionsRDD[_, _]])
     }
   }
 
@@ -65,14 +70,21 @@ class GpuColumnarRddSuite extends AnyFunSuite {
       val order = Seq(SortOrder(id, Ascending))
       val projection = List(GpuAlias(id, "key")())
       val emptyProjection = GpuProjectExec(Nil, input)()
+      val tracker = new GpuWriteJobStatsTracker(
+        new SerializableConfiguration(spark.sessionState.newHadoopConf()),
+        GpuWriteJobStatsTracker.basicMetrics,
+        GpuWriteJobStatsTracker.taskMetrics)
       check(GpuProjectExec(projection, input)())
+      check(GpuProjectExec(projection, input, enablePreSplit = false)())
       check(GpuFilterExec(GpuGreaterThan(id, GpuLiteral(0L)), input)())
       check(GpuCoalesceBatches(emptyProjection, RequireSingleBatch))
       check(GpuCoalesceBatches(emptyProjection, TargetSize(1024L)))
       check(GpuCoalesceBatches(input, TargetSize(1024L)))
+      check(GpuCoalesceBatches(input, RequireSingleBatchWithFilter(GpuIsNotNull(id))))
       check(GpuCoalesceBatches(input, BatchedByKey(order)(order)))
       check(GpuShuffleCoalesceExec(input, 1024L))
       check(GpuSortExec(order, false, input, OutOfCoreSort)(order))
+      check(GpuSortExec(order, false, input, OutOfCoreSort)(order, Some(Seq(tracker))))
       check(GpuSortExec(order, false, input, SortEachBatch)(order))
       check(GpuSortExec(order, false, input, FullSortSingleBatch)(order))
       check(GpuLocalLimitExec(3, input))
@@ -86,6 +98,7 @@ class GpuColumnarRddSuite extends AnyFunSuite {
       val allowed = Seq(subquery, subquery.canonicalized)
       check(GpuProjectExec(List(GpuAlias(scalar, "value")()), input)(), allowed)
       check(GpuFilterExec(GpuGreaterThan(id, scalar), input)(), allowed)
+      check(GpuTopN(3, order, List(GpuAlias(scalar, "value")()), input)(order), allowed)
     } finally {
       spark.stop()
       SparkSession.clearActiveSession()

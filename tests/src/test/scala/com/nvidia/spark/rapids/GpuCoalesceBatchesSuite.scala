@@ -78,7 +78,8 @@ class GpuCoalesceBatchesSuite extends SparkQueryCompareTestSuite {
       assert(coalesce(target, 4, 0, 7) == List(11))
       assert(coalesce(RequireSingleBatch, max - 1, 1) == List(max))
       assert(coalesce(target, max, max, 8) == List(max, max, 8))
-      Seq(RequireSingleBatch, BatchedByKey(Nil)(Nil)).foreach { nonSplittable =>
+      Seq(RequireSingleBatch, RequireSingleBatchWithFilter(GpuLiteral(true)),
+        BatchedByKey(Nil)(Nil)).foreach { nonSplittable =>
         val error = intercept[IllegalArgumentException] {
           coalesce(nonSplittable, max, 1)
         }

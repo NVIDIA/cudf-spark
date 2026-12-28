@@ -85,21 +85,21 @@ object GpuSortExec {
     val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
     val outputBatch = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
     val outputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
-    val outOfCoreSize = if (plan.sortType == OutOfCoreSort) Some(targetSize(plan.conf)) else None
+    val outOfCore = plan.sortType == OutOfCoreSort
+    val outOfCoreTargetSize = if (outOfCore) targetSize(plan.conf) else 0L
     val singleBatch = plan.sortType == FullSortSingleBatch
     val trackers = writeTrackers.getOrElse(Nil)
     val rdd = plan.child.executeColumnar()
     GpuRddUtils.mapPartitionsNoClean(rdd, (_, _, cbIter: Iterator[ColumnarBatch]) => {
       val taskTrackers = trackers.map(_.newTaskInstance().asInstanceOf[GpuWriteTaskStatsTracker])
-      val finalIter = outOfCoreSize match {
-        case Some(size) =>
-          val iter = GpuOutOfCoreSortIterator(cbIter, sorter,
-            size, opTime, sortTime, outputBatch, outputRows)
-          onTaskCompletion(iter.close())
-          iter
-        case None =>
-          GpuSortEachBatchIterator(cbIter, sorter, singleBatch,
-            opTime, sortTime, outputBatch, outputRows)
+      val finalIter = if (outOfCore) {
+        val iter = GpuOutOfCoreSortIterator(cbIter, sorter,
+          outOfCoreTargetSize, opTime, sortTime, outputBatch, outputRows)
+        onTaskCompletion(iter.close())
+        iter
+      } else {
+        GpuSortEachBatchIterator(cbIter, sorter, singleBatch,
+          opTime, sortTime, outputBatch, outputRows)
       }
       if (taskTrackers.nonEmpty) {
         finalIter.map { cb =>
