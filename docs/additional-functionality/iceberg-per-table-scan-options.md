@@ -140,13 +140,21 @@ settings, with or without the catalog wrapper. Only batch query scans are
 eligible. Scans that require partition-key grouping or use input file
 expressions keep Iceberg's original groups.
 
+The Spark session controls adaptive GPU grouping for all tables. Set
+`spark.sql.iceberg.read.adaptive-split-size.enabled=false` to disable it.
+The default is `true`, even when a table sets
+`read.split.adaptive-size.enabled=false`. That table property can still affect
+Iceberg's original groups. On supported runtimes before Iceberg 1.11, the GPU
+reader honors the session key even though Iceberg itself reads only the table
+property.
+
 For an eligible scan, the first applicable rule wins.
 
 | Condition | How the GPU reader groups tasks |
 | --- | --- |
 | The read specifies `split-size`, directly or through the catalog wrapper | Keep Iceberg's groups at the requested size |
 | Scan history provides a usable split | Let Iceberg split and pack tasks at the learned size |
-| Iceberg would apply adaptive sizing and the input partitions have no preferred locations | Apply Spark's file scan target and packing rules below |
+| The session enables adaptive sizing, Iceberg supports it, and the scan has no fixed split size or preferred locations | Apply Spark's file scan target and packing rules below |
 | Otherwise | Keep Iceberg's original groups |
 
 Scans with delete files can use adaptive grouping. They skip history lookup
@@ -182,10 +190,10 @@ the target. After accepting a range, it charges the open cost for its data
 file and each attached delete file. A runtime filter invalidates the groups
 and the driver repeats sizing and packing for the remaining files.
 
-The adaptive target can exceed the table's `read.split.target-size`. To disable
-adaptive sizing for a table, set `read.split.adaptive-size.enabled=false`.
-This leaves scan history enabled if configured. To pin the size for a single
-read even when history is enabled, pass `split-size` as a read option.
+The adaptive target can exceed the table's `read.split.target-size`. Disabling
+adaptive grouping leaves scan history enabled if configured. To pin the size
+for a single read even when history is enabled, pass `split-size` as a read
+option.
 
 ## Caveats
 

@@ -35,6 +35,21 @@ public final class GpuSparkReadConfAccess {
         .parse();
   }
 
+  /**
+   * Reads the GPU adaptive sizing switch from the scan's Spark session. Iceberg's own
+   * adaptive sizing check can fall back to a table property or ignore the session entirely.
+   *
+   * @param readConf configuration of the scan being planned
+   * @return whether the session enables adaptive GPU grouping
+   */
+  public static boolean adaptiveSplitSizeEnabled(SparkReadConf readConf) {
+    SparkConfParser confParser = readField(readConf, "confParser", SparkConfParser.class);
+    return confParser.booleanConf()
+        .sessionConf(GpuSparkSQLProperties$.MODULE$.READ_ADAPTIVE_SPLIT_SIZE_ENABLED())
+        .defaultValue(GpuSparkSQLProperties$.MODULE$.READ_ADAPTIVE_SPLIT_SIZE_ENABLED_DEFAULT())
+        .parse();
+  }
+
   private static <T> T readField(Object target, String fieldName, Class<T> fieldType) {
     try {
       Field field = findField(target.getClass(), fieldName);

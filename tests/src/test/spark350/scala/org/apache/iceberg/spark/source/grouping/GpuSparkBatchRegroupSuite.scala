@@ -36,7 +36,7 @@ import org.apache.iceberg.spark.source.{GpuSparkBatchQueryScan, GpuSparkInputPar
 import org.apache.iceberg.types.Types
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory, Scan}
@@ -49,6 +49,7 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
   private val kb = 1024L
+  private val adaptiveSizing = "spark.sql.iceberg.read.adaptive-split-size.enabled"
   private lazy val template = partitionsOf(scanOf(spark.table("local.db.t"))).head
 
   override protected def padColumn: String = "md5(cast(id as string))"
@@ -290,11 +291,42 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
       assert(groupsOf(gpuPartitions(inputFile)).map(_.sizeBytes()) ==
         groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
       check(scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t")))
-      val prop = "read.split.adaptive-size.enabled"
-      spark.sql(s"ALTER TABLE local.db.t SET TBLPROPERTIES ('$prop'='false')")
-      try check(scanOf(spark.table("local.db.t"))) finally {
-        spark.sql(s"ALTER TABLE local.db.t UNSET TBLPROPERTIES ('$prop')")
+      withSqlConf(adaptiveSizing -> "false") {
+        check(scanOf(spark.table("local.db.t")))
       }
+    }
+  }
+
+  test("two sessions can choose different GPU grouping for the same Iceberg table") {
+    def checkGrouping(session: SparkSession, enabled: Boolean): Unit = {
+      // Keep native groups distinct so that the GPU policy choice is observable.
+      val scan = scanOf(session.read.option("file-open-cost", "134217728").table("local.db.t"))
+      val original = partitionsOf(scan)
+      assert(original.length > 1)
+      val planned = gpuPartitions(gpuScan(scan))
+      assert(planned.length == (if (enabled) 1 else original.length))
+      assert(coverage(cpuTasks(planned)) == coverage(cpuTasks(original)))
+    }
+
+    val first = spark.newSession()
+    val second = spark.newSession()
+    Seq(first, second).foreach { session =>
+      session.conf.set("spark.sql.files.minPartitionNum", "1")
+      session.conf.set("spark.sql.files.openCostInBytes", "4096")
+    }
+    val prop = "read.split.adaptive-size.enabled"
+    spark.sql(s"ALTER TABLE local.db.t SET TBLPROPERTIES ('$prop'='false')")
+    try {
+      checkGrouping(first, enabled = true) // Session default overrides the table property.
+      first.conf.set(adaptiveSizing, "true")
+      checkGrouping(first, enabled = true)
+
+      spark.sql(s"ALTER TABLE local.db.t SET TBLPROPERTIES ('$prop'='true')")
+      second.conf.set(adaptiveSizing, "false")
+      checkGrouping(second, enabled = false)
+      checkGrouping(first, enabled = true)
+    } finally {
+      spark.sql(s"ALTER TABLE local.db.t UNSET TBLPROPERTIES ('$prop')")
     }
   }
 

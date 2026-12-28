@@ -31,6 +31,7 @@ import org.apache.iceberg.ScanTask;
 import org.apache.iceberg.ScanTaskGroup;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.spark.GpuSparkReadConfAccess;
 import org.apache.iceberg.spark.SparkReadConf;
 import org.apache.iceberg.spark.SparkReadOptions;
 import org.apache.iceberg.types.Types;
@@ -191,20 +192,20 @@ public final class GpuSparkScanAccess {
   }
 
   /**
-   * Checks whether Iceberg would adjust the configured split size for this scan.
+   * Checks whether the GPU reader can apply the session's adaptive split sizing policy.
    *
    * <p>Some Iceberg versions include the session default in
    * {@link SparkReadConf#splitSizeOption()}. That default disables adaptive sizing, but only
    * a per-read option blocks a learned split. See {@link #hasExplicitSplitSize(Scan)}.
    *
    * @param scan Iceberg scan being planned
-   * @return {@code true} if the runtime supports adaptive sizing and the scan enables it
+   * @return {@code true} if the session enables adaptive sizing for a supported, unpinned scan
    */
   public static boolean usesAdaptiveSplitSize(Scan scan) {
     SparkReadConf conf = readConf(scan);
     return ADJUST_SPLIT_SIZE != null
         && conf.splitSizeOption() == null
-        && Boolean.TRUE.equals(invokeMethod(conf, Boolean.class, "adaptiveSplitSizeEnabled"));
+        && GpuSparkReadConfAccess.adaptiveSplitSizeEnabled(conf);
   }
 
   /** The split size Iceberg groups this scan by, after its adaptive adjustment if it has one. */
