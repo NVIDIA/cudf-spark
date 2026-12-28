@@ -40,7 +40,7 @@ import org.apache.spark.sql.functions.input_file_name
 import org.apache.spark.sql.hive.rapids.GpuHiveParquetFileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.ParquetOutputTimestampType
-import org.apache.spark.sql.rapids.BasicColumnarWriteJobStatsTracker
+import org.apache.spark.sql.rapids.{BasicColumnarWriteJobStatsTracker, ExecutionPlanCaptureCallback}
 import org.apache.spark.sql.rapids.shims.SparkUpgradeExceptionShims
 import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MapType, StructType}
 
@@ -92,6 +92,19 @@ class ParquetWriterSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  private def assertEmptyGroupWriteFallback(write: => Unit): Unit = {
+    ExecutionPlanCaptureCallback.startCapture()
+    try {
+      val error = intercept[Exception] { write }
+      assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
+      // CTAS can capture both the outer command and the underlying Parquet write.
+      val plans = ExecutionPlanCaptureCallback.getResultsWithTimeout()
+      ExecutionPlanCaptureCallback.assertDidFallBack(plans, "DataWritingCommandExec")
+    } finally {
+      ExecutionPlanCaptureCallback.endCapture()
+    }
+  }
+
   test("Parquet SQL CTAS and INSERT INTO with empty struct fall back and match CPU error") {
     val execsAllowed = Seq("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
     val conf = new SparkConf()
@@ -107,21 +120,17 @@ class ParquetWriterSuite extends SparkQueryCompareTestSuite {
         spark.sql(s"DROP TABLE IF EXISTS $ctasTable")
         spark.sql(s"DROP TABLE IF EXISTS $insertTable")
         try {
-          val ctasError = intercept[Exception] {
+          assertEmptyGroupWriteFallback {
             spark.sql(
               s"CREATE TABLE $ctasTable USING parquet AS SELECT id, $expr AS c FROM range(3)")
           }
-          assert(exceptionContains(ctasError, "Cannot write a schema with an empty group"),
-            ctasError)
 
           val schema = spark.range(1).selectExpr("id", s"$expr AS c").schema
           val ddl = schema.fields.map(f => s"${f.name} ${f.dataType.sql}").mkString(", ")
           spark.sql(s"CREATE TABLE $insertTable ($ddl) USING parquet")
-          val insertError = intercept[Exception] {
+          assertEmptyGroupWriteFallback {
             spark.sql(s"INSERT INTO $insertTable SELECT id, $expr AS c FROM range(3)")
           }
-          assert(exceptionContains(insertError, "Cannot write a schema with an empty group"),
-            insertError)
         } finally {
           spark.sql(s"DROP TABLE IF EXISTS $ctasTable")
           spark.sql(s"DROP TABLE IF EXISTS $insertTable")
@@ -140,19 +149,17 @@ class ParquetWriterSuite extends SparkQueryCompareTestSuite {
     withGpuSparkSession(spark => {
       withTempPath { path =>
         val emptyStructDf = spark.range(3).selectExpr("if(id > 0, struct(), null) AS s")
-        val error = intercept[Exception] {
+        assertEmptyGroupWriteFallback {
           emptyStructDf.write.parquet(path.getAbsolutePath)
         }
-        assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
       }
       withTempPath { path =>
         val zeroColDf = spark.createDataFrame(
           spark.sparkContext.parallelize(Seq(org.apache.spark.sql.Row.empty)),
           StructType(Nil))
-        val error = intercept[Exception] {
+        assertEmptyGroupWriteFallback {
           zeroColDf.write.parquet(path.getAbsolutePath)
         }
-        assert(exceptionContains(error, "Cannot write a schema with an empty group"), error)
       }
     }, conf)
   }
