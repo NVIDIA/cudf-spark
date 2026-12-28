@@ -420,6 +420,55 @@ object GpuProjectExec {
       ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(batches, outputTypes)
     }
   }
+
+  private[rapids] def execute(plan: GpuProjectExec): RDD[ColumnarBatch] = {
+    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val numPreSplit = plan.gpuLongMetric(KEY_NUM_PRE_SPLIT)
+    val conf = plan.conf
+    val boundProjectList = GpuBindReferences.bindGpuReferencesTiered(
+      plan.projectList, plan.child.output, conf, plan.allMetrics,
+      enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
+      enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
+    val enablePreSplit = plan.enablePreSplit
+    val rdd = plan.child.executeColumnar()
+    // Use mapPartitionsNoClean's parent partition index so that when a downstream
+    // coalesce/union wraps this RDD, our lambda fires once per parent partition
+    // with that parent's index. GpuNondeterministic expressions
+    // (spark_partition_id / monotonically_increasing_id / rand) are reseeded
+    // per parent partition so their values stay stable across coalesce/union
+    // (SPARK-14393, #14156).
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
+      boundProjectList.initializeNondeterministic(partIndex)
+      val maybeSplitIter = if (enablePreSplit) {
+        new PreProjectSplitIterator(iter, boundProjectList, opTime, numPreSplit)
+      } else {
+        iter
+      }
+      // The streaming entry owns `sb` and may emit multiple pieces per input
+      // only when this project is allowed to change batch boundaries.
+      // Wrap next() so lazy projection work is counted in the project metric.
+      maybeSplitIter.flatMap { split =>
+        val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
+          val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+          boundProjectList.projectAndCloseStreamingWithSplitRetry(
+            sb, allowMultipleOutputBatches = enablePreSplit)
+        }
+        new Iterator[ColumnarBatch] {
+          override def hasNext: Boolean = pieces.hasNext
+          override def next(): ColumnarBatch = {
+            val ret = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
+              pieces.next()
+            }
+            numOutputBatches += 1
+            numOutputRows += ret.numRows()
+            ret
+          }
+        }
+      }
+    })
+  }
 }
 
 object GpuProjectExecLike {
@@ -957,51 +1006,7 @@ case class GpuProjectExec(
     CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
-    GpuProjectRddHelper.execute(this)
-}
-
-private[rapids] object GpuProjectRddHelper {
-  def execute(plan: GpuProjectExec): RDD[ColumnarBatch] = {
-    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
-    val numPreSplit = plan.gpuLongMetric(KEY_NUM_PRE_SPLIT)
-    val conf = plan.conf
-    val boundProjectList = GpuBindReferences.bindGpuReferencesTiered(
-      plan.projectList, plan.child.output, conf, plan.allMetrics,
-      enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
-      enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
-    val enablePreSplit = plan.enablePreSplit
-    val rdd = plan.child.executeColumnar()
-    GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
-      // Reseed per parent split, not per downstream task after coalesce/union (SPARK-14393).
-      boundProjectList.initializeNondeterministic(partIndex)
-      val maybeSplitIter = if (enablePreSplit) {
-        new PreProjectSplitIterator(iter, boundProjectList, opTime, numPreSplit)
-      } else {
-        iter
-      }
-      maybeSplitIter.flatMap { split =>
-        // Streaming projection owns the input; count lazy work in the project metric too.
-        val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-          val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-          boundProjectList.projectAndCloseStreamingWithSplitRetry(
-            sb, allowMultipleOutputBatches = enablePreSplit)
-        }
-        new Iterator[ColumnarBatch] {
-          override def hasNext: Boolean = pieces.hasNext
-          override def next(): ColumnarBatch = {
-            val ret = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-              pieces.next()
-            }
-            numOutputBatches += 1
-            numOutputRows += ret.numRows()
-            ret
-          }
-        }
-      }
-    })
-  }
+    GpuProjectExec.execute(this)
 }
 
 /**
@@ -1413,6 +1418,27 @@ object GpuFilter {
     val checkedFilterMask = computeCheckedFilterMask(boundCondition, batch)
     doFilter(checkedFilterMask, batch)
   }
+
+  private[rapids] def execute(plan: GpuFilterExec): RDD[ColumnarBatch] = {
+    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val rdd = plan.child.executeColumnar()
+    val boundCondition = GpuBindReferences.bindGpuReferencesTiered(
+      Seq(plan.condition), plan.child.output, plan.conf, plan.allMetrics)
+    // Mirrors GpuProjectExec: use mapPartitionsNoClean's parent partition index
+    // so that when a downstream coalesce/union wraps this RDD, our lambda fires
+    // once per parent partition with that parent's index. GpuNondeterministic
+    // expressions inside the filter condition (e.g. rand(seed)) are reseeded
+    // per parent partition so their values stay stable across coalesce/union
+    // (SPARK-14393, #14156).
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
+      boundCondition.initializeNondeterministic(partIndex)
+      iter.flatMap { batch =>
+        GpuFilter.filterAndClose(batch, boundCondition, numOutputRows, numOutputBatches, opTime)
+      }
+    })
+  }
 }
 
 case class GpuFilterExecMeta(
@@ -1474,25 +1500,7 @@ case class GpuFilterExec(
   override val outputBatchesLevel: MetricsLevel = MODERATE_LEVEL
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
-    GpuFilterRddHelper.execute(this)
-}
-
-private[rapids] object GpuFilterRddHelper {
-  def execute(plan: GpuFilterExec): RDD[ColumnarBatch] = {
-    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
-    val rdd = plan.child.executeColumnar()
-    val boundCondition = GpuBindReferences.bindGpuReferencesTiered(
-      Seq(plan.condition), plan.child.output, plan.conf, plan.allMetrics)
-    GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
-      // As in GpuProjectExec, use the parent partition index even under coalesce/union.
-      boundCondition.initializeNondeterministic(partIndex)
-      iter.flatMap { batch =>
-        GpuFilter.filterAndClose(batch, boundCondition, numOutputRows, numOutputBatches, opTime)
-      }
-    })
-  }
+    GpuFilter.execute(this)
 }
 
 class GpuSampleExecMeta(

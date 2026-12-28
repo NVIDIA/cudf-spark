@@ -48,23 +48,34 @@ class GpuColumnarRddSuite extends AnyFunSuite {
   }
 
   test("columnar RDDs do not capture the enclosing plan or add an operation scope") {
-    val spark = SparkSession.builder().master("local[1]")
+    SparkSession.clearActiveSession()
+    SparkSession.clearDefaultSession()
+    val spark = SparkSession.builder()
+      .master("local[1]")
+      .appName("GpuColumnarRddSuite")
+      .config("spark.ui.enabled", "false")
+      .config("spark.driver.host", "127.0.0.1")
+      .config("spark.driver.bindAddress", "127.0.0.1")
       .config(RapidsConf.OP_TIME_TRACKING_RDD_ENABLED.key, "false")
       .getOrCreate()
-    withResource(spark) { _ =>
+    try {
       val id = AttributeReference("id", LongType, nullable = false)()
       // An empty range has no upstream task closure of its own.
       val input = GpuRangeExec(0L, 0L, 1L, 1, Seq(id), 1024L)
       val order = Seq(SortOrder(id, Ascending))
       val projection = List(GpuAlias(id, "key")())
+      val emptyProjection = GpuProjectExec(Nil, input)()
       check(GpuProjectExec(projection, input)())
       check(GpuFilterExec(GpuGreaterThan(id, GpuLiteral(0L)), input)())
-      check(GpuCoalesceBatches(GpuProjectExec(Nil, input)(), RequireSingleBatch))
+      check(GpuCoalesceBatches(emptyProjection, RequireSingleBatch))
+      check(GpuCoalesceBatches(emptyProjection, TargetSize(1024L)))
       check(GpuCoalesceBatches(input, TargetSize(1024L)))
       check(GpuCoalesceBatches(input, BatchedByKey(order)(order)))
       check(GpuShuffleCoalesceExec(input, 1024L))
       check(GpuSortExec(order, false, input, OutOfCoreSort)(order))
       check(GpuSortExec(order, false, input, SortEachBatch)(order))
+      check(GpuSortExec(order, false, input, FullSortSingleBatch)(order))
+      check(GpuLocalLimitExec(3, input))
       check(GpuGlobalLimitExec(3, input, offset = 1))
       check(GpuTopN(3, order, projection, input, offset = 1)(order))
       check(GpuTopN(3, order, input.output, input)(order))
@@ -75,6 +86,10 @@ class GpuColumnarRddSuite extends AnyFunSuite {
       val allowed = Seq(subquery, subquery.canonicalized)
       check(GpuProjectExec(List(GpuAlias(scalar, "value")()), input)(), allowed)
       check(GpuFilterExec(GpuGreaterThan(id, scalar), input)(), allowed)
+    } finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
     }
   }
 }

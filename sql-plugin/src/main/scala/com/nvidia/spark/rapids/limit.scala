@@ -154,11 +154,11 @@ trait GpuBaseLimitExec extends LimitExec with GpuExec with ShimUnaryExecNode {
   }
 
   protected def sliceRDD(rdd: RDD[ColumnarBatch], limit: Int, offset: Int): RDD[ColumnarBatch] =
-    GpuLimitRddHelper.slice(this, rdd, limit, offset)
+    GpuBaseLimitExec.slice(this, rdd, limit, offset)
 }
 
-private[rapids] object GpuLimitRddHelper {
-  def slice(
+object GpuBaseLimitExec {
+  private[rapids] def slice(
       plan: GpuBaseLimitExec,
       rdd: RDD[ColumnarBatch],
       limit: Int,
@@ -240,12 +240,14 @@ class GpuCollectLimitMeta(
 }
 
 object GpuTopN {
-  private def execute(plan: GpuTopN): RDD[ColumnarBatch] = {
+  private[rapids] def execute(plan: GpuTopN): RDD[ColumnarBatch] = {
     val childOutput = plan.child.output
     val sorter = new GpuSorter(plan.gpuSortOrder, childOutput, plan.allMetrics)
-    val needProject = plan.projectList != childOutput
-    val boundProjectExprs = GpuBindReferences.bindGpuReferences(
-      plan.projectList, childOutput, plan.allMetrics)
+    val boundProjectOpt = if (plan.projectList != childOutput) {
+      Some(GpuBindReferences.bindGpuReferences(plan.projectList, childOutput, plan.allMetrics))
+    } else {
+      None
+    }
     val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
     val inputBatches = plan.gpuLongMetric(NUM_INPUT_BATCHES)
     val inputRows = plan.gpuLongMetric(NUM_INPUT_ROWS)
@@ -258,17 +260,16 @@ object GpuTopN {
     val rdd = plan.child.executeColumnar()
     GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
       // A downstream union can run this projection in a different task partition.
-      if (needProject) {
-        GpuNondeterministic.initializeAll(boundProjectExprs, partIndex)
-      }
+      boundProjectOpt.foreach(GpuNondeterministic.initializeAll(_, partIndex))
       val topN = GpuTopN(limit, sorter, iter, opTime, sortTime, concatTime,
         inputBatches, inputRows, outputBatches, outputRows, offset)
       topN.map { scb =>
         opTime.ns {
-          if (needProject) {
-            GpuProjectExec.projectAndCloseWithRetrySingleBatch(scb, boundProjectExprs)
-          } else {
-            RmmRapidsRetryIterator.withRetryNoSplit(scb)(_.getColumnarBatch())
+          boundProjectOpt match {
+            case Some(boundProjectExprs) =>
+              GpuProjectExec.projectAndCloseWithRetrySingleBatch(scb, boundProjectExprs)
+            case None =>
+              RmmRapidsRetryIterator.withRetryNoSplit(scb)(_.getColumnarBatch())
           }
         }
       }

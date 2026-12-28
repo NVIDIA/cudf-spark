@@ -967,20 +967,34 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
   }
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
-    GpuCoalesceBatchesRddHelper.execute(this, codecConfigs, maxDecompressBatchMemory)
+    GpuCoalesceBatches.execute(this, codecConfigs, maxDecompressBatchMemory)
 }
 
-private[rapids] object GpuCoalesceBatchesRddHelper {
-  def execute(
+object GpuCoalesceBatches {
+  private def rowsOnlyBatches(rows: Long, canSplit: Boolean): Iterator[ColumnarBatch] = {
+    if (rows <= Int.MaxValue) {
+      Iterator.single(new ColumnarBatch(Array.empty, rows.toInt))
+    } else {
+      require(canSplit, s"Cannot concatenate $rows rows into one batch")
+      new Iterator[ColumnarBatch] {
+        private var remaining = rows
+        override def hasNext: Boolean = remaining > 0
+        override def next(): ColumnarBatch = {
+          if (!hasNext) {
+            throw new NoSuchElementException()
+          }
+          val batchRows = math.min(remaining, Int.MaxValue.toLong).toInt
+          remaining -= batchRows
+          new ColumnarBatch(Array.empty, batchRows)
+        }
+      }
+    }
+  }
+
+  private[rapids] def execute(
       plan: GpuCoalesceBatches,
       codecConfigs: TableCompressionCodecConfig,
       decompressMemoryTarget: Long): RDD[ColumnarBatch] = {
-    val numInputRows = plan.gpuLongMetric(GpuMetric.NUM_INPUT_ROWS)
-    val numInputBatches = plan.gpuLongMetric(GpuMetric.NUM_INPUT_BATCHES)
-    val numOutputRows = plan.gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
-    val numOutputBatches = plan.gpuLongMetric(GpuMetric.NUM_OUTPUT_BATCHES)
-    val concatTime = plan.gpuLongMetric(GpuMetric.CONCAT_TIME)
-    val opTime = plan.gpuLongMetric(GpuMetric.OP_TIME_LEGACY)
     val outputSchema = plan.schema
     val batches = plan.child.executeColumnar()
     if (outputSchema.isEmpty) {
@@ -989,14 +1003,15 @@ private[rapids] object GpuCoalesceBatchesRddHelper {
         val rows = iter.foldLeft(0L) { (total, cb) =>
           Math.addExact(total, withResource(cb)(_.numRows().toLong))
         }
-        if (rows <= Int.MaxValue) {
-          Iterator.single(new ColumnarBatch(Array.empty, rows.toInt))
-        } else {
-          require(canSplit, s"Cannot concatenate $rows rows into one batch")
-          GpuNullBatchIterator(new StructType(), rows, Int.MaxValue)
-        }
+        rowsOnlyBatches(rows, canSplit)
       })
     } else {
+      val numInputRows = plan.gpuLongMetric(GpuMetric.NUM_INPUT_ROWS)
+      val numInputBatches = plan.gpuLongMetric(GpuMetric.NUM_INPUT_BATCHES)
+      val numOutputRows = plan.gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
+      val numOutputBatches = plan.gpuLongMetric(GpuMetric.NUM_OUTPUT_BATCHES)
+      val concatTime = plan.gpuLongMetric(GpuMetric.CONCAT_TIME)
+      val opTime = plan.gpuLongMetric(GpuMetric.OP_TIME_LEGACY)
       plan.goal match {
         case sizeGoal: CoalesceSizeGoal =>
           val dataTypes = GpuColumnVector.extractTypes(outputSchema)
