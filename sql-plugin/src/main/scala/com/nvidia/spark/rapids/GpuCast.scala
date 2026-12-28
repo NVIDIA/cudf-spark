@@ -378,17 +378,18 @@ object GpuCast {
   private[rapids] def isNativeDecimalTargetSupported(decimalType: DecimalType): Boolean =
     decimalType.precision > 0 && math.abs(decimalType.scale.toLong) <= DecimalType.MAX_PRECISION
 
-  private def hasFloatingPointToDecimalCast(from: DataType, to: DataType): Boolean =
+  private def mayOverflowDecimalCast(from: DataType, to: DataType): Boolean =
     (from, to) match {
-      case (FloatType | DoubleType, _: DecimalType) => true
+      // A decimal overflow that returns null in legacy mode throws in ANSI mode.
+      case (n: NumericType, d: DecimalType) => Cast.forceNullable(n, d)
       case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
-        hasFloatingPointToDecimalCast(fromElement, toElement)
+        mayOverflowDecimalCast(fromElement, toElement)
       case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-        hasFloatingPointToDecimalCast(fromKey, toKey) ||
-            hasFloatingPointToDecimalCast(fromValue, toValue)
+        mayOverflowDecimalCast(fromKey, toKey) ||
+            mayOverflowDecimalCast(fromValue, toValue)
       case (fromStruct: StructType, toStruct: StructType) =>
         fromStruct.zip(toStruct).exists { case (fromField, toField) =>
-          hasFloatingPointToDecimalCast(fromField.dataType, toField.dataType)
+          mayOverflowDecimalCast(fromField.dataType, toField.dataType)
         }
       case _ => false
     }
@@ -1759,7 +1760,7 @@ case class GpuCast(
 
   // when ansi mode is enabled, some cast expressions can throw exceptions on invalid inputs
   override def hasSideEffects: Boolean = super.hasSideEffects ||
-      (ansiMode && GpuCast.hasFloatingPointToDecimalCast(child.dataType, dataType)) || {
+      (ansiMode && GpuCast.mayOverflowDecimalCast(child.dataType, dataType)) || {
     (child.dataType, dataType) match {
       case (StringType, _) if ansiMode => true
       case (TimestampType, ByteType | ShortType | IntegerType) if ansiMode => true

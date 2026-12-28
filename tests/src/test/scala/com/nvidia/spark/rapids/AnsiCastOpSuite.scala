@@ -399,6 +399,21 @@ class AnsiCastOpSuite extends GpuExpressionTestSuite {
     assert(!GpuCast(input, target, ansiMode = false)().hasSideEffects)
   }
 
+  test("ANSI decimal casts have side effects when an overflow is possible") {
+    def check(from: DataType, to: DataType, canOverflow: Boolean): Unit = {
+      val input = GpuBoundReference(0, from, nullable = false)(NamedExpression.newExprId, "input")
+      assert(GpuCast(input, to, ansiMode = true)().hasSideEffects == canOverflow)
+      assert(!GpuCast(input, to, ansiMode = false)().hasSideEffects)
+    }
+
+    check(LongType, DecimalType(1, 0), canOverflow = true)
+    check(LongType, DecimalType(20, 0), canOverflow = false)
+    // Rounding 9.9 to 10 requires an additional whole digit.
+    check(DecimalType(2, 1), DecimalType(1, 0), canOverflow = true)
+    check(DecimalType(2, 1), DecimalType(2, 0), canOverflow = false)
+    check(ArrayType(IntegerType), ArrayType(DecimalType(9, 0)), canOverflow = true)
+  }
+
   test("ansi_cast whitespace-padded string to decimal overflow") {
     val expected = "cannot be represented as Decimal(3, 0)"
     val castToDecimal = (spark: SparkSession) => {

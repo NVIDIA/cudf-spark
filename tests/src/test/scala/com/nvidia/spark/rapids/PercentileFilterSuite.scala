@@ -62,11 +62,11 @@ class PercentileFilterSuite extends GpuUnitTests {
 
   check("filtered percentile reduction with frequencies",
     issueInput,
-    "SELECT percentile(v, 0.5, freq) FILTER (WHERE id > 1000) FROM t2")
+    "SELECT percentile(id, 0.5, freq) FILTER (WHERE id > 1000) FROM t2")
 
   check("filtered percentile groupBy with frequencies",
     issueInput,
-    "SELECT k, percentile(v, 0.5, freq) FILTER (WHERE id > 1000) FROM t2 GROUP BY k ORDER BY k")
+    "SELECT k, percentile(id, 0.5, freq) FILTER (WHERE id > 1000) FROM t2 GROUP BY k ORDER BY k")
 
   check("filtered percentile groupBy skips rejected negative frequencies",
     issueInput,
@@ -92,6 +92,14 @@ class PercentileFilterSuite extends GpuUnitTests {
     """SELECT percentile(CAST(s AS INT), 0.5, CAST(s AS BIGINT)) FILTER (WHERE id >= 15)
       |FROM edge_inputs""".stripMargin,
     conf = fourPartitions.clone().set("spark.sql.ansi.enabled", "true"))
+
+  check("filtered percentile skips rejected ANSI decimal overflows",
+    _ => (),
+    """SELECT percentile(CAST(CAST(id AS DECIMAL(1,0)) AS DOUBLE), 0.5, 2L)
+      |FILTER (WHERE id < 10) FROM range(0, 20, 1, 1)""".stripMargin,
+    conf = fourPartitions.clone()
+      .set("spark.sql.ansi.enabled", "true")
+      .set(RapidsConf.ENABLE_CAST_DECIMAL_TO_FLOAT.key, "true"))
 
   check("filtered percentile reduction with every row rejected",
     edgeInputs,
