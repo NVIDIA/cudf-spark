@@ -149,8 +149,8 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
    * For discovery, the native reader maps configured COALESCING (including AUTO when coalescing
    * is eligible) to MULTITHREADED so it can produce file-relative row indexes. PERFILE discovery
    * uses the legacy row-index path. Rewrites follow normal reader-mode eligibility rules.
-   * The rewrite marker only enables the prerequisite check below; once native DV processing is
-   * enabled, marked rewrites and ordinary reads select the same reader.
+   * The unmodified-row rewrite marker enables the native-DV prerequisite check below; the
+   * changed-row retention marker also switches the native reader to keep-marked-rows mode.
    * TODO: Native PERFILE/COALESCING discovery row indexes: NVIDIA/cudf-spark#16323.
    */
   override def getReadFileFormat(
@@ -159,7 +159,8 @@ abstract class DatabricksDeltaProvider173183Base extends DatabricksDeltaProvider
     val isLowShuffleMergeDiscoveryScan =
       GpuDeltaParquetFileFormat.isLowShuffleMergeDiscoveryScan(relation.options)
     val isLowShuffleMergeRewriteScan =
-      GpuDeltaParquetFileFormat.isLowShuffleMergeRewriteScan(relation.options)
+      GpuDeltaParquetFileFormat.isLowShuffleMergeRewriteScan(relation.options) ||
+        GpuDeltaParquetFileFormat.isLowShuffleMergeRetentionScan(relation.options)
     val useNativeReader = if (!isLowShuffleMergeDiscoveryScan && !isLowShuffleMergeRewriteScan) {
       isPushDVPredicateDownEnabled(rapidsConf)
     } else {

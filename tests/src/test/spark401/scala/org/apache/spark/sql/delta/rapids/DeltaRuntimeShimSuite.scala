@@ -26,7 +26,7 @@ import scala.annotation.nowarn
 import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.{GpuOverrides, RapidsConf, SparkQueryCompareTestSuite}
-import com.nvidia.spark.rapids.delta.{DeltaProvider, NoDeltaProvider}
+import com.nvidia.spark.rapids.delta.{DeltaProvider, GpuStatsColumnSelection, NoDeltaProvider}
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.{SPARK_VERSION, SparkConf, SparkException}
@@ -47,7 +47,8 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
-import org.apache.spark.sql.types.{IntegerType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType, MetadataBuilder, StructField,
+  StructType, VariantType}
 
 class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
   private def isDelta43: Boolean = DeltaRuntimeShim.isSupportedDelta43Version(io.delta.VERSION)
@@ -72,11 +73,116 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
     val expectedProvider = io.delta.VERSION match {
       case "4.0.0" | "4.0.1" => "Delta40xProvider"
       case "4.1.0" => "Delta41xProvider"
+      case v if v.matches("""4\.1\.1\.\d+""") => "Delta41xProvider"
       case "4.2.0" => "Delta42xProvider"
       case _ if isDelta43 => "Delta43xProvider"
       case _ => fail(s"Unexpected Delta Lake version: ${io.delta.VERSION}")
     }
     assert(provider.getClass.getSimpleName == s"$expectedProvider$$")
+  }
+
+  test("explicit stats columns select the new logical column after a physical name collision") {
+    def field(logicalName: String, physicalName: String): StructField = {
+      val metadata = new MetadataBuilder()
+        .putString("delta.columnMapping.physicalName", physicalName)
+        .build()
+      StructField(logicalName, LongType, metadata = metadata)
+    }
+
+    val schema = StructType(Seq(
+      field("amount_old", "amount"),
+      field("amount", "col-new")))
+    val deltaMetadata = Metadata(
+      schemaString = schema.json,
+      configuration = Map(
+        "delta.columnMapping.mode" -> "name",
+        "delta.dataSkippingStatsColumns" -> "amount"))
+
+    val selection = GpuStatsColumnSelection.fromMetadata(deltaMetadata, schema)
+
+    assert(selection.tableDataSchema.fieldNames === Array("col-new"))
+    assert(selection.numIndexedCols === -1)
+  }
+
+  test("explicit stats columns map whole nested structs in table schema order") {
+    def field(
+        logicalName: String,
+        physicalName: String,
+        dataType: DataType = LongType): StructField = {
+      val metadata = new MetadataBuilder()
+        .putString("delta.columnMapping.physicalName", physicalName)
+        .build()
+      StructField(logicalName, dataType, metadata = metadata)
+    }
+
+    val innerSchema = StructType(Seq(
+      field("deepFirst", "deep-first-physical"),
+      field("deepSecond", "deep-second-physical")))
+    val nestedSchema = StructType(Seq(
+      field("first", "first-physical"),
+      field("inner", "inner-physical", innerSchema),
+      field("last", "last-physical")))
+    val tableSchema = StructType(Seq(
+      field("before", "before-physical"),
+      field("nested", "nested-physical", nestedSchema),
+      field("selected", "selected-physical")))
+    val deltaMetadata = Metadata(
+      schemaString = tableSchema.json,
+      configuration = Map(
+        "delta.columnMapping.mode" -> "name",
+        "delta.dataSkippingStatsColumns" -> "selected,nested"))
+
+    val selection = GpuStatsColumnSelection.fromMetadata(deltaMetadata, tableSchema)
+
+    assert(selection.tableDataSchema.fieldNames ===
+      Array("nested-physical", "selected-physical"))
+    val selectedNested = selection.tableDataSchema("nested-physical")
+      .dataType.asInstanceOf[StructType]
+    assert(selectedNested.fieldNames ===
+      Array("first-physical", "inner-physical", "last-physical"))
+    val selectedInner = selectedNested("inner-physical").dataType.asInstanceOf[StructType]
+    assert(selectedInner.fieldNames === Array("deep-first-physical", "deep-second-physical"))
+    assert(selection.numIndexedCols === -1)
+
+    val parentAndChildMetadata = Metadata(
+      schemaString = tableSchema.json,
+      configuration = Map(
+        "delta.columnMapping.mode" -> "name",
+        "delta.dataSkippingStatsColumns" -> "NeStEd,nested.first"))
+
+    val parentAndChildSelection =
+      GpuStatsColumnSelection.fromMetadata(parentAndChildMetadata, tableSchema)
+
+    assert(parentAndChildSelection.tableDataSchema.fieldNames === Array("nested-physical"))
+    val selectedChild = parentAndChildSelection.tableDataSchema("nested-physical")
+      .dataType.asInstanceOf[StructType]
+    assert(selectedChild.fieldNames === Array("first-physical"))
+    assert(parentAndChildSelection.numIndexedCols === -1)
+  }
+
+  test("stats column selection handles an empty explicit list and indexed-count fallback") {
+    val tableSchema = StructType(Seq(
+      StructField("first", LongType),
+      StructField("second", LongType)))
+    val emptyMetadata = Metadata(
+      schemaString = tableSchema.json,
+      configuration = Map("delta.dataSkippingStatsColumns" -> ""))
+
+    val emptySelection = GpuStatsColumnSelection.fromMetadata(emptyMetadata, tableSchema)
+
+    assert(emptySelection.tableDataSchema.isEmpty)
+    assert(emptySelection.numIndexedCols === -1)
+
+    val indexedColumnSchema = StructType(Seq(StructField("indexed", LongType)))
+    val countMetadata = Metadata(
+      schemaString = tableSchema.json,
+      configuration = Map("delta.dataSkippingNumIndexedCols" -> "7"))
+
+    val countSelection =
+      GpuStatsColumnSelection.fromMetadata(countMetadata, indexedColumnSchema)
+
+    assert(countSelection.tableDataSchema === indexedColumnSchema)
+    assert(countSelection.numIndexedCols === 7)
   }
 
   test("Delta 4.2 runtime shim selection covers supported Spark versions") {
@@ -150,7 +256,10 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
       ("4.0.0", "4.0.0", "delta40x"),
       ("4.0.1", "4.0.5", "delta40x"),
       ("4.1.0", "4.1.0", "delta41x"),
-      ("4.1.0", "4.1.1", "delta41x")
+      ("4.1.0", "4.1.1", "delta41x"),
+      ("4.1.1.0", "4.1.1", "delta41x"),
+      ("4.1.1.3", "4.1.1", "delta41x"),
+      ("4.1.1.10", "4.1.1", "delta41x")
     ).foreach { case (deltaVersion, sparkVersion, expectedShim) =>
       val shimClassName =
         DeltaRuntimeShim.getSpark4PreDelta42ShimClassName(deltaVersion, sparkVersion)
@@ -158,10 +267,19 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  test("pre-4.2 runtime shim selection rejects unsupported Spark lines") {
+  test("pre-4.2 runtime shim selection rejects unsupported combinations") {
     Seq(
       ("4.1.0", "4.0.1"),
       ("4.0.1", "4.1.1"),
+      ("4.1.1.3", "4.1.0"),
+      ("4.1.1.3", "4.1.2"),
+      ("4.1.1", "4.1.1"),
+      ("4.1.1.", "4.1.1"),
+      ("4.1.1.x", "4.1.1"),
+      ("4.1.1.\u0663", "4.1.1"),
+      ("4.1.1.3-SNAPSHOT", "4.1.1"),
+      ("4.1.1.3.1", "4.1.1"),
+      ("4.1.2.3", "4.1.1"),
       ("4.1.0", "4.1.2"),
       ("4.1.0", "4.1.3"),
       ("4.1.0", "4.1.4"),
@@ -180,10 +298,12 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
         ("4.0.1", "delta40x", "4.1.0")
       } else {
         assert(org.apache.spark.SPARK_VERSION.startsWith("4.1.1"))
+        assert(DeltaRuntimeShim.getShimClassName("4.1.1.3").exists(_.contains("delta41x")))
         ("4.1.0", "delta41x", "4.0.1")
       }
     assert(DeltaRuntimeShim.getShimClassName(supportedDelta).exists(_.contains(expectedShim)))
     assert(DeltaRuntimeShim.getShimClassName(unsupportedDelta).isEmpty)
+    assert(DeltaRuntimeShim.getShimClassName("4.1.1").isEmpty)
   }
 
   test("Delta 3.3 runtime shim selection requires Delta 3.3") {

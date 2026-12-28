@@ -433,6 +433,11 @@ class AggHelper(
   private val postStepBound =
     GpuBindReferences.bindGpuReferencesTiered(postStep.toList, postStepAttr.toList, conf, metrics)
 
+  def initializeNondeterministic(partIndex: Int): Unit = {
+    preStepBound.initializeNondeterministic(partIndex)
+    postStepBound.initializeNondeterministic(partIndex)
+  }
+
   /**
    * Apply the "pre" step: preMerge for merge, or pass-through in the update case
    *
@@ -932,7 +937,12 @@ object GpuAggFirstPassIterator {
 case class BoundExpressionsModeAggregates(
     boundFinalProjections: Option[Seq[GpuExpression]],
     boundResultReferences: Seq[Expression],
-    partialOutputSkipRowLimit: Long = 0L)
+    partialOutputSkipRowLimit: Long = 0L) {
+  def initializeNondeterministic(partIndex: Int): Unit = {
+    boundFinalProjections.foreach(GpuNondeterministic.initializeAll(_, partIndex))
+    GpuNondeterministic.initializeAll(boundResultReferences, partIndex)
+  }
+}
 
 object GpuAggFinalPassIterator {
 
@@ -2348,16 +2358,18 @@ case class GpuHashAggregateExec(
     val boundGroupExprs = GpuBindReferences.bindGpuReferencesTiered(groupingExprs,
       inputAttrs, conf, allMetrics)
 
-    rdd.mapPartitions { cbIter =>
+    rdd.mapPartitionsWithIndex { (partIndex, cbIter) =>
+      boundGroupExprs.initializeNondeterministic(partIndex)
       val postBoundReferences = GpuAggFinalPassIterator.setupReferences(groupingExprs,
         aggregateExprs, aggregateAttrs, resultExprs, modeInfo, allMetrics)
+      postBoundReferences.initializeNondeterministic(partIndex)
 
       new DynamicGpuPartialAggregateIterator(cbIter, inputAttrs, groupingExprs,
         boundGroupExprs, aggregateExprs, aggregateAttrs, resultExprs, modeInfo,
         localEstimatedPreProcessGrowth, alreadySorted, expectedOrdering,
         postBoundReferences, targetBatchSize, aggMetrics, conf,
         localForcePre, localAllowPre, allowNonFullyAggregatedOutput, skipAggPassReductionRatio,
-        allMetrics
+        allMetrics, partIndex
       )
     }
   }
@@ -2457,7 +2469,8 @@ class DynamicGpuPartialAggregateIterator(
     allowSinglePassAgg: Boolean,
     allowNonFullyAggregatedOutput: Boolean,
     skipAggPassReductionRatio: Double,
-    allMetrics: Map[String, GpuMetric]
+    allMetrics: Map[String, GpuMetric],
+    partIndex: Int
 ) extends Iterator[ColumnarBatch] {
   private var aggIter: Option[Iterator[ColumnarBatch]] = None
   private[this] val isReductionOnly = boundGroupExprs.outputExprs.isEmpty
@@ -2468,10 +2481,16 @@ class DynamicGpuPartialAggregateIterator(
     .getOrElse(isReductionOnly || cbIter.hasNext)
 
   private[this] def estimateCardinality(cb: ColumnarBatch): Int = {
-    withResource(boundGroupExprs.project(cb)) { groupingKeys =>
-      withResource(GpuColumnVector.from(groupingKeys)) { table =>
-        table.distinctCount()
+    val retryables = boundGroupExprs.retryables
+    retryables.foreach(_.checkpoint())
+    try {
+      withResource(boundGroupExprs.project(cb)) { groupingKeys =>
+        withResource(GpuColumnVector.from(groupingKeys)) { table =>
+          table.distinctCount()
+        }
       }
+    } finally {
+      retryables.foreach(_.restore())
     }
   }
 
@@ -2591,6 +2610,7 @@ class DynamicGpuPartialAggregateIterator(
       val preProcessAggHelper = new AggHelper(
         inputAttrs, groupingExprs, aggregateExprs,
         forceMerge = false, isSorted = true, conf = conf, metrics = allMetrics)
+      preProcessAggHelper.initializeNondeterministic(partIndex)
       val (inputIter, doSinglePassAgg) = if (allowSinglePassAgg) {
         if (forceSinglePassAgg || alreadySorted) {
           (cbIter, true)

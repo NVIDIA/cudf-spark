@@ -78,7 +78,10 @@ private[parquet] case class HybridScanContext(
     maxH2DPackSize: Long,
     minH2DPackSize: Long,
     execMetrics: Map[String, GpuMetric],
-    gdsMode: RapidsConf.GpuDirectStorageMode.Value)
+    gdsMode: RapidsConf.GpuDirectStorageMode.Value,
+    maxReadBatchSizeRows: Int,
+    maxReadBatchSizeBytes: Long,
+    skipReadEstimate: Boolean)
 
 /** The part of one file a hybrid read owns: its row groups whose first byte is in the range. */
 private[parquet] case class HybridScanSplit(
@@ -96,7 +99,7 @@ private[parquet] case class HybridScanSplit(
  */
 private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Logging {
   import context.{execMetrics, filterKeepThreshold, gdsMode, maxH2DPackSize, minH2DPackSize,
-    readDataSchema, scanFilters}
+    maxReadBatchSizeRows, maxReadBatchSizeBytes, skipReadEstimate, readDataSchema, scanFilters}
 
   private def withStagedOnDevice[T](chunks: Array[HostMemoryBuffer])(
       fn: Array[DeviceMemoryBuffer] => T): T =
@@ -135,11 +138,12 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
    * fetch its column chunks into host memory, off the GPU semaphore so the read does not hold the
    * GPU from another task. None when the split owns no surviving rows. The result is the caller's.
    *
-   * Dictionary pruning copies pages to the device under the semaphore, which only a task thread
-   * may do, so a `MULTITHREADED` pool thread passes `allowDictionaryPruning = false` and the task
-   * prunes the fetched chunks instead ([[pruneFetchedWithDictionaries]]). A fetch the source can
-   * read straight to the device is left for the materialize phase, which reads it under the
-   * semaphore; in AUTO mode only if the semaphore is free, which takes it here.
+   * `allowDictionaryPruning = false` skips dictionary pruning, which copies pages to the device
+   * under the semaphore. A caller off the task thread (a `MULTITHREADED` pool thread) must pass
+   * it, and prunes the fetched chunks later instead ([[pruneFetchedWithDictionaries]]).
+   *
+   * A fetch the source can read straight to the device is left for the materialize phase, which
+   * reads it under the semaphore; in AUTO mode only if the semaphore is free, which takes it here.
    */
   def planAndFetch(
       split: HybridScanSplit,
@@ -156,8 +160,7 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       }
       None
     } else {
-      // A MULTITHREADED pool thread can't take the GPU semaphore that dictionary pruning needs, so
-      // it fetches before the task prunes and this can count more row groups than PERFILE does.
+      // When !allowDictionaryPruning, this also counts row groups the dictionaries would prune.
       addToMetric(ROW_GROUPS_FETCHED, rowGroups.length)
       setDecodeFilter(reader, ast)
       val ranges = NvtxRegistry.HYBRID_SCAN_GET_BYTE_RANGES {
@@ -175,6 +178,9 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
           // longest IO of the read.
           GpuSemaphore.releaseIfNecessary(TaskContext.get())
         }
+        // Fetches all batches' chunks at once, not per batch: the batch limits are mainly to bound
+        // GPU memory not host, and this keeps the read off the semaphore instead of between
+        // batches.
         val layout = HybridScanPipeline.hostBufferLayout(ranges)
         val buffer = NvtxIdWithMetrics(NvtxRegistry.HYBRID_SCAN_READ_DATA, metric(BUFFER_TIME)) {
           split.source.fetchToHostBuffer(ranges, layout)
@@ -200,6 +206,77 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
     val outputAst = closeOnExcept(fetched)(_ => outputFilter(ast.isDefined))
     withResource(outputAst) { o =>
       materialize(reader, fetched, ast, o)
+    }
+  }
+
+  /**
+   * Split `fetched` into batches the way the parquet-mr readers group row groups: add row groups
+   * while their row count stays within `maxReadBatchSizeRows` and the schema estimate of their
+   * decoded size within `maxReadBatchSizeBytes`. A row group over a limit is a batch of its own.
+   * Takes `fetched`; the batches are the caller's.
+   */
+  def splitIntoBatches(
+      reader: HybridScanReader,
+      fetched: FetchedColumnChunks): Array[FetchedColumnChunks] = {
+    val batchSizes = closeOnExcept(fetched)(f => rowGroupsPerBatch(reader, f.rowGroups))
+    if (batchSizes.length == 1) {
+      Array(fetched)
+    } else {
+      withResource(fetched) { f =>
+        val starts = batchSizes.scanLeft(0)(_ + _)
+        batchSizes.indices.toArray.safeMap { i =>
+          rowGroupBatch(f, starts(i), starts(i) + batchSizes(i))
+        }
+      }
+    }
+  }
+
+  /** How many of `rowGroups`, in order, go in each batch. See [[splitIntoBatches]]. */
+  private def rowGroupsPerBatch(reader: HybridScanReader, rowGroups: Array[Int]): Array[Int] = {
+    val counts = ArrayBuffer(0)
+    var batchRows = 0L
+    var batchBytes = 0L
+    rowGroups.foreach { rowGroup =>
+      val rows = reader.totalRowsInRowGroups(Array(rowGroup))
+      val bytes =
+        if (skipReadEstimate) 0L else GpuBatchUtils.estimateGpuMemory(readDataSchema, rows)
+      if (counts.last > 0 && (batchRows + rows > maxReadBatchSizeRows ||
+          batchBytes + bytes > maxReadBatchSizeBytes)) {
+        counts += 0
+        batchRows = 0L
+        batchBytes = 0L
+      }
+      counts(counts.length - 1) += 1
+      batchRows += rows
+      batchBytes += bytes
+    }
+    counts.toArray
+  }
+
+  /**
+   * Row groups `from` until `until` of `fetched` as a batch of their own, whose host slices hold
+   * their own references. The chunks are in row group order, the same number for each.
+   */
+  private def rowGroupBatch(
+      fetched: FetchedColumnChunks,
+      from: Int,
+      until: Int): FetchedColumnChunks = {
+    val rowGroups = fetched.rowGroups.slice(from, until)
+    def perRowGroup(numChunks: Int): Int = {
+      val n = numChunks / fetched.rowGroups.length
+      require(n * fetched.rowGroups.length == numChunks,
+        "hybrid scan column chunks do not divide evenly into row groups")
+      n
+    }
+    fetched.deviceFetch match {
+      case Some(device) =>
+        val n = perRowGroup(device.ranges.length)
+        new FetchedColumnChunks(rowGroups, Array.empty,
+          deviceFetch = Some(device.copy(ranges = device.ranges.slice(from * n, until * n))))
+      case None =>
+        val n = perRowGroup(fetched.hostChunks.length)
+        new FetchedColumnChunks(rowGroups,
+          fetched.hostChunks.slice(from * n, until * n).safeMap(c => c.slice(0, c.getLength)))
     }
   }
 
@@ -446,11 +523,12 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       case None => table
     }
     val materialized = closeOnExcept(decoded) { t =>
-      // The file's own rebase mode is unknown without its key-value metadata, so fall back on
-      // the value based check the parquet-mr path uses in EXCEPTION mode: shifted dates are
-      // reported rather than returned. isEligible only allows datetime types in that mode.
-      GpuParquetScan.throwIfRebaseNeededInExceptionMode(t, DateTimeRebaseException,
-        DateTimeRebaseException)
+      // Skipped when the output filter returned the rows unfiltered: it already checked the ones
+      // it keeps, and checking them all would fail on rejected rows.
+      val alreadyChecked = outputAst.isDefined && filtered.isEmpty
+      if (!alreadyChecked) {
+        throwIfRebaseNeeded(t)
+      }
       t
     }
     if (materialized.getRowCount == 0) {
@@ -539,7 +617,8 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
    * they are. Spark's filter above the scan removes the rest either way, which is what makes
    * both choices correct.
    *
-   * None when the rows are returned as they are. Never closes `table`.
+   * None when the rows are returned as they are, which checks the rows the filter keeps for a
+   * needed rebase, as a gather or the reader's own filter would. Never closes `table`.
    */
   private def applyOutputFilter(
       table: Table,
@@ -552,8 +631,46 @@ private[parquet] class HybridScanPipeline(context: HybridScanContext) extends Lo
       }
       val rows = table.getRowCount
       val keepFraction = if (rows == 0) 0.0 else kept.toDouble / rows
-      if (keepFraction > filterKeepThreshold) None else Some(table.filter(mask))
+      if (keepFraction > filterKeepThreshold) {
+        // Rejected rows are harmless to return, as Spark's filter drops them, except to the
+        // rebase check: the only value check run before that filter, it would fail the read on
+        // a rejected row's pre-1582 date. So check only the kept rows of the datetime columns.
+        datetimeColumns(table).foreach { datetimes =>
+          withResource(datetimes) { t =>
+            withResource(t.filter(mask))(throwIfRebaseNeeded)
+          }
+        }
+        None
+      } else {
+        Some(table.filter(mask))
+      }
     }
+  }
+
+  /**
+   * The file's own rebase mode is unknown without its key-value metadata, so fall back on the
+   * value based check the parquet-mr path uses in EXCEPTION mode: shifted dates are reported
+   * rather than returned. isEligible only allows datetime types in that mode.
+   *
+   * Only the datetime columns are checked, since the check allocates on the GPU for every column
+   * it is given. Never closes `table`, so a retry checks it again.
+   */
+  private def throwIfRebaseNeeded(table: Table): Unit =
+    datetimeColumns(table).foreach { datetimes =>
+      withResource(datetimes) { t =>
+        withRetryNoSplit[Unit] {
+          GpuParquetScan.throwIfRebaseNeededInExceptionMode(t, DateTimeRebaseException,
+            DateTimeRebaseException)
+        }
+      }
+    }
+
+  /** A table of `table`'s date and timestamp columns, sharing them, or None if it has none. */
+  private def datetimeColumns(table: Table): Option[Table] = {
+    val columns = (0 until table.getNumberOfColumns).map(table.getColumn).filter { c =>
+      c.getType == DType.TIMESTAMP_DAYS || c.getType == DType.TIMESTAMP_MICROSECONDS
+    }
+    if (columns.isEmpty) None else Some(new Table(columns: _*))
   }
 
   /**
@@ -940,7 +1057,7 @@ object HybridScanPipeline extends Logging {
       decryptionConfigured: Boolean,
       dateRebaseMode: DateTimeRebaseMode,
       int96RebaseMode: DateTimeRebaseMode): Option[String] = {
-    // The hybrid path produces the whole split as one batch, reads the
+    // The hybrid path decodes whole row groups per batch, reads the
     // column chunks as the file stores them (no CPU decompression pass), and matches columns by
     // name.
     if (!hybridScanEnabled) {
@@ -1032,8 +1149,8 @@ object HybridScanPipeline extends Logging {
  * A `PERFILE` scan builds one per split, which owns the row groups whose first byte falls in the
  * split's byte range.
  *
- * It is gated by `isEligible` to the cases it handles: one batch per read (no chunking), a flat
- * schema of primitive types, and no field IDs.
+ * It is gated by `isEligible` to the cases it handles: whole row groups per batch (no chunked
+ * reader), a flat schema of primitive types, and no field IDs.
  * Datetime values are checked for a needed rebase after materialize, since the footer metadata
  * that records how the file was written is not parsed here.
  */
@@ -1084,31 +1201,83 @@ private[parquet] class HybridScanPerFileParquetPartitionReader(
     }
   }
 
-  private def readBatch(): GpuColumnarBatchIterator = readTable() match {
-    case Some(table) =>
-      withResource(table) { t =>
-        new SingleGpuColumnarBatchIterator(
-          GpuColumnVector.from(t, context.readDataSchema.fields.map(_.dataType)))
+  /**
+   * The read, on one thread: parse the footer, prune and fetch what the filter leaves, and split
+   * it into batches, which the iterator decodes one at a time. Empty when nothing survives,
+   * either because this read owns no row groups or because the filter ruled them all out.
+   */
+  private def readBatch(): GpuColumnarBatchIterator = {
+    val ast = context.scanFilters.ast.map(HybridScanPipeline.compileFilter)
+    closeOnExcept(ast) { _ =>
+      val reader = openReader(footer, parquetOptions,
+        context.execMetrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))
+      closeOnExcept(reader) { _ =>
+        // The footer bytes are only read while the reader is being constructed.
+        closeFooter()
+        val batches = NvtxRegistry.PARQUET_READ_BATCH {
+          pipeline.planAndFetch(split, reader, ast, allowDictionaryPruning = true)
+            .map(pipeline.splitIntoBatches(reader, _))
+            .getOrElse(Array.empty[FetchedColumnChunks])
+        }
+        closeOnExcept(batches)(_ => new BatchIterator(ast, reader, batches))
       }
-    case None => EmptyGpuColumnarBatchIterator
+    }
   }
 
   /**
-   * The read, start to finish on one thread: parse the footer, prune and fetch what the filter
-   * leaves, then decode it. None when nothing survives, either because this read owns no row
-   * groups or because the filter ruled them all out.
+   * Decodes one batch per `next`, so a split's batches are not on the GPU at once. Owns the
+   * filter, the reader and the batches, and closes them once the last batch is decoded.
    */
-  private def readTable(): Option[Table] = {
-    NvtxRegistry.PARQUET_READ_BATCH {
-      withResource(context.scanFilters.ast.map(HybridScanPipeline.compileFilter)) { ast =>
-        withResource(openReader(footer, parquetOptions,
-            context.execMetrics.getOrElse(HYBRID_SCAN_FOOTER_PARSE_TIME, NoopMetric))) { reader =>
-          // The footer bytes are only read while the reader is being constructed.
-          closeFooter()
-          pipeline.planAndFetch(split, reader, ast, allowDictionaryPruning = true)
-            .flatMap(pipeline.materializeFetched(reader, ast, _))
+  private class BatchIterator(
+      ast: Option[CompiledExpression],
+      reader: HybridScanReader,
+      batches: Array[FetchedColumnChunks]) extends GpuColumnarBatchIterator(true) {
+    private var nextBatch = 0
+    private var pending: Option[ColumnarBatch] = None
+    private var decodeClosed = false
+
+    override def hasNext: Boolean = {
+      // A batch the filter empties gives no table, so decode on until one does.
+      while (pending.isEmpty && nextBatch < batches.length) {
+        val fetched = batches(nextBatch)
+        nextBatch += 1
+        val table = NvtxRegistry.PARQUET_READ_BATCH {
+          pipeline.materializeFetched(reader, ast, fetched)
+        }
+        pending = table.map { t =>
+          withResource(t)(GpuColumnVector.from(_, context.readDataSchema.fields.map(_.dataType)))
         }
       }
+      // Freed with the last decode rather than at the next call, which may come much later.
+      if (nextBatch == batches.length) {
+        closeDecode()
+      }
+      if (pending.isEmpty) {
+        this.close()
+      }
+      pending.isDefined
+    }
+
+    /** Close the reader, filter and fetched chunks, leaving any pending batch for `next`. */
+    private def closeDecode(): Unit = if (!decodeClosed) {
+      decodeClosed = true
+      nextBatch = batches.length
+      (Seq[AutoCloseable](reader) ++ ast ++ batches).safeClose()
+    }
+
+    override def next(): ColumnarBatch = {
+      if (!hasNext) {
+        throw new NoSuchElementException()
+      }
+      val batch = pending.get
+      pending = None
+      batch
+    }
+
+    override def doClose(): Unit = {
+      val toClose = pending
+      pending = None
+      withResource(toClose)(_ => closeDecode())
     }
   }
 }

@@ -38,6 +38,7 @@ class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
   private val shuffle1 = 4101
   private val shuffle2 = 4102
   private val shuffle3 = 4103
+  private val broadcast1 = 4201L
   private val execution1 = 51L
   private val execution2 = 52L
   private val w1 = 900L
@@ -222,6 +223,22 @@ class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
     assert(warned.head.contains(s"$shuffle2"), warned.head)
   }
 
+  test("a cleaned broadcast goes to each executor at one poll, until it expires 5 minutes " +
+      "after its cleaning") {
+    val h = new Harness(_ => true)
+    def released(executorId: String): Seq[Long] =
+      h.manager.handleReclaimPoll(executorId).broadcastIds.toSeq
+    h.manager.releaseBroadcast(broadcast1)
+    assertResult(Seq(broadcast1))(released("e1"))
+    assertResult(Seq.empty)(released("e1"))
+    h.now.set(fiveMinutesMs)
+    h.manager.runTick()
+    assertResult(Seq(broadcast1))(released("e2"))
+    h.now.set(fiveMinutesMs + 1)
+    h.manager.runTick()
+    assertResult(Seq.empty)(released("e3"))
+  }
+
   test("a held poll hands out no request until the release") {
     val h = new Harness(_ => true)
     h.reclaim(execution1, w1, shuffle1)
@@ -267,6 +284,25 @@ class ShuffleCleanupManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
         "the next SparkContext got the manager of a context that never shut it down")
     } finally {
       ShuffleCleanupManager.shutdown()
+    }
+  }
+
+  test("a shutdown that an interrupt ends while a driver step runs keeps the caller's interrupt") {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val h = new Harness(_ => {
+      entered.countDown()
+      release.await(awaitSeconds, TimeUnit.SECONDS)
+    })
+    try {
+      h.manager.reclaimAfterExecution(execution1, Seq(shuffle1), w1)
+      assert(entered.await(awaitSeconds, TimeUnit.SECONDS), "the driver step never started")
+      Thread.currentThread().interrupt()
+      h.manager.shutdown()
+      assert(Thread.currentThread().isInterrupted, "shutdown cleared the caller's interrupt")
+    } finally {
+      Thread.interrupted()
+      release.countDown()
     }
   }
 }

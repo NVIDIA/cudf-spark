@@ -288,6 +288,38 @@ class RapidsShuffleThreadedReaderSuite
     runShuffleRead(numReaderThreads = 2, maxBytesInFlight = 128, useNonEmptyBatches = true)
   }
 
+  test("codec overhead bounds unopened work but allows one batch to make progress") {
+    val limiter = new BytesInFlightLimiter(100)
+    assert(limiter.acquireCodec(50))
+    assert(limiter.acquireCodec(50))
+    assert(!limiter.acquireCodec(50))
+    assert(limiter.getBytesInFlight == 100)
+    // All quota belongs to codecs: one batch may exceed the budget, but not two.
+    assert(limiter.acquire(200))
+    assert(!limiter.acquire(1))
+    assert(!limiter.acquireCodec(1))
+    limiter.release(200)
+    assert(limiter.getBytesInFlight == 100)
+    assert(limiter.acquire(200))
+    limiter.release(200)
+    limiter.releaseCodec(50)
+    limiter.releaseCodec(50)
+    assert(limiter.getBytesInFlight == 0)
+  }
+
+  test("codec larger than budget still permits a batch and releases its reservation") {
+    val limiter = new BytesInFlightLimiter(1)
+    assert(limiter.acquireCodec(100))
+    assert(!limiter.acquireCodec(100))
+    assert(limiter.acquire(200))
+    assert(!limiter.acquire(200))
+    limiter.release(200)
+    limiter.releaseCodec(100)
+    assert(limiter.getBytesInFlight == 0)
+    assert(limiter.acquireCodec(100))
+    limiter.releaseCodec(100)
+  }
+
   /**
    * This test makes sure that, when data is read from a HashShuffleReader, the underlying
    * ManagedBuffers that contain the data are eventually released.

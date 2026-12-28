@@ -26,7 +26,8 @@ import com.nvidia.spark.rapids.shims.DateTimeUtilsShims
 
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.localDateToDays
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{CorrectedTimeParserPolicy, GpuToTimestamp, LegacyTimeParserPolicy}
+import org.apache.spark.sql.rapids.{CorrectedTimeParserPolicy, ExceptionTimeParserPolicy,
+  GpuToTimestamp, LegacyTimeParserPolicy}
 
 /**
  * Class for helper functions for Date
@@ -277,7 +278,14 @@ object DateUtils {
         } else {
           GpuToTimestamp.CORRECTED_FORMATTING_FORMATS
         }
-        if (!compatibleFormats.contains(formatToConvert) && !meta.conf.incompatDateFormats) {
+        val unsupportedExceptionFormat = parseString &&
+          GpuOverrides.getTimeParserPolicy == ExceptionTimeParserPolicy &&
+          GpuToTimestamp.CORRECTED_ONLY_PARSING_FORMATS.contains(formatToConvert)
+        if (unsupportedExceptionFormat) {
+          meta.willNotWorkOnGpu(
+            s"EXCEPTION parsing format '$sparkFormat' is not supported on the GPU.")
+        } else if (!compatibleFormats.contains(formatToConvert) &&
+            !meta.conf.incompatDateFormats) {
           meta.willNotWorkOnGpu(s"CORRECTED format '$sparkFormat' on the GPU is not guaranteed " +
             s"to produce the same results as Spark on CPU. Set " +
             s"${RapidsConf.INCOMPATIBLE_DATE_FORMATS.key}=true to force onto GPU.")

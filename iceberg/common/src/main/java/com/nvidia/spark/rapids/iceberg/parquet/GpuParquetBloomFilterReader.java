@@ -24,8 +24,8 @@ import ai.rapids.cudf.HostMemoryBuffer;
 import com.nvidia.spark.rapids.GpuMetric;
 import com.nvidia.spark.rapids.HostMemoryInputStream;
 import com.nvidia.spark.rapids.NoopMetric$;
+import com.nvidia.spark.rapids.fileio.ColumnarInputFile;
 import com.nvidia.spark.rapids.iceberg.ShimUtils;
-import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile;
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange;
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter;
 import org.apache.iceberg.shaded.org.apache.parquet.column.values.bloomfilter.BloomFilter;
@@ -43,10 +43,10 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
   private static final int HEADER_READ_SIZE = 4096;
   private static final int MAX_INITIAL_READ_BYTES =
       BlockSplitBloomFilter.UPPER_BOUND_BYTES + HEADER_READ_SIZE;
-  private final RapidsInputFile inputFile;
+  private final ColumnarInputFile<?> inputFile;
   private final GpuMetric localBloomLoadTime;
 
-  private GpuParquetBloomFilterReader(RapidsInputFile inputFile, BlockMetaData block,
+  private GpuParquetBloomFilterReader(ColumnarInputFile<?> inputFile, BlockMetaData block,
       GpuMetric localBloomLoadTime) {
     // Iceberg requires this concrete type. Its constructor only stores the reader;
     // our readBloomFilter override owns all I/O and never calls the superclass reader.
@@ -123,7 +123,7 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
     rangeEnd(size, offset, length);
     HostMemoryBuffer output = HostMemoryBuffer.allocate(length, false);
     try {
-      inputFile.readVectored(output, Collections.singletonList(new CopyRange(offset, length, 0)));
+      inputFile.readChunks(output, Collections.singletonList(new CopyRange(offset, length, 0)));
       return output;
     } catch (Throwable failure) {
       output.close();
@@ -131,12 +131,12 @@ public final class GpuParquetBloomFilterReader extends BloomFilterReader {
     }
   }
 
-  public static Function<BlockMetaData, BloomFilterReader> factory(RapidsInputFile inputFile) {
+  public static Function<BlockMetaData, BloomFilterReader> factory(ColumnarInputFile<?> inputFile) {
     return factory(inputFile, NoopMetric$.MODULE$);
   }
 
   /** Uses a per-file LocalGpuMetric so multithreaded scan workers do not share timer state. */
-  public static Function<BlockMetaData, BloomFilterReader> factory(RapidsInputFile inputFile,
+  public static Function<BlockMetaData, BloomFilterReader> factory(ColumnarInputFile<?> inputFile,
       GpuMetric localBloomLoadTime) {
     return block -> new GpuParquetBloomFilterReader(inputFile, block, localBloomLoadTime);
   }

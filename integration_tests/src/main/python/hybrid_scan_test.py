@@ -32,7 +32,7 @@ from conftest import is_databricks_runtime, is_not_utc
 from data_gen import *
 from marks import allow_non_gpu, ignore_order, inject_oom
 from parquet_test import hybrid_fallback_parquet_file_reader_conf, hybrid_parquet_file_reader_conf, \
-    rebase_write_legacy_conf
+    rebase_write_corrected_conf, rebase_write_legacy_conf
 from spark_session import with_cpu_session, with_gpu_session
 
 
@@ -170,15 +170,21 @@ def write_pruning_data(spark, path):
         'parquet.page.size.row.check.min': n,
         'parquet.page.size.row.check.max': n,
     }).parquet(path)
+    stats = [[c.getStatistics() for c in block.getColumns()]
+             for block in _footer_blocks(spark, path)]
+    return [(a.genericGetMin(), a.genericGetMax(), b.genericGetMin(), b.genericGetMax())
+            for a, b in stats]
+
+
+def _footer_blocks(spark, path):
+    """The row groups of the one Parquet file under `path`, from its footer."""
     conf = spark.sparkContext._jsc.hadoopConfiguration()
     dir_path = spark._jvm.org.apache.hadoop.fs.Path(path)
     files = [status.getPath() for status in dir_path.getFileSystem(conf).listStatus(dir_path)
              if status.getPath().getName().endswith('.parquet')]
     assert len(files) == 1, files
-    footer = spark._jvm.org.apache.parquet.hadoop.ParquetFileReader.readFooter(conf, files[0])
-    stats = [[c.getStatistics() for c in block.getColumns()] for block in footer.getBlocks()]
-    return [(a.genericGetMin(), a.genericGetMax(), b.genericGetMin(), b.genericGetMax())
-            for a, b in stats]
+    return spark._jvm.org.apache.parquet.hadoop.ParquetFileReader.readFooter(conf, files[0]) \
+        .getBlocks()
 
 
 def _dictionary_pruned(row_groups, value):
@@ -684,6 +690,90 @@ def test_hybrid_scan_multithreaded_early_limit_closes_cleanly(spark_tmp_path):
         lambda spark: spark.read.parquet(data_path).filter('sorted_int >= 0').limit(5).collect(),
         conf=hybrid_mt_conf())
     assert len(rows) == 5
+
+
+# A 1-byte reader batch limit makes every row group its own batch, so each file splits into several.
+_batch_per_row_group_conf = {'spark.rapids.sql.reader.batchSizeBytes': '1'}
+
+
+@pytest.mark.parametrize('where', ['filter_int = 7', "filter_str = 'key_500'"],
+                         ids=['dict_keeps_all', 'dict_keeps_none'])
+def test_hybrid_scan_multithreaded_batches_within_file(spark_tmp_path, where):
+    """The task thread prunes with dictionaries before splitting a file into batches, and drains
+    one file's batches while the next file waits."""
+    data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
+    with_cpu_session(lambda spark: write_test_data(spark, data_path, files=4))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(data_path).filter(where),
+        conf=hybrid_mt_conf(**_one_task_conf, **_batch_per_row_group_conf))
+
+
+@allow_non_gpu('CollectLimitExec')
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+def test_hybrid_scan_early_limit_within_file(spark_tmp_path, reader_confs):
+    """A limit stops the task while a file still has batches to decode, so the reader closes with
+    them pending. Which rows come back is not fixed, so only the count is checked."""
+    data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
+    with_cpu_session(lambda spark: write_test_data(spark, data_path, files=2))
+    rows = with_gpu_session(
+        lambda spark: spark.read.parquet(data_path).filter('sorted_int >= 0').limit(5).collect(),
+        conf=copy_and_update(reader_confs, _one_task_conf, _batch_per_row_group_conf))
+    assert len(rows) == 5
+
+
+def _write_keep_99_then_1(spark, path, value_col):
+    """Two 100-row groups, checked from the footer, since not every writer honors the options.
+    `k = 1` keeps rows 1 to 99 of the first and row 100, the second's first. `value_col` is an
+    expression over `id`."""
+    spark.range(0, 200, 1, 1).selectExpr(
+        'CAST(CASE WHEN id = 0 OR id > 100 THEN 0 ELSE 1 END AS INT) AS k', value_col
+    ).write.options(**{
+        'parquet.block.size': 1,
+        'parquet.page.size.row.check.min': 100,
+        'parquet.page.size.row.check.max': 100,
+    }).parquet(path)
+    assert [b.getRowCount() for b in _footer_blocks(spark, path)] == [100, 100]
+
+
+# Each row group its own batch, and the first's 99 kept rows above the keep threshold, so that
+# batch is returned unfiltered.
+_keep_99_batch_conf = {
+    'spark.rapids.sql.reader.batchSizeRows': '1',
+    'spark.rapids.sql.format.parquet.hybridScan.singleStage.filterKeepThreshold': '0.9'}
+
+
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+def test_hybrid_scan_rejected_old_date_in_batch_above_keep_threshold(spark_tmp_path, reader_confs):
+    """The unfiltered batch's one rejected row holds a pre-1582 date, which must not fail the
+    rebase check, as it doesn't when the whole file is one batch."""
+    data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
+    with_cpu_session(
+        lambda spark: _write_keep_99_then_1(
+            spark, data_path,
+            "CASE WHEN id = 0 THEN DATE'1000-01-01' ELSE DATE'2000-01-01' END AS d"),
+        conf=rebase_write_corrected_conf)
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(data_path).filter('k = 1'),
+        conf=copy_and_update(reader_confs, _keep_99_batch_conf))
+
+
+@pytest.mark.parametrize('reader_confs', hybrid_reader_confs)
+def test_hybrid_scan_kept_old_timestamp_in_batch_above_keep_threshold_throws(spark_tmp_path,
+                                                                             reader_confs):
+    """A kept row of the unfiltered batch holds a pre-1582 timestamp, which the rebase check must
+    still see. GPU only: the CPU reads the file's CORRECTED mode from its metadata and returns it."""
+    data_path = spark_tmp_path + '/HYBRID_SCAN_DATA'
+    with_cpu_session(
+        lambda spark: _write_keep_99_then_1(
+            spark, data_path,
+            "CASE WHEN id = 1 THEN TIMESTAMP'1000-01-01 00:00:00' "
+            "ELSE TIMESTAMP'2000-01-01 00:00:00' END AS ts"),
+        conf=rebase_write_corrected_conf)
+    assert_spark_exception(
+        lambda: with_gpu_session(
+            lambda spark: spark.read.parquet(data_path).filter('k = 1').collect(),
+            conf=copy_and_update(reader_confs, _keep_99_batch_conf)),
+        'SparkUpgradeException')
 
 
 _supported_type_gens = [
