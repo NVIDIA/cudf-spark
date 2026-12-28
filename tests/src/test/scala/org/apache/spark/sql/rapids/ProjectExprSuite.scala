@@ -41,6 +41,7 @@ import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 import org.apache.spark.sql.tests.datagen.DataGenExprShims
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.util.CallSite
 
 class ProjectExprSuite extends SparkQueryCompareTestSuite {
   def forceHostColumnarToGpu(): SparkConf = {
@@ -197,6 +198,30 @@ class ProjectExprSuite extends SparkQueryCompareTestSuite {
     val changedExpected = ProjectExec(List(cpuChanged), range)
     assert(replaced.outputPartitioning == changedExpected.outputPartitioning)
     assert(replaced.outputOrdering == changedExpected.outputOrdering)
+  }
+
+  test("GPU project and range retain distinct creation sites under their timing wrappers") {
+    val conf = new SparkConf().set(RapidsConf.OP_TIME_TRACKING_RDD_ENABLED.key, "true")
+    withGpuSparkSession({ spark =>
+      val df = spark.range(10).selectExpr("id + 1")
+      assert(df.collect().map(_.getLong(0)).toSeq == (1L to 10L))
+      val plan = df.queryExecution.executedPlan
+      val rdd = plan.collectFirst { case p: GpuProjectExec => p.executeColumnar() }.get
+      val wrappers = (rdd +: rdd.getNarrowAncestors).collect {
+        case t: GpuOpTimeTrackingRDD[_] => t
+      }
+      val sites = wrappers.map(_.prev.creationSite)
+      assert(sites.map(_.shortForm).distinct.size >= 2)
+      assert(sites.map(_.longForm).distinct.size >= 2)
+      wrappers.foreach { t =>
+        assert(t.scope == t.prev.scope)
+        assert(t.creationSite.shortForm == s"Timing for ${t.prev.creationSite.shortForm}")
+        assert(t.creationSite.longForm.startsWith(s"Timing wrapper for RDD ${t.prev.id};"))
+        assert(t.creationSite.longForm.endsWith(t.prev.creationSite.longForm))
+      }
+      assert(spark.sparkContext.getLocalProperty(CallSite.SHORT_FORM) == null)
+      assert(spark.sparkContext.getLocalProperty(CallSite.LONG_FORM) == null)
+    }, conf)
   }
 
   test("rand is okay") {

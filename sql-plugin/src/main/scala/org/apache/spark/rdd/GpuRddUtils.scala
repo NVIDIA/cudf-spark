@@ -19,7 +19,10 @@ import java.util.Objects
 
 import scala.reflect.ClassTag
 
+import com.nvidia.spark.rapids.{GpuMetric, GpuOpTimeTrackingRDD}
+
 import org.apache.spark.{SparkContext, TaskContext}
+import org.apache.spark.internal.config.EVENT_LOG_CALLSITE_LONG_FORM
 import org.apache.spark.util.CallSite
 
 object GpuRddUtils {
@@ -36,6 +39,35 @@ object GpuRddUtils {
     Objects.requireNonNull(rdd, "rdd must not be null")
     Objects.requireNonNull(f, "f must not be null")
     new MapPartitionsRDD[U, T](rdd, f, preservesPartitioning)
+  }
+
+  /** Label only the timing wrapper, never the work that builds its input. */
+  def newTimingRDD[T: ClassTag](
+      input: RDD[T],
+      opTime: GpuMetric,
+      descendantTimes: Seq[GpuMetric]): RDD[T] = {
+    def wrap() = new GpuOpTimeTrackingRDD(input, opTime, descendantTimes)
+    def canLabel(sc: SparkContext): Boolean =
+      sc.getLocalProperty(CallSite.SHORT_FORM) == null &&
+        sc.getLocalProperty(CallSite.LONG_FORM) == null &&
+        !sc.conf.get(EVENT_LOG_CALLSITE_LONG_FORM) &&
+        input.scope.exists(_.toJson == sc.getLocalProperty(SparkContext.RDD_SCOPE_KEY))
+
+    // Spark calls input.context in the RDD constructor. A subclass could run arbitrary code.
+    if (input.getClass == classOf[MapPartitionsRDD[_, _]] &&
+        input.creationSite != null && canLabel(input.sparkContext)) {
+      val sc = input.sparkContext
+      val site = input.creationSite
+      try {
+        sc.setCallSite(CallSite(s"Timing for ${site.shortForm}",
+          s"Timing wrapper for RDD ${input.id}; parent creation site:\n${site.longForm}"))
+        wrap()
+      } finally {
+        sc.clearCallSite()
+      }
+    } else {
+      wrap()
+    }
   }
 
   /**

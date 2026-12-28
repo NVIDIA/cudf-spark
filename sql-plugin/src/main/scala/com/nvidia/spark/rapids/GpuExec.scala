@@ -110,19 +110,6 @@ private[rapids] class GpuTaskMetricsRegistrationRDD(
 }
 
 object GpuExec {
-  // Jobs inherit local properties. Only trust exact classes: subclasses may submit jobs.
-  private val SynchronousBuilders = Set[Class[_]](
-    classOf[GpuRangeExec], classOf[GpuProjectExec], classOf[GpuFilterExec], classOf[GpuUnionExec],
-    classOf[GpuCoalesceExec], classOf[GpuCoalesceBatches], classOf[GpuCustomShuffleReaderExec],
-    classOf[GpuShuffleCoalesceExec], classOf[GpuHashAggregateExec], classOf[GpuSortExec],
-    classOf[GpuTopN], classOf[GpuLocalLimitExec], classOf[GpuGlobalLimitExec])
-
-  private def canCacheCallSite(plan: SparkPlan): Boolean = plan match {
-    case gpu: GpuExec => gpu.buildsSynchronously
-    case stage: ShuffleQueryStageExec => stage.isMaterialized
-    case _ => false
-  }
-
   def outputBatching(sp: SparkPlan): CoalesceGoal = sp match {
     case gpu: GpuExec => gpu.outputBatching
     case _ => null
@@ -419,21 +406,13 @@ trait GpuExec extends SparkPlan with Logging {
           } else {
             getDescendantOpTimeMetrics
           }
-        new GpuOpTimeTrackingRDD(rdd, opTimeNewMetric, descendantOpTimeMetrics)
+        GpuRddUtils.newTimingRDD(rdd, opTimeNewMetric, descendantOpTimeMetrics)
       case _ => rdd
     }
   }
 
-  @transient private lazy val buildsSynchronously: Boolean =
-    GpuExec.SynchronousBuilders(getClass) && children.forall(GpuExec.canCacheCallSite) &&
-      subqueries.isEmpty
-
-  protected final def withCachedCallSite[T](input: SparkPlan)(body: => T): T =
-    if (session == null || !GpuExec.canCacheCallSite(input)) body
-    else GpuRddUtils.withCachedCallSite(session.sparkContext)(body)
-
   final override def doExecuteColumnar(): RDD[ColumnarBatch] =
-    withCachedCallSite(this)(executeColumnarRDD(internalDoExecuteColumnar()))
+    executeColumnarRDD(internalDoExecuteColumnar())
 
   /** Applies operator timing, LORE, and task-metric registration to a columnar RDD. */
   protected final def executeColumnarRDD(rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = {

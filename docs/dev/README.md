@@ -320,8 +320,9 @@ in the driver options, e.g.:
 The Spark process will wait upon launch for a remote debugger to attach via
 port 5005.
 
-To avoid repeated stack walks, nested GPU RDDs may share a creation site in the Spark UI.
-Use SQL operator scopes to distinguish them. `SparkContext.setCallSite` still takes precedence.
+In the Spark UI, `Timing for ...` identifies a GPU timing wrapper by its input's creation
+site. The input keeps its own stack trace. Explicit call sites take precedence. Set
+`spark.eventLog.longForm.enabled=true` to record the wrapper's own stack trace as well.
 
 You can also use [Compute Sanitizer](compute_sanitizer.md) to debug CUDA memory errors.
 

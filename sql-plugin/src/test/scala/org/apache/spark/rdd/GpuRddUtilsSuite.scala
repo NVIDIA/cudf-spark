@@ -15,10 +15,12 @@
  */
 package org.apache.spark.rdd
 
+import com.nvidia.spark.rapids.NoopMetric
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.{HashPartitioner, SparkConf, SparkContext, TaskContext}
+import org.apache.spark.internal.config.EVENT_LOG_CALLSITE_LONG_FORM
 import org.apache.spark.util.CallSite
 
 object GpuRddUtilsSuite {
@@ -59,6 +61,49 @@ class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
       }
     } finally {
       super.afterAll()
+    }
+  }
+
+  private def inScope[T](body: => T): T =
+    RDDOperationScope.withScope(sc, "op", allowNesting = false, ignoreParent = true)(body)
+
+  private def timingSite(input: RDD[Int]): CallSite =
+    GpuRddUtils.newTimingRDD(input, NoopMetric, Nil).creationSite
+
+  test("timing labels apply only to a map created in the current scope") {
+    inScope {
+      val source = sc.parallelize(Seq(1))
+      val mapped = source.map(_ + 1)
+      assert(timingSite(mapped).shortForm == s"Timing for ${mapped.creationSite.shortForm}")
+      assert(timingSite(source).longForm.contains("GpuOpTimeTrackingRDD"))
+      // A different scope can have the same name.
+      inScope {
+        assert(timingSite(mapped).longForm.contains("GpuOpTimeTrackingRDD"))
+      }
+    }
+  }
+
+  test("timing wrappers honor partial call sites and long-form event logging") {
+    inScope {
+      val input = sc.parallelize(Seq(1)).map(_ + 1)
+      Seq(CallSite("caller", null), CallSite(null, "trace")).foreach { caller =>
+        sc.setCallSite(caller)
+        try {
+          val site = timingSite(input)
+          if (caller.shortForm != null) assert(site.shortForm == caller.shortForm)
+          if (caller.longForm != null) assert(site.longForm == caller.longForm)
+          assert(sc.getLocalProperty(CallSite.SHORT_FORM) == caller.shortForm)
+          assert(sc.getLocalProperty(CallSite.LONG_FORM) == caller.longForm)
+        } finally {
+          sc.clearCallSite()
+        }
+      }
+      sc.conf.set(EVENT_LOG_CALLSITE_LONG_FORM, true)
+      try {
+        assert(timingSite(input).longForm.contains("GpuOpTimeTrackingRDD"))
+      } finally {
+        sc.conf.remove(EVENT_LOG_CALLSITE_LONG_FORM)
+      }
     }
   }
 
