@@ -26,11 +26,12 @@ import scala.annotation.tailrec
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{ColumnVector, NvtxColor, Scalar}
+import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm._
 import com.nvidia.spark.rapids.RapidsPluginImplicits.{AutoCloseableProducingSeq, AutoCloseableSeq,
   ReallyAGpuExpression}
-import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
+import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{withRestoreOnRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.shims.{GpuMergeRowMetricsShims, ShimExpression, ShimUnaryExecNode}
 
 import org.apache.spark.rdd.RDD
@@ -158,8 +159,8 @@ case class GpuMergeRowsExec(
       notMatchedBySourceInstructions, child.output, allMetrics)
       .asInstanceOf[Seq[GpuInstruction]]
 
-    child.executeColumnar().mapPartitions { iter =>
-      new GpuMergeBatchIterator(
+    child.executeColumnar().mapPartitionsWithIndex { (partIndex, iter) =>
+      val mergeIter = new GpuMergeBatchIterator(
         dataTypes,
         iter,
         boundTargetRowPresent,
@@ -171,6 +172,8 @@ case class GpuMergeRowsExec(
         numOutputBatches,
         opTime,
         mergeMetrics)
+      mergeIter.initializeNondeterministic(partIndex)
+      mergeIter
     }
   }
 
@@ -401,6 +404,14 @@ class GpuMergeBatchIterator(
     }
   }
 
+  private val allExprs: Seq[Expression] = Seq(isTargetRowPresent, isSourceRowPresent) ++
+    matchedInstructionExecs ++ notMatchedInstructionExecs ++ notMatchedBySourceInstructionExecs
+  private val retryables: Seq[Retryable] = GpuExpressionsUtils.collectRetryables(allExprs)
+
+  def initializeNondeterministic(partIndex: Int): Unit = {
+    GpuNondeterministic.initializeAll(allExprs, partIndex)
+  }
+
   // Skip staging/publish work before Spark 4.1 where WriteSummary is unused.
   private val writeSummaryEnabled: Boolean = GpuMergeRowMetricsShims.writeSummaryEnabled
   // Reused across batches/attempts; reset() clears counts before each retry attempt.
@@ -429,52 +440,61 @@ class GpuMergeBatchIterator(
    */
   private def processBatch(batch: ColumnarBatch): ColumnarBatch = {
     val result = withRetryNoSplit(batch) { _ =>
-      if (writeSummaryEnabled) {
-        attemptMetrics.reset()
-      }
-      // Evaluate presence flags
-      val outputs = new ArrayBuffer[SpillableColumnarBatch](
-        matchedInstructionExecs.size + notMatchedInstructionExecs.size
-          + notMatchedBySourceInstructionExecs.size)
+      retryables.foreach(_.checkpoint())
+      withRestoreOnRetry(retryables) {
+        if (writeSummaryEnabled) {
+          attemptMetrics.reset()
+        }
+        // Evaluate presence flags
+        val outputs = new ArrayBuffer[SpillableColumnarBatch](
+          matchedInstructionExecs.size + notMatchedInstructionExecs.size
+            + notMatchedBySourceInstructionExecs.size)
 
-      closeOnExcept(outputs) { _ =>
-        val sourcePresentCol = isSourceRowPresent.columnarEval(batch)
-        withResource(sourcePresentCol) { sourcePresent =>
-          require(!sourcePresent.hasNull, "Source cannot have null")
-          val targetPresentCol = isTargetRowPresent.columnarEval(batch)
-          withResource(targetPresentCol) { targetPresent =>
-            require(!targetPresent.hasNull, "Target cannot have null")
+        closeOnExcept(outputs) { _ =>
+          val sourcePresentCol = isSourceRowPresent.columnarEval(batch)
+          withResource(sourcePresentCol) { sourcePresent =>
+            require(!sourcePresent.hasNull, "Source cannot have null")
+            val targetPresentCol = isTargetRowPresent.columnarEval(batch)
+            withResource(targetPresentCol) { targetPresent =>
+              require(!targetPresent.hasNull, "Target cannot have null")
 
-            val matchedMask = sourcePresent.getBase.and(targetPresent.getBase)
-            processInstructionSet(inputDataTypes, outputs, batch,
-              matchedMask, matchedInstructionExecs, sourcePresent = true, attemptMetrics)
+              val matchedMask = sourcePresent.getBase.and(targetPresent.getBase)
+              processInstructionSet(inputDataTypes, outputs, batch,
+                matchedMask, matchedInstructionExecs, sourcePresent = true, attemptMetrics)
 
-            val notMatchedMask = withResource(targetPresent.getBase.not()) { noTargetMask =>
-              sourcePresent.getBase.and(noTargetMask)
+              val notMatchedMask = withResource(targetPresent.getBase.not()) { noTargetMask =>
+                sourcePresent.getBase.and(noTargetMask)
+              }
+              processInstructionSet(inputDataTypes, outputs, batch, notMatchedMask,
+                  notMatchedInstructionExecs, sourcePresent = true, attemptMetrics)
+
+              val notMatchedBySrcMask = withResource(sourcePresent.getBase.not()) { noSourceMask =>
+                targetPresent.getBase.and(noSourceMask)
+              }
+              processInstructionSet(inputDataTypes, outputs, batch, notMatchedBySrcMask,
+                  notMatchedBySourceInstructionExecs, sourcePresent = false, attemptMetrics)
             }
-            processInstructionSet(inputDataTypes, outputs, batch, notMatchedMask,
-                notMatchedInstructionExecs, sourcePresent = true, attemptMetrics)
-
-            val notMatchedBySrcMask = withResource(sourcePresent.getBase.not()) { noSourceMask =>
-              targetPresent.getBase.and(noSourceMask)
-            }
-            processInstructionSet(inputDataTypes, outputs, batch, notMatchedBySrcMask,
-                notMatchedBySourceInstructionExecs, sourcePresent = false, attemptMetrics)
           }
         }
-      }
-      // TODO: There is a small chance that the output batch is much larger input batch,
-      //  e.g. all cases need to update split, which leads to a result batch whose row
-      //  count is twice of input batch. We need to handle this case by splitting the outputs
-      // https://github.com/NVIDIA/spark-rapids/issues/13712
-      withResource(GpuBatchUtils.concatSpillBatchesAndClose(outputs.toSeq)) { spillable =>
-        spillable.get.getColumnarBatch()
+        // TODO: There is a small chance that the output batch is much larger input batch,
+        //  e.g. all cases need to update split, which leads to a result batch whose row
+        //  count is twice of input batch. We need to handle this case by splitting the outputs
+        // https://github.com/NVIDIA/spark-rapids/issues/13712
+        concatAndMaterializeOutputs(outputs.toSeq)
       }
     }
     if (writeSummaryEnabled) {
       mergeMetrics.addAll(attemptMetrics)
     }
     result
+  }
+
+  protected[v2] def concatAndMaterializeOutputs(
+      outputs: Seq[SpillableColumnarBatch]): ColumnarBatch = {
+    withResource(GpuBatchUtils.concatSpillBatchesAndClose(outputs)) { spillable =>
+      spillable.map(_.getColumnarBatch())
+        .getOrElse(GpuColumnVector.emptyBatchFromTypes(outputDataTypes))
+    }
   }
 
   /**

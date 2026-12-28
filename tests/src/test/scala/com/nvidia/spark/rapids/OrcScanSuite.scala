@@ -16,10 +16,14 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.{File, FileNotFoundException}
+import java.io.{File, FileNotFoundException, RandomAccessFile}
 import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, StandardCopyOption}
 
+import ai.rapids.cudf.CudfException
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.shims.{GpuBatchScanExec, OrcShims}
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.hive.ql.exec.vector.{BytesColumnVector, StructColumnVector}
 import org.apache.orc.{CompressionKind, OrcFile, OrcProto, TypeDescription}
@@ -376,6 +380,169 @@ class OrcScanSuite extends SparkQueryCompareTestSuite {
     // both cpu and gpu should return empty
     withGpuSparkSession(check, conf)
     withCpuSparkSession(check, conf)
+  }
+
+  private def copySingleOrcPartFile(srcDir: File, destFile: File): File = {
+    val orcFiles = srcDir.listFiles().filter(f => f.isFile && f.getName.endsWith(".orc"))
+    assert(orcFiles.length == 1, s"Expected one ORC part file in $srcDir, found ${orcFiles.length}")
+    Files.copy(orcFiles.head.toPath, destFile.toPath, StandardCopyOption.REPLACE_EXISTING)
+    destFile
+  }
+
+  private def corruptOrcStripeData(file: File, hadoopConf: Configuration): Unit = {
+    val path = new Path(file.getCanonicalPath)
+    val (dataOffset, dataLength) = OrcShims.withReader(
+        OrcFile.createReader(path, OrcFile.readerOptions(hadoopConf))) { reader =>
+      assert(reader.getCompressionKind == CompressionKind.ZLIB,
+        s"Expected ZLIB compression in $file, got ${reader.getCompressionKind}")
+      val stripes = reader.getStripes
+      assert(stripes.size() == 1, s"Expected one stripe in $file, found ${stripes.size()}")
+      val stripe = stripes.get(0)
+      val offset = stripe.getOffset + stripe.getIndexLength
+      val length = stripe.getDataLength
+      assert(length > 3, s"Expected stripe data larger than 3 bytes in $file, got $length")
+      (offset, length)
+    }
+    // Corrupt each ORC compression block's payload in-place while preserving stream boundaries,
+    // PostScript, File Footer, Stripe Index, and Stripe Footer so filterStripes succeeds and
+    // decompression fails during decoding.
+    val lenInt = Math.toIntExact(dataLength)
+    val buf = new Array[Byte](lenInt)
+    withResource(new RandomAccessFile(file, "rw")) { raf =>
+      raf.seek(dataOffset)
+      raf.readFully(buf)
+      var pos = 0
+      var chunksCorrupted = 0
+      while (pos + 3 <= lenInt) {
+        val header = (buf(pos) & 0xFF) |
+          ((buf(pos + 1) & 0xFF) << 8) |
+          ((buf(pos + 2) & 0xFF) << 16)
+        val chunkLen = header >>> 1
+        assert(chunkLen > 0 && pos + 3 + chunkLen <= lenInt,
+          s"Unexpected ORC chunk header at offset $pos (chunkLen=$chunkLen, total=$lenInt)")
+        // Clear the isOriginal bit so the decoder decompresses the chunk as ZLIB deflate,
+        // and fill the payload with 0xFF (reserved/invalid RFC 1951 deflate block type 11).
+        buf(pos) = (buf(pos) & 0xFE).toByte
+        java.util.Arrays.fill(buf, pos + 3, pos + 3 + chunkLen, 0xFF.toByte)
+        pos += 3 + chunkLen
+        chunksCorrupted += 1
+      }
+      assert(pos == lenInt && chunksCorrupted > 0,
+        s"Expected to corrupt all stripe data chunks (pos=$pos, total=$lenInt)")
+      raf.seek(dataOffset)
+      raf.write(buf)
+    }
+  }
+
+  private def causedByCudfException(t: Throwable): Boolean =
+    Iterator.iterate(t)(_.getCause).takeWhile(_ != null)
+      .exists(_.isInstanceOf[CudfException])
+
+  test("ORC readers preserve valid files in same partition when ignoreCorruptFiles is true") {
+    withTempPath { base =>
+      val stageDir = new File(base, "stage")
+      val dataDir = new File(base, "data")
+      assert(dataDir.mkdirs())
+
+      val largeSrc = new File(stageDir, "large")
+      val corruptSrc = new File(stageDir, "corrupt")
+      val smallSrc = new File(stageDir, "small")
+
+      withCpuSparkSession { spark =>
+        spark.range(0, 500, 1, 1)
+          .selectExpr("id", "concat('valid_large_', cast(id as string)) as s")
+          .write.option("compression", "zlib").orc(largeSrc.getCanonicalPath)
+        spark.range(1000, 1150, 1, 1)
+          .selectExpr("id", "concat('corrupt_mid_', cast(id as string)) as s")
+          .write.option("compression", "zlib").orc(corruptSrc.getCanonicalPath)
+        spark.range(2000, 2010, 1, 1)
+          .selectExpr("id", "concat('valid_small_', cast(id as string)) as s")
+          .write.option("compression", "zlib").orc(smallSrc.getCanonicalPath)
+      }
+
+      // Copy only .orc files (without .crc checksums) so corruption reaches GPU decode.
+      val largeFile = copySingleOrcPartFile(largeSrc, new File(dataDir, "part-0-valid-large.orc"))
+      val corruptFile = copySingleOrcPartFile(corruptSrc, new File(dataDir, "part-1-corrupt.orc"))
+      val smallFile = copySingleOrcPartFile(smallSrc, new File(dataDir, "part-2-valid-small.orc"))
+
+      val hadoopConf = new Configuration()
+      corruptOrcStripeData(corruptFile, hadoopConf)
+
+      // Descending file lengths ensure Spark packs [valid-large, corrupt, valid-small] in order.
+      assert(largeFile.length() > corruptFile.length() &&
+        corruptFile.length() > smallFile.length(),
+        s"Expected large > corrupt > small lengths, got " +
+          s"${largeFile.length()}, ${corruptFile.length()}, ${smallFile.length()}")
+
+      // Verify the corrupt file still has a readable footer/stripe metadata.
+      OrcShims.withReader(OrcFile.createReader(
+          new Path(corruptFile.getCanonicalPath), OrcFile.readerOptions(hadoopConf))) { reader =>
+        assert(reader.getStripes.size() == 1)
+      }
+
+      // Verify GPU decoding actually rejects the corrupted stripe when ignoreCorruptFiles=false.
+      val strictGpuConf = new SparkConf()
+        .set(SQLConf.IGNORE_CORRUPT_FILES.key, "false")
+        .set(RapidsConf.ORC_READER_TYPE.key, RapidsReaderType.MULTITHREADED.toString)
+      withGpuSparkSession({ spark =>
+        val err = intercept[Exception] {
+          spark.read.orc(corruptFile.getCanonicalPath).collect()
+        }
+        assert(causedByCudfException(err),
+          s"Expected CudfException during GPU ORC stripe decode, got: $err")
+      }, strictGpuConf)
+
+      val expectedIds = ((0L until 500L) ++ (2000L until 2010L)).toSeq
+
+      def singlePartitionConf(v1SourceList: String, readerType: RapidsReaderType.Value): SparkConf =
+        new SparkConf()
+          .set(SQLConf.USE_V1_SOURCE_LIST.key, v1SourceList)
+          .set(SQLConf.IGNORE_CORRUPT_FILES.key, "true")
+          .set(RapidsConf.ORC_READER_TYPE.key, readerType.toString)
+          .set(RapidsConf.READER_MULTITHREADED_COMBINE_THRESHOLD.key, (64L << 20).toString)
+          .set(RapidsConf.READER_MULTITHREADED_COMBINE_WAIT_TIME.key, "1000")
+          .set("spark.sql.files.openCostInBytes", "0")
+          .set("spark.sql.files.maxPartitionBytes", "1g")
+          .set("spark.sql.files.minPartitionNum", "1")
+          .set("spark.sql.adaptive.enabled", "false")
+
+      // CPU baseline in a single partition.
+      val cpuIds = withCpuSparkSession({ spark =>
+        val df = spark.read.orc(dataDir.getCanonicalPath)
+        assert(df.rdd.getNumPartitions == 1,
+          s"Expected 1 partition on CPU, got ${df.rdd.getNumPartitions}")
+        df.collect().map(_.getLong(0)).sorted.toSeq
+      }, singlePartitionConf("orc", RapidsReaderType.MULTITHREADED))
+      assertResult(expectedIds)(cpuIds)
+
+      for {
+        v1SourceList <- Seq("orc", "")
+        readerType <- Seq(
+          RapidsReaderType.PERFILE,
+          RapidsReaderType.MULTITHREADED,
+          RapidsReaderType.COALESCING)
+      } {
+        val conf = singlePartitionConf(v1SourceList, readerType)
+        withGpuSparkSession({ spark =>
+          val df = spark.read.orc(dataDir.getCanonicalPath)
+          val executedPlan = df.queryExecution.executedPlan
+          val scan = if (v1SourceList == "orc") {
+            executedPlan.collectFirst { case s: GpuFileSourceScanExec => s }
+          } else {
+            executedPlan.collectFirst { case s: GpuBatchScanExec => s }
+          }
+          assert(scan.isDefined,
+            s"Expected GPU ORC scan for v1='$v1SourceList' reader=$readerType, got:\n$executedPlan")
+          val numPartitions = scan.get.executeColumnar().getNumPartitions
+          assert(numPartitions == 1,
+            s"Expected 1 partition for v1='$v1SourceList' reader=$readerType, got $numPartitions")
+          val gpuIds = df.collect().map(_.getLong(0)).sorted.toSeq
+          assert(gpuIds == expectedIds,
+            s"Valid rows lost for v1='$v1SourceList' reader=$readerType: " +
+              s"got ${gpuIds.size} rows, expected ${expectedIds.size}")
+        }, conf)
+      }
+    }
   }
 
   test("gpuOutputBatchBytes metric is recorded for ORC scan") {
