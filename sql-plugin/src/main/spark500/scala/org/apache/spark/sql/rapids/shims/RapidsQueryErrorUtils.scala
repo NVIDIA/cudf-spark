@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["500"],"carryForward":"none"}
+{"spark":["500"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids.shims
@@ -23,11 +23,11 @@ package org.apache.spark.sql.rapids.shims
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
 trait RapidsQueryErrorUtils extends RapidsQueryErrorUtilsBase {
-  def cannotResolveAttributeError(name: String, outputNames: Seq[String]): Throwable = {
+  override def cannotResolveAttributeError(name: String, outputNames: Seq[String]): Throwable = {
     QueryCompilationErrors.unresolvedColumnError(Seq(name), outputNames.toArray)
   }
 
-  def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
+  override def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
     QueryCompilationErrors.dataSchemaNotSpecifiedError(className)
   }
 }

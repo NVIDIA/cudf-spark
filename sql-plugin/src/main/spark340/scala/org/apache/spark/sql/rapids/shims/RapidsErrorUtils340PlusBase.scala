@@ -93,7 +93,5 @@ trait RapidsErrorUtils340PlusBase extends RapidsErrorUtilsFor330plus with Rapids
 
   def invalidInputSyntaxForBooleanError(
       s: UTF8String,
-      errorContext: SQLQueryContext): RuntimeException = {
-    RapidsCastErrorUtilsShims.invalidInputSyntaxForBooleanError(s, errorContext)
-  }
+      errorContext: SQLQueryContext): RuntimeException
 }

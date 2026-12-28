@@ -15,19 +15,18 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["500"],"carryForward":"none"}
+{"spark":["500"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.shims
 
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.hive.rapids.RapidsHiveErrors
 
 class RapidsQueryErrorUtilsSuite extends AnyFunSuite {
-  private val errors = new RapidsQueryErrorUtils {}
-
   test("unresolved column error quotes missing and suggested names as single identifiers") {
-    val error = errors.cannotResolveAttributeError("missing.col`name",
+    val error = RapidsHiveErrors.cannotResolveAttributeError("missing.col`name",
       Seq("a.b", "c`d", "e,f")).asInstanceOf[AnalysisException]
 
     assert(error.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
@@ -35,8 +34,18 @@ class RapidsQueryErrorUtilsSuite extends AnyFunSuite {
     assert(error.getMessageParameters.get("proposal") == "`a.b`, `c``d`, `e,f`")
   }
 
+  test("unresolved column error keeps the suggestion condition with no output columns") {
+    val error = RapidsErrorUtils.cannotResolveAttributeError("missing.col", Seq.empty)
+      .asInstanceOf[AnalysisException]
+
+    assert(error.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+    assert(error.getMessageParameters.get("objectName") == "`missing.col`")
+    assert(error.getMessageParameters.get("proposal") == "")
+  }
+
   test("missing schema error reports the relation provider") {
-    val error = errors.schemaNotSpecifiedForSchemaRelationProviderError("example.Provider")
+    val error = RapidsErrorUtils
+      .schemaNotSpecifiedForSchemaRelationProviderError("example.Provider")
       .asInstanceOf[AnalysisException]
 
     assert(error.getCondition == "UNABLE_TO_INFER_SCHEMA")

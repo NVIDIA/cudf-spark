@@ -53,7 +53,7 @@ object RapidsHiveErrors {
   }
 
   def cannotResolveAttributeError(name: String, outputNames: Seq[String]): Throwable = {
-    throw RapidsErrorUtils.cannotResolveAttributeError(name, outputNames)
+    RapidsErrorUtils.cannotResolveAttributeError(name, outputNames)
   }
 
   def writePartitionExceedConfigSizeWhenDynamicPartitionError(

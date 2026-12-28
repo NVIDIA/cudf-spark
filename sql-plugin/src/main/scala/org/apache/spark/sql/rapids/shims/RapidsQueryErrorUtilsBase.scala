@@ -25,6 +25,10 @@ import org.apache.spark.sql.types.StructType
 
 trait RapidsQueryErrorUtilsBase {
 
+  def cannotResolveAttributeError(name: String, outputNames: Seq[String]): Throwable
+
+  def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable
+
   def outputPathAlreadyExistsError(qualifiedOutputPath: Path): Throwable = {
     QueryCompilationErrors.outputPathAlreadyExistsError(qualifiedOutputPath)
   }

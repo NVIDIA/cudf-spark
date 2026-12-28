@@ -354,6 +354,36 @@ class SourceResolverTest(unittest.TestCase):
                         'test' if module == 'tests' else logical.split('/')[1], owner),
                         selected.physical_path)
 
+    def test_spark_500_compatibility_shims_carry_to_descendants(self):
+        root_graph = load_source_graph(str(ROOT / 'pom.xml'))
+        graph = load_source_graph(str(ROOT / 'scala2.13' / 'pom.xml'))
+        graph.update({'501': '500', '510': '501'})
+        targets = set(root_graph) | set(graph)
+        cases = {
+            'sql-plugin': (
+                'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala',
+                'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsQueryErrorUtils.scala',
+                'src/main/scala/org/apache/spark/sql/execution/datasources/'
+                'parquet/rapids/shims/ShimVectorizedColumnReader.scala',
+            ),
+            'tests': (
+                'src/test/scala/org/apache/spark/sql/rapids/execution/'
+                'DriverlessBroadcastTestShim.scala',
+                'src/test/scala/org/apache/spark/sql/rapids/shims/RapidsQueryErrorUtilsSuite.scala',
+                'src/test/scala/org/apache/spark/sql/rapids/shims/RapidsCastErrorUtilsSuite.scala',
+            ),
+        }
+        for module, paths in cases.items():
+            variants, _ = scan_module_sources(str(ROOT / module), targets,
+                                              EXTERNAL_EXACT_TARGETS)
+            for target in ('500', '501', '510'):
+                selected = resolve_sources(graph, variants, target)
+                for logical in paths:
+                    with self.subTest(module=module, target=target, logical=logical):
+                        expected = logical.replace('/scala/', '/spark500/scala/', 1)
+                        actual = Path(selected[logical].physical_path).relative_to(ROOT)
+                        self.assertEqual(actual.as_posix(), f'{module}/{expected}')
+
     def test_other_changed_selectors_keep_their_targets(self):
         graphs = (load_source_graph(str(ROOT / 'pom.xml')),
                   load_source_graph(str(ROOT / 'scala2.13' / 'pom.xml')))

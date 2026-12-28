@@ -24,11 +24,11 @@ package org.apache.spark.sql.rapids.shims
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
 trait RapidsQueryErrorUtils extends RapidsQueryErrorUtilsBase {
-  def cannotResolveAttributeError(name: String, outputNames: Seq[String]): Throwable = {
+  override def cannotResolveAttributeError(name: String, outputNames: Seq[String]): Throwable = {
     QueryCompilationErrors.cannotResolveAttributeError(name, outputNames.mkString(", "))
   }
 
-  def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
+  override def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
     QueryCompilationErrors.schemaNotSpecifiedForSchemaRelationProviderError(className)
   }
 }
