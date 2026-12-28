@@ -30,7 +30,7 @@
         <relativePath>../shim-deps/pom.xml</relativePath>
     </parent>
 
-    <artifactId>cudf-spark-gpu-shuffle</artifactId>
+    <artifactId>cudf-spark-gpu-shuffle_2.13</artifactId>
     <name>GpuShuffleManager (GSM) store</name>
     <version>27.02.0-SNAPSHOT</version>
 
