@@ -215,10 +215,9 @@ public final class GsmConf {
 
     // ---- Diagnostics ----
 
-    /** NVTX ranges, on unless set to false, 0, no or off. */
+    /** NVTX ranges (default true). */
     public boolean nvtxEnabled() {
-        String v = resolve(NVTX_ENABLED_KEY, "true").trim().toLowerCase();
-        return !(v.equals("false") || v.equals("0") || v.equals("no") || v.equals("off"));
+        return boolConf(NVTX_ENABLED_KEY, "true");
     }
 
     // ---- Resolution ----
@@ -276,7 +275,16 @@ public final class GsmConf {
             key + "=" + value + " is not " + expected, cause);
     }
 
+    /** true or false, case-insensitive and trimmed, as {@code RapidsConf} parses booleans.
+     *  Any other value throws, naming the key. */
     private boolean boolConf(String key, String def) {
-        return Boolean.parseBoolean(resolve(key, def));
+        String v = resolve(key, def).trim();
+        if (v.equalsIgnoreCase("true")) {
+            return true;
+        }
+        if (v.equalsIgnoreCase("false")) {
+            return false;
+        }
+        throw new IllegalArgumentException(key + "=" + v + " is not true or false");
     }
 }

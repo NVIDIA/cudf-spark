@@ -131,17 +131,25 @@ class GsmConfSuite extends AnyFunSuite {
       "spark.cudf.gsm.maxCompressedCachedMB" -> "10").maxCompressedCachedMb() === 10)
   }
 
-  test("nvtx.enabled is false only for false, 0, no or off") {
-    for (v <- Seq("false", "0", "no", "off", " OFF ", "False")) {
-      assert(!conf("spark.cudf.gsm.nvtx.enabled" -> v).nvtxEnabled(), v)
-    }
-    for (v <- Seq("true", "1", "yes", "on", "anything")) {
+  test("a boolean is true or false, case-insensitive and trimmed") {
+    for (v <- Seq("true", "TRUE", " True ")) {
+      assert(conf("spark.cudf.gsm.diskSink.disabled" -> v).diskSinkDisabled(), v)
       assert(conf("spark.cudf.gsm.nvtx.enabled" -> v).nvtxEnabled(), v)
+    }
+    for (v <- Seq("false", "FALSE", " False ")) {
+      assert(!conf("spark.cudf.gsm.diskSink.disabled" -> v).diskSinkDisabled(), v)
+      assert(!conf("spark.cudf.gsm.nvtx.enabled" -> v).nvtxEnabled(), v)
     }
   }
 
-  test("a boolean other than true is false") {
-    assert(!conf("spark.cudf.gsm.diskSink.disabled" -> "yes").diskSinkDisabled())
+  test("a boolean other than true or false names its key") {
+    val cases = Seq[(String, GsmConf => Any)](
+      ("spark.cudf.gsm.diskSink.disabled", _.diskSinkDisabled()),
+      ("spark.cudf.gsm.nvtx.enabled", _.nvtxEnabled()))
+    for ((key, read) <- cases; v <- Seq("yes", "1", "off", "ture", "")) {
+      val e = intercept[IllegalArgumentException](read(conf(key -> v)))
+      assert(e.getMessage === s"$key=$v is not true or false")
+    }
   }
 
   test("a malformed number names its key") {
