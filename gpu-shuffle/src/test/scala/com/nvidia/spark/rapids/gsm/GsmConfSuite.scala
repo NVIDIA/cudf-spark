@@ -23,21 +23,12 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.scalatest.funsuite.AnyFunSuite
 
-/** GsmConf: defaults, parsing, system property over conf map, and unknown-key warnings. */
+/** GsmConf: defaults, parsing and unknown-key warnings. */
 class GsmConfSuite extends AnyFunSuite {
 
   private val MiB = 1L << 20
 
   private def conf(kv: (String, String)*): GsmConf = new GsmConf(kv.toMap.asJava)
-
-  /** Run `body` with system property `key` set to `value`, then restore it. */
-  private def withSysProp[T](key: String, value: String)(body: => T): T = {
-    val old = System.getProperty(key)
-    System.setProperty(key, value)
-    try body finally {
-      if (old == null) System.clearProperty(key) else System.setProperty(key, old)
-    }
-  }
 
   /** Run `body` and return the WARNING messages GsmConf logged. */
   private def warnings(body: => Unit): Seq[String] = {
@@ -151,16 +142,6 @@ class GsmConfSuite extends AnyFunSuite {
 
   test("a boolean other than true is false") {
     assert(!conf("spark.cudf.gsm.diskSink.disabled" -> "yes").diskSinkDisabled())
-  }
-
-  test("a system property overrides the conf map") {
-    val key = "spark.cudf.gsm.compress.logMs"
-    val c = conf(key -> "10")
-    withSysProp(key, "20") {
-      assert(c.compressLogMs() === 20L)
-      assert(conf().compressLogMs() === 20L)
-    }
-    assert(c.compressLogMs() === 10L)
   }
 
   test("a malformed number names its key") {

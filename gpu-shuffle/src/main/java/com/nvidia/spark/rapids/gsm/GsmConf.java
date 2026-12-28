@@ -28,8 +28,8 @@ import org.apache.spark.network.util.JavaUtils;
 
 /**
  * All GSM configuration. Each typed accessor owns its key, default and parsing. A value
- * resolves as: system property {@code -Dspark.cudf.gsm.X}, then the conf map
- * ({@code --conf} / yarn-site.xml), then the default. No env vars or aliases.
+ * resolves as: the conf map ({@code --conf} / yarn-site.xml), then the default. System
+ * properties, env vars and aliases are not read.
  *
  * <p>A {@code spark.cudf.gsm.*} key in the conf map that no accessor reads is logged as a
  * warning at construction (a typo or a renamed key).
@@ -237,12 +237,9 @@ public final class GsmConf {
         return unknown;
     }
 
-    /** The system property, else the conf map's value, else {@code defaultValue}. */
+    /** The conf map's value, else {@code defaultValue}. */
     private String resolve(String key, String defaultValue) {
-        String v = System.getProperty(key);
-        if (v == null && conf != null) {
-            v = conf.get(key);
-        }
+        String v = conf == null ? null : conf.get(key);
         return v == null ? defaultValue : v;
     }
 
