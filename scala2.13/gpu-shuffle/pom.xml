@@ -25,9 +25,9 @@
 
     <parent>
         <groupId>com.nvidia</groupId>
-        <artifactId>cudf-spark-parent_2.13</artifactId>
+        <artifactId>cudf-spark-shim-deps-parent_2.13</artifactId>
         <version>27.02.0-SNAPSHOT</version>
-        <relativePath>../pom.xml</relativePath>
+        <relativePath>../shim-deps/pom.xml</relativePath>
     </parent>
 
     <artifactId>cudf-spark-gpu-shuffle</artifactId>
@@ -45,14 +45,6 @@
             <artifactId>${cudf-spark-jni.artifactId}</artifactId>
             <version>${cudf-spark-jni.version}</version>
             <classifier>${jni.classifier}</classifier>
-            <scope>provided</scope>
-        </dependency>
-        <!-- Netty ByteBuf, Spark's network utils, Dropwizard metrics, lz4-java and zstd-jni:
-             all supplied by the Spark the store runs in. -->
-        <dependency>
-            <groupId>org.apache.spark</groupId>
-            <artifactId>spark-core_${scala.binary.version}</artifactId>
-            <version>${spark.version}</version>
             <scope>provided</scope>
         </dependency>
         <dependency>
