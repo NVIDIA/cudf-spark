@@ -118,7 +118,7 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
           // Check iter.hasNext on the worker so a blocking header cannot hold the GPU permit.
           readFutureOpt = Some(executor.submit(
             readCallable,
-            // One reservation covers the host read and concatenation.
+            // Covers read + concat when capped; inner prefetch overlaps when unlimited.
             targetBatchSize
           ))
           outputBatchesMetric += 1

@@ -510,6 +510,43 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
     }
   }
 
+  test("async Kudo CPU overlaps inner host prefetch with merge when cap is unlimited") {
+    withKudoSession {
+      withAsyncTraffic(allSerModes(1)) { conf =>
+        assert(!TrafficController.getReadInstance.hasMemoryLimit)
+        withResource(buildBatch()) { orig =>
+          val kudoBytes = allSerModes(1).ser(orig)
+          val perLen = withResource(allSerModes(1).deser(Seq(kudoBytes)).next())(
+            GpuShuffleCoalesceUtils.getSerializedBufferSize)
+          val baselineHost = SpillFramework.stores.hostStore.numHandles
+          val (mergeEntered, nextPrefetched) = (new CountDownLatch(1), new CountDownLatch(1))
+          val firstPair = Seq.fill(2)(cloneTrackedBatch(kudoBytes, onMake = () => {
+            mergeEntered.countDown()
+            assert(nextPrefetched.await(5, TimeUnit.SECONDS))
+          }))
+          val third = Iterator.continually {
+            assert(mergeEntered.await(5, TimeUnit.SECONDS))
+            nextPrefetched.countDown()
+            cloneTrackedBatch(kudoBytes)
+          }.take(1)
+          implicit val signaler: Signaler = ThreadSignaler
+          failAfter(Span(10, Seconds)) {
+            withResource(asyncReader(firstPair.iterator ++ third, 2 * perLen, conf)) { reader =>
+              val out = Array(reader.next(), reader.next())
+              assert(!reader.hasNext)
+              val expParts = Array.fill(3)(GpuColumnVector.incRefCounts(orig))
+              withResource(ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(expParts, testTypes)) {
+                exp => verifyAndCompareResults(out, exp, testTypes, 2)
+              }
+            }
+          }
+          assertResult(baselineHost)(SpillFramework.stores.hostStore.numHandles)
+          assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
+        }
+      }
+    }
+  }
+
   test("async JCudf returns ready first batch without holding GPU permit on blocking next header") {
     withKudoSession {
       withResource(buildBatch()) { orig =>

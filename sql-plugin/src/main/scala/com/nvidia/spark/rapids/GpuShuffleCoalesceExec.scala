@@ -230,8 +230,10 @@ object GpuShuffleCoalesceUtils {
     val outRowsMetric = metricsMap(GpuMetric.NUM_OUTPUT_ROWS)
     val opTimeMetric = metricsMap(GpuMetric.OP_TIME_LEGACY)
     val readThrottlingMetric = metricsMap(GpuMetric.READ_THROTTLING_TIME)
-    // The outer async reader owns the reservation. Keep host hasNext header-only, but
-    // never wait for another reservation from inside that reader.
+    // When a read memory cap is set, the outer async reader owns the single reservation.
+    // When the cap is unlimited, keep inner host prefetch to overlap read and merge.
+    val prefetchHostBatches = Option(TrafficController.getReadInstance)
+      .forall(!_.hasMemoryLimit)
     val hostIter: Iterator[_ <: AutoCloseable] = if (readOption.kudoEnabled) {
       if (readOption.kudoMode == RapidsConf.ShuffleKudoMode.GPU) {
         new KudoGpuShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
@@ -239,11 +241,11 @@ object GpuShuffleCoalesceUtils {
       } else {
         new KudoHostShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
           inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize,
-          prefetch = false)
+          prefetch = prefetchHostBatches)
       }
     } else {
       new HostShuffleCoalesceIterator(iter, targetSize, concatTimeMetric, inBatchesMetric,
-        inRowsMetric, readThrottlingMetric, readOption.useAsync, prefetch = false)
+        inRowsMetric, readThrottlingMetric, readOption.useAsync, prefetch = prefetchHostBatches)
     }
     val maybeBufferedIter: Iterator[_ <: AutoCloseable] = if (prefetchFirstBatch) {
       val bufferedIter = new CloseableBufferedIterator(hostIter)
