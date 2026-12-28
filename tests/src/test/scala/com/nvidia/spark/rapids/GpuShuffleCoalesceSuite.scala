@@ -29,9 +29,9 @@ import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
 import com.nvidia.spark.rapids.jni.kudo.{KudoTable, KudoTableHeader}
 import com.nvidia.spark.rapids.spill.SpillFramework
 import org.scalatest.BeforeAndAfterEach
-import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
+import org.scalatest.concurrent.{Eventually, Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.funsuite.AnyFunSuite
-import org.scalatest.time.{Seconds, Span}
+import org.scalatest.time.{Millis, Seconds, Span}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.rapids.GpuShuffleEnv
@@ -41,7 +41,8 @@ import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, IntegerTyp
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 
-class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with TimeLimits {
+class GpuShuffleCoalesceSuite extends AnyFunSuite
+    with BeforeAndAfterEach with TimeLimits with Eventually {
   var rapidsConf = new RapidsConf(Map[String, String]())
 
   private def buildBatch(): ColumnarBatch = {
@@ -586,6 +587,65 @@ class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach with T
             GpuSemaphore.releaseIfNecessary(tc1)
             TrampolineUtil.unsetTaskContext()
             Seq[AutoCloseable](pipedOut, reader, pipedIn).safeClose()
+          }
+        }
+      }
+    }
+  }
+
+  test("closing async coalesce iterator after one batch closes unread prefetched host results") {
+    withKudoSession {
+      withResource(buildBatch()) { orig =>
+        for {
+          mode <- allSerModes.filter(_.kudoMode == RapidsConf.ShuffleKudoMode.CPU)
+          capped <- Seq(false, true)
+          peekSecond <- Seq(false, true)
+        } {
+          val bytes = mode.ser(orig)
+          val size = withResource(mode.deser(Seq(bytes)).next())(
+            GpuShuffleCoalesceUtils.getSerializedBufferSize)
+          withAsyncTraffic(mode, if (capped) size else -1L) { conf =>
+            val baselineHost = SpillFramework.stores.hostStore.numHandles
+            var inputCloses = 0
+            val jcudfRaw = if (!mode.kudoEnabled) {
+              mode.deser(Seq.fill(3)(bytes)).toVector
+            } else {
+              Vector.empty
+            }
+            val jcudfHmbs = jcudfRaw.map { cb =>
+              val col = cb.column(0).asInstanceOf[SerializedTableColumn]
+              (col.header, col.hostBuffer)
+            }
+            withResource(jcudfHmbs.map(_._2)) { _ =>
+              val input = if (mode.kudoEnabled) {
+                Iterator.fill(3)(cloneTrackedBatch(bytes, onClose = () => inputCloses += 1))
+              } else {
+                jcudfHmbs.iterator.map { case (hdr, hmb) =>
+                  hmb.incRefCount()
+                  SerializedTableColumn.from(hdr, hmb)
+                }
+              }
+              withResource(asyncReader(input, size, conf)) { reader =>
+                withResource(reader.next())(compareBatches(orig, _))
+                eventually(timeout(Span(5, Seconds)), interval(Span(5, Millis))) {
+                  assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
+                }
+                if (mode.kudoEnabled) {
+                  assert(SpillFramework.stores.hostStore.numHandles > baselineHost)
+                } else {
+                  assertResult((2, if (capped) 1 else 2))(
+                    (jcudfHmbs(1)._2.getRefCount, jcudfHmbs(2)._2.getRefCount))
+                }
+                if (peekSecond) assert(reader.hasNext)
+              }
+              if (mode.kudoEnabled) {
+                assertResult((if (capped) 2 else 3, baselineHost))(
+                  (inputCloses, SpillFramework.stores.hostStore.numHandles))
+              } else {
+                assert(jcudfHmbs.forall(_._2.getRefCount == 1))
+              }
+              assertResult(0)(TrafficController.getReadInstance.numScheduledTasks)
+            }
           }
         }
       }

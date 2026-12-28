@@ -234,7 +234,7 @@ object GpuShuffleCoalesceUtils {
     // When the cap is unlimited, keep inner host prefetch to overlap read and merge.
     val prefetchHostBatches = Option(TrafficController.getReadInstance)
       .forall(!_.hasMemoryLimit)
-    val hostIter: Iterator[_ <: AutoCloseable] = if (readOption.kudoEnabled) {
+    val hostIter: Iterator[AutoCloseable] with AutoCloseable = if (readOption.kudoEnabled) {
       if (readOption.kudoMode == RapidsConf.ShuffleKudoMode.GPU) {
         new KudoGpuShuffleCoalesceIterator(iter, targetSize, dataTypes, concatTimeMetric,
           inBatchesMetric, inRowsMetric, readThrottlingMetric, readOption, minSplitSize)
@@ -247,13 +247,19 @@ object GpuShuffleCoalesceUtils {
       new HostShuffleCoalesceIterator(iter, targetSize, concatTimeMetric, inBatchesMetric,
         inRowsMetric, readThrottlingMetric, readOption.useAsync, prefetch = prefetchHostBatches)
     }
-    val maybeBufferedIter: Iterator[_ <: AutoCloseable] = if (prefetchFirstBatch) {
-      val bufferedIter = new CloseableBufferedIterator(hostIter)
-      NvtxRegistry.SHUFFLE_FETCH_FIRST_BATCH {
-        // Force a coalesce of the first batch before we grab the GPU semaphore
-        bufferedIter.headOption
+    val maybeBufferedIter: Iterator[AutoCloseable] = if (prefetchFirstBatch) {
+      val bufferedIter = new CloseableBufferedIterator[AutoCloseable](hostIter) {
+        override def close(): Unit = {
+          Seq[AutoCloseable](() => super.close(), hostIter).safeClose()
+        }
       }
-      bufferedIter
+      closeOnExcept(bufferedIter) { _ =>
+        NvtxRegistry.SHUFFLE_FETCH_FIRST_BATCH {
+          // Force a coalesce of the first batch before we grab the GPU semaphore
+          bufferedIter.headOption
+        }
+        bufferedIter
+      }
     } else {
       hostIter
     }
@@ -556,22 +562,27 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
     onTaskCompletion(tc)(close())
   }
 
+  private var isClosed = false
+
   override def close(): Unit = {
-    val allCloseables = new ArrayBuffer[AutoCloseable]()
-    // Collect all serialized tables
-    serializedTables.forEach(table => allCloseables += table)
-    pendingResultIter.collect { case ac: AutoCloseable => allCloseables += ac }
-    // Collect all AutoCloseable results from pending iterator
-    inputIter.foreach(_.foreach {
-      case ac: AutoCloseable => allCloseables += ac
-      case _ => // non-closeable result
-    })
+    val allCloseables = synchronized {
+      isClosed = true
+      val buf = new ArrayBuffer[AutoCloseable]()
+      // Collect all serialized tables
+      serializedTables.forEach(table => buf += table)
+      pendingResultIter.collect { case ac: AutoCloseable => buf += ac }
+      // Collect all AutoCloseable results from pending iterator
+      inputIter.foreach(_.foreach {
+        case ac: AutoCloseable => buf += ac
+        case _ => // non-closeable result
+      })
+      serializedTables.clear()
+      pendingResultIter = None
+      inputIter = None
+      buf
+    }
     // Close all AutoCloseables together
     allCloseables.safeClose()
-
-    serializedTables.clear()
-    pendingResultIter = None
-    inputIter = None
   }
 
   /**
@@ -641,14 +652,19 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
           if (batch.numRows > 0) {
             inputRowsMetric += batch.numRows()
             val tableColumn = batch.column(0).asInstanceOf[T]
-            batchCanGrow = canAddToBatch(tableColumn)
-            serializedTables.addLast(tableColumn)
-            // always add the first table to the batch even if its beyond the target limits
-            if (batchCanGrow || numTablesInBatch == 0) {
-              numTablesInBatch += 1
-              numRowsInBatch += tableOperator.getNumRows(tableColumn)
-              batchByteSize += tableOperator.getDataLen(tableColumn)
-              batchCanGrow = !singleTableOnly && batchByteSize < targetBatchByteSize
+            synchronized {
+              if (isClosed) {
+                throw new IllegalStateException("Coalesce iterator is closed")
+              }
+              batchCanGrow = canAddToBatch(tableColumn)
+              serializedTables.addLast(tableColumn)
+              // always add the first table to the batch even if its beyond the target limits
+              if (batchCanGrow || numTablesInBatch == 0) {
+                numTablesInBatch += 1
+                numRowsInBatch += tableOperator.getNumRows(tableColumn)
+                batchByteSize += tableOperator.getDataLen(tableColumn)
+                batchCanGrow = !singleTableOnly && batchByteSize < targetBatchByteSize
+              }
             }
           } else {
             batch.close()
@@ -680,7 +696,7 @@ abstract class CoalesceIteratorBase[T <: AutoCloseable : ClassTag, R <: AutoClos
     }
   }
 
-  protected def extractAndUpdateBatch(): ArrayBuffer[T] = {
+  protected def extractAndUpdateBatch(): ArrayBuffer[T] = synchronized {
     val input = new ArrayBuffer[T](numTablesInBatch)
     for (_ <- 0 until numTablesInBatch)
       input += serializedTables.removeFirst()
@@ -721,10 +737,10 @@ abstract class HostCoalesceIteratorBase[T <: AutoCloseable : ClassTag](
   protected val tableOperator: SerializedTableOperator[T, CoalescedHostResult]
 
   override def close(): Unit = {
-    super.close()
-    executor.foreach { e =>
-      e.shutdownNow(10, TimeUnit.SECONDS)
-    }
+    Seq[AutoCloseable](
+      () => executor.foreach(_.shutdownNow(10, TimeUnit.SECONDS)),
+      () => { executor = None; bufferingFuture = None; super.close() }
+    ).safeClose()
   }
 
   private def concatenateTablesInHost(): CoalescedHostResult = {

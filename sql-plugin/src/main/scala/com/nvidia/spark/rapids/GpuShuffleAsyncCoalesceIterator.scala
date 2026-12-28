@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids
 import java.util.concurrent.{Callable, Future, TimeUnit}
 
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.io.async.{ThrottlingExecutor, TrafficController}
 
@@ -49,6 +50,8 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
     onTaskCompletion(tc)(close())
   }
 
+  private val lock = new Object
+  private var closed = false
   private var exhausted = false
   private var prefetched: Option[CoalescedHostResult] = None
   private var readFutureOpt: Option[Future[Boolean]] = None
@@ -64,22 +67,29 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
     )
 
   override def close(): Unit = {
-    executor.shutdownNow(10, TimeUnit.SECONDS)
+    lock.synchronized { closed = true; exhausted = true; readFutureOpt = None }
+    Seq[AutoCloseable](
+      () => executor.shutdownNow(10, TimeUnit.SECONDS),
+      () => lock.synchronized { val r = prefetched; prefetched = None; r }.foreach(_.close()),
+      () => iter match { case ac: AutoCloseable => ac.close(); case _ => }
+    ).safeClose()
   }
 
   private lazy val readCallable = new Callable[Boolean]() {
     // The actual async read, including the host batches read and concatenation in
     // "HostCoalesceIteratorBase.next()".
     override def call(): Boolean = NvtxRegistry.ASYNC_SHUFFLE_READ {
-      iter.hasNext && {
-        prefetched = Some(iter.next())
-        true
+      !lock.synchronized(closed) && iter.hasNext && {
+        val res = iter.next()
+        lock.synchronized {
+          if (closed) { res.close(); false } else { prefetched = Some(res); true }
+        }
       }
     }
   }
 
   override def hasNext: Boolean = GpuMetric.ns(asyncReadTimeMetric, opTimeMetric) {
-    !exhausted && {
+    !lock.synchronized(closed) && !exhausted && {
       val hasMore = readFutureOpt match {
         case Some(readFuture) =>
           val ok = readFuture.get()
@@ -87,7 +97,7 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
           ok
         case None =>
           // Initial check before any async read has been scheduled, or already prefetched.
-          prefetched.isDefined || iter.hasNext
+          lock.synchronized(prefetched.isDefined) || iter.hasNext
       }
       if (!hasMore) exhausted = true
       hasMore
@@ -100,11 +110,10 @@ class GpuShuffleAsyncCoalesceIterator(iter: Iterator[CoalescedHostResult],
     }
     NvtxRegistry.ASYNC_SHUFFLE_READ {
       val hostConcatedRet = GpuMetric.ns(asyncReadTimeMetric, opTimeMetric) {
-        val r = prefetched
-        prefetched = None
-        r.getOrElse { // The first batch, just read it directly
-          iter.next()
-        }
+        lock.synchronized { val r = prefetched; prefetched = None; r }
+          .getOrElse { // The first batch, just read it directly
+            iter.next()
+          }
       }
       val gpuCB = withResource(hostConcatedRet) { _ =>
         // We acquire the GPU regardless of whether the concatenated batch is an empty batch
