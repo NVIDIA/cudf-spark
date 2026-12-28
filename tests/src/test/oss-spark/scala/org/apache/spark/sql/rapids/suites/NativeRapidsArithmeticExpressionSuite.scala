@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.{ArithmeticExpressionSuite, Lit
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.utils.{RapidsNativeExpressionConfTrait, RapidsTestsTrait, SharedSuite, SuiteTestSettings}
-import org.apache.spark.sql.types.Decimal
+import org.apache.spark.sql.types.{Decimal, DecimalType}
 
 class NativeRapidsArithmeticExpressionSuite extends ArithmeticExpressionSuite
     with RapidsTestsTrait with RapidsNativeExpressionConfTrait with SharedSuite {
@@ -57,15 +57,24 @@ class NativeRapidsArithmeticExpressionSuite extends ArithmeticExpressionSuite
 
     if (VersionUtils.cmpSparkVersion(3, 4, 0) >= 0) {
       withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
-        val reusedMul = Multiply(
-          Literal(Decimal(BigDecimal("-54308893161297999.6671621913551"), 30, 13)),
-          Literal(Decimal(BigDecimal("-5888.641282905120139488560275690"), 31, 27)))
+        val lhsLit = Literal(Decimal(BigDecimal("-54308893161297999.6671621913551"), 30, 13))
+        val rhsLit = Literal(Decimal(BigDecimal("-5888.641282905120139488560275690"), 31, 27))
+        val precLossResult = Decimal(BigDecimal("319805590298502958497.6969024976916840"))
         withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
-          checkEvaluation(reusedMul,
-            Decimal(BigDecimal("319805590298502958497.6969024976916840")))
-        }
-        withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "false") {
-          checkEvaluation(reusedMul, null)
+          val probe = Multiply(lhsLit, rhsLit)
+          val reusedMul = Multiply(lhsLit, rhsLit)
+          checkEvaluation(reusedMul, precLossResult)
+          withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "false") {
+            val capturesAllowPrecLoss = probe.dataType == DecimalType(38, 16)
+            checkEvaluation(Multiply(lhsLit, rhsLit), null)
+            checkEvaluation(reusedMul, if (capturesAllowPrecLoss) precLossResult else null)
+            if (capturesAllowPrecLoss) {
+              val exactMul = Multiply(lhsLit, rhsLit)
+              withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+                checkEvaluation(exactMul, null)
+              }
+            }
+          }
         }
       }
       withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
