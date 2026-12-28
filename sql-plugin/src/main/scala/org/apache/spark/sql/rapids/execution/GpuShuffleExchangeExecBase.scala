@@ -17,14 +17,17 @@
 package org.apache.spark.sql.rapids.execution
 
 import java.io.{ObjectInputStream, ObjectOutputStream}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.AbstractIterator
 import scala.concurrent.Future
 
 import com.nvidia.spark.rapids._
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric.{DEBUG_LEVEL, ESSENTIAL_LEVEL, MODERATE_LEVEL}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry}
+import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
 import com.nvidia.spark.rapids.shims.{GpuHashPartitioning, GpuRangePartitioning, ShimUnaryExecNode, ShuffleOriginUtil, SparkShimImpl}
 
@@ -447,7 +450,9 @@ object GpuShuffleExchangeExecBase {
       opTimeNewShuffleWrite: Option[GpuMetric] = None,
       descendantOpTimeMetrics: Seq[GpuMetric] = Seq.empty,
       enableOpTimeTrackingRdd: Boolean = true,
-      rangeBoundaryPlan: Option[GpuRangeBoundaryExec] = None)
+      rangeBoundaryPlan: Option[GpuRangeBoundaryExec] = None,
+      dependencyFactory: Option[(RDD[Product2[Int, ColumnarBatch]], BatchPartitionIdPassthrough) =>
+        ShuffleDependency[Int, ColumnarBatch, ColumnarBatch]] = None)
   : ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val isRoundRobin = newPartitioning match {
       case _: GpuRoundRobinPartitioning => true
@@ -495,17 +500,37 @@ object GpuShuffleExchangeExecBase {
     }
     val isIndeterminate = isRoundRobin && newPartitioning.numPartitions > 1
     val roundRobinRetryGuard = if (isIndeterminate) Some(new GpuRoundRobinShuffleRetry) else None
+    val detachChannelRecords = new AtomicBoolean(false)
+    val numOutputPartitions = newPartitioning.numPartitions
     val rddWithPartitionIds: RDD[Product2[Int, ColumnarBatch]] = newRdd.withScope {
       val partitionBatches = newRdd.sparkContext.clean { (iter: Iterator[ColumnarBatch]) =>
         val getParts = getPartitioned
+        val detachSer = if (detachChannelRecords.get()) Some(serializer.newInstance()) else None
+        val liveMask = detachSer.flatMap(_ =>
+          PipelinedShuffleShims.liveReducePartitions(numOutputPartitions))
         new AbstractIterator[Product2[Int, ColumnarBatch]] {
           private var partitionedIter: Iterator[Array[(ColumnarBatch, Int)]] =
             Iterator.empty
           private var partitioned: Array[(ColumnarBatch, Int)] = _
           private var at = 0
           private val mutablePair = new MutablePair[Int, ColumnarBatch]()
+          if (detachSer.isDefined) {
+            Option(TaskContext.get()).foreach(tc => onTaskCompletion(tc) {
+              val remaining = partitioned
+              partitioned = null
+              if (remaining != null) remaining.map(_._1).safeClose()
+            })
+          }
           private def rangeInput[T](body: => T): T =
             RangeInputBatching.withRangeInput(useRangeInputBatching)(body)
+          private def skipPruned(): Unit = liveMask.foreach { mask =>
+            while (partitioned != null && at < partitioned.length && !mask(partitioned(at)._2)) {
+              val pruned = partitioned(at)._1
+              partitioned(at) = (null, partitioned(at)._2)
+              at += 1
+              pruned.safeClose()
+            }
+          }
           private def partNextBatch(): Unit = {
             if (partitioned != null) {
               partitioned.map(_._1).safeClose()
@@ -541,28 +566,31 @@ object GpuShuffleExchangeExecBase {
               })
               metrics(GpuMetric.NUM_OUTPUT_BATCHES) += partitioned.length
               at = 0
+              skipPruned()
             }
           }
 
           override def hasNext: Boolean = {
-            if (partitioned == null || at >= partitioned.length) {
+            skipPruned()
+            while (partitioned == null || at >= partitioned.length) {
               partNextBatch()
+              if (partitioned == null) return false
             }
-
-            partitioned != null && at < partitioned.length
+            true
           }
 
           override def next(): Product2[Int, ColumnarBatch] = {
-            if (partitioned == null || at >= partitioned.length) {
-              partNextBatch()
-            }
-            if (partitioned == null || at >= partitioned.length) {
-              throw new NoSuchElementException("Walked off of the end...")
-            }
+            if (!hasNext) throw new NoSuchElementException("Walked off of the end...")
             val tup = partitioned(at)
-            mutablePair.update(tup._2, tup._1)
             at += 1
-            mutablePair
+            detachSer.fold[Product2[Int, ColumnarBatch]] {
+              mutablePair.update(tup._2, tup._1)
+              mutablePair
+            } { serInst =>
+              partitioned(at - 1) = (null, tup._2)
+              withResource(tup._1)(s =>
+                (tup._2, GpuColumnarBatchSerializer.detachBatchForChannel(s, serInst)))
+            }
           }
         }
       }
@@ -624,18 +652,17 @@ object GpuShuffleExchangeExecBase {
     // [0, part.numPartitions - 1]. The partitioner of this is a PartitionIdPassthrough.
     // We do a GPU version because it allows us to know that the data is on the GPU so we can
     // detect it and do further processing if needed.
-    val dependency =
-    new GpuShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
-      finalRddWithPartitionIds,
-      new BatchPartitionIdPassthrough(newPartitioning.numPartitions),
-      sparkTypes,
-      serializer,
-      shuffleWriterProcessor = ShuffleExchangeExec.createShuffleWriteProcessor(writeMetrics),
-      useGPUShuffle = useGPUShuffle,
-      useMultiThreadedShuffle = useMultiThreadedShuffle,
-      metrics = GpuMetric.unwrap(additionalMetrics))
-
-    dependency.roundRobinRetryGuard = roundRobinRetryGuard
+    val passthrough = new BatchPartitionIdPassthrough(newPartitioning.numPartitions)
+    val dependency = dependencyFactory.fold[ShuffleDependency[Int, ColumnarBatch, ColumnarBatch]] {
+      val dep = new GpuShuffleDependency[Int, ColumnarBatch, ColumnarBatch](
+        finalRddWithPartitionIds, passthrough, sparkTypes, serializer,
+        shuffleWriterProcessor = ShuffleExchangeExec.createShuffleWriteProcessor(writeMetrics),
+        useGPUShuffle = useGPUShuffle, useMultiThreadedShuffle = useMultiThreadedShuffle,
+        metrics = GpuMetric.unwrap(additionalMetrics))
+      dep.roundRobinRetryGuard = roundRobinRetryGuard
+      dep
+    }(_(finalRddWithPartitionIds, passthrough))
+    if (PipelinedShuffleShims.requiresDetachedRecords(dependency)) detachChannelRecords.set(true)
     dependency
   }
 

@@ -48,4 +48,8 @@ object PipelinedShuffleShims {
   def wrapReaderBatchIterator(
       dependency: ShuffleDependency[Int, ColumnarBatch, ColumnarBatch],
       context: TaskContext, iter: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] = iter
+
+  def requiresDetachedRecords(dependency: ShuffleDependency[_, _, _]): Boolean = false
+
+  def liveReducePartitions(numPartitions: Int): Option[Array[Boolean]] = None
 }

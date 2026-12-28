@@ -25,9 +25,9 @@ import com.nvidia.spark.rapids.{CoalesceReadOption, GpuSemaphore, RapidsConf, Sp
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
 
-import org.apache.spark.{Partition, PipelinedShuffleDependency, ShuffleDependency, SparkEnv, TaskContext}
+import org.apache.spark.{Partition, PipelinedShuffleDependency, ShuffleDependency, SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.rdd.ShuffleReducePartitionMapping
-import org.apache.spark.shuffle.ShuffleReader
+import org.apache.spark.shuffle.{PipelinedShuffleManager, ShuffleReader}
 import org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager
 import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
 import org.apache.spark.sql.execution.{CoalescedPartitionSpec, ShufflePartitionSpec}
@@ -159,4 +159,20 @@ object PipelinedShuffleShims {
       batch
     }
   }
+
+  def requiresDetachedRecords(dependency: ShuffleDependency[_, _, _]): Boolean =
+    isPipelinedDependency(dependency) && Option(SparkEnv.get).exists { env =>
+      env.shuffleManagerFor(dependency) match {
+        case p: PipelinedShuffleManager => p.requiresDetachedRecords
+        case _ => false
+      }
+    }
+
+  def liveReducePartitions(numPartitions: Int): Option[Array[Boolean]] =
+    Option(TaskContext.get()).flatMap(tc =>
+      Option(tc.getLocalProperty(SparkContext.SPARK_PIPELINED_LIVE_REDUCE_PARTITIONS))
+    ).map { prop =>
+      val live = prop.split(",").filter(_.nonEmpty).map(_.toInt).toSet
+      Array.tabulate(numPartitions)(live.contains)
+    }
 }
