@@ -24,8 +24,8 @@ import java.nio.file.Files
 import java.util.{HashMap => JHashMap}
 import java.util.concurrent.CompletableFuture
 
-import com.nvidia.spark.rapids.{CombineConf, GpuColumnVector, GpuMetric, NoopMetric, PerfIO,
-  PerfIOConf, RmmSparkRetrySuiteBase, ThreadPoolConfBuilder}
+import com.nvidia.spark.rapids.{CombineConf, GpuColumnVector, GpuMetric, GpuSemaphore, NoopMetric,
+  PerfIO, PerfIOConf, RmmSparkRetrySuiteBase, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.iceberg.parquet._
@@ -42,6 +42,7 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64
 import org.scalatest.BeforeAndAfterAll
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
@@ -252,6 +253,16 @@ class GpuMultiThreadIcebergParquetReaderSuite
         s"and prunes unprojected partition fields: coalescing=$useCoalescing, " +
         s"partFirst=$partFirst") {
       val dir = Files.createTempDirectory("iceberg-partition-combine")
+      // GpuSemaphore.acquireIfNecessary (reached from the coalescing reader) needs a SparkEnv
+      // when this suite runs in a fresh JVM, and SparkSession must be created before TaskContext.
+      val sparkOpt = if (useCoalescing) {
+        Some(SparkSession.builder
+          .appName("GpuMultiThreadIcebergParquetReaderSuite")
+          .master("local[1]")
+          .getOrCreate())
+      } else {
+        None
+      }
       val taskContext = new MockTaskContext(1, 0)
       TrampolineUtil.setTaskContext(taskContext)
       try {
@@ -324,34 +335,38 @@ class GpuMultiThreadIcebergParquetReaderSuite
           }
 
           if (useCoalescing) {
-            withResource(new GpuCoalescingIcebergParquetReader(
-                rapidsFileIO, files, constantsProvider, conf)) { coalescingReader =>
-              val batches =
-                scala.collection.mutable.ArrayBuffer[(Int, Vector[(Option[Long], Long)])]()
-              while (coalescingReader.hasNext) {
-                withResource(coalescingReader.next()) { batch =>
-                  val partIdx = if (partFirst) 0 else 1
-                  val dataIdx = if (partFirst) 1 else 0
-                  withResource(batch.column(partIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
-                    partCol =>
-                      withResource(
-                        batch.column(dataIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
-                        dataCol =>
-                          val rows = (0 until batch.numRows()).map { r =>
-                            val p = if (partCol.isNullAt(r)) None else Some(partCol.getLong(r))
-                            (p, dataCol.getLong(r))
-                          }.toVector
-                          batches += ((batch.numRows(), rows))
-                      }
+            try {
+              withResource(new GpuCoalescingIcebergParquetReader(
+                  rapidsFileIO, files, constantsProvider, conf)) { coalescingReader =>
+                val batches =
+                  scala.collection.mutable.ArrayBuffer[(Int, Vector[(Option[Long], Long)])]()
+                while (coalescingReader.hasNext) {
+                  withResource(coalescingReader.next()) { batch =>
+                    val partIdx = if (partFirst) 0 else 1
+                    val dataIdx = if (partFirst) 1 else 0
+                    withResource(batch.column(partIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
+                      partCol =>
+                        withResource(
+                          batch.column(dataIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
+                          dataCol =>
+                            val rows = (0 until batch.numRows()).map { r =>
+                              val p = if (partCol.isNullAt(r)) None else Some(partCol.getLong(r))
+                              (p, dataCol.getLong(r))
+                            }.toVector
+                            batches += ((batch.numRows(), rows))
+                        }
+                    }
                   }
                 }
+                assert(batches.map(_._1).toSeq == Seq(rowCounts.sum))
+                val expectedRows = rowCounts.zip(intPartValues).flatMap { case (n, partVal) =>
+                  val pOpt = Option(partVal).map(_.longValue())
+                  (0 until n).map(i => (pOpt, i.toLong))
+                }.toVector
+                assert(batches.flatMap(_._2).toVector == expectedRows)
               }
-              assert(batches.map(_._1).toSeq == Seq(rowCounts.sum))
-              val expectedRows = rowCounts.zip(intPartValues).flatMap { case (n, partVal) =>
-                val pOpt = Option(partVal).map(_.longValue())
-                (0 until n).map(i => (pOpt, i.toLong))
-              }.toVector
-              assert(batches.flatMap(_._2).toVector == expectedRows)
+            } finally {
+              GpuSemaphore.releaseIfNecessary(taskContext)
             }
           } else {
             withResource(new GpuMultiThreadIcebergParquetReader(
@@ -416,6 +431,7 @@ class GpuMultiThreadIcebergParquetReaderSuite
           taskContext.markTaskComplete()
         } finally {
           TrampolineUtil.unsetTaskContext()
+          sparkOpt.foreach(_.stop())
           FileUtil.fullyDelete(dir.toFile)
         }
       }

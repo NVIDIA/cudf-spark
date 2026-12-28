@@ -1987,6 +1987,50 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
       assert(hostInts(out, 2) == expectedSpec)
     }
 
+    // Even when Parquet alone matches expectedSchema (base action PassThrough), a trailing
+    // inactive partition slot must be dropped instead of passing through the wider batch.
+    val noMetaExpected = new Schema(dataField, partField)
+    val noMetaProj = IcebergPartitionProjection.create(
+      noMetaExpected, Seq(specWithPart, unpartSpec))
+    val (physInfo, physShaded) = createParquetInfo(parquetSchema(withPart = true))
+    val dropSlotProc = new GpuParquetReaderPostProcessor(
+      physInfo,
+      constants(),
+      noMetaExpected,
+      physShaded,
+      Map.empty,
+      noMetaProj.partitionIcebergSchema)
+    assert(dropSlotProc.displayActionPlan() ==
+      """ProcessStruct
+        |  data_col (input[0]):
+        |    PassThrough
+        |  part_col (input[1]):
+        |    PassThrough""".stripMargin)
+    val dropSlotBatch = FuzzerUtils.createColumnarBatch(
+      StructType(Array(
+        StructField("data_col", LongType, true),
+        StructField("part_col", IntegerType, true),
+        StructField("part_col_slot", IntegerType, true))),
+      rowCount = 5,
+      seed = 7)
+    val expectedDropPart = closeOnExcept(dropSlotBatch)(hostInts(_, 1))
+    withResource(dropSlotProc.process(dropSlotBatch)) { out =>
+      assert(out.numCols() == 2)
+      assert(hostInts(out, 1) == expectedDropPart)
+    }
+
+    // An active partition field must not also be present in the Parquet read schema.
+    val dupProc = new GpuParquetReaderPostProcessor(
+      physInfo,
+      day1,
+      noMetaExpected,
+      physShaded,
+      Map.empty,
+      noMetaProj.partitionIcebergSchema)
+    assertThrows[IllegalArgumentException] {
+      dupProc.displayActionPlan()
+    }
+
     // `_partition` with reassigned child field IDs (as built by SparkScanBuilder) binds cleanly.
     val partExpected = new Schema(
       Types.NestedField.optional(MetadataColumns.PARTITION_COLUMN_ID, "_partition",
