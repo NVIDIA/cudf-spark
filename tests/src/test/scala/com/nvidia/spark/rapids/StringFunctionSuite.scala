@@ -20,6 +20,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.execution.{RangeExec, RowToColumnarExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
@@ -218,14 +219,16 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
       "RowToColumnarExec,RangeExec"))
   }
 
+  private def aqeJoinConf: SparkConf = minCountFilterConf
+    .set("spark.sql.adaptive.enabled", "true")
+    .set("spark.sql.autoBroadcastJoinThreshold", "-1")
+    .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "10485760")
+    .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+      "ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,SortExec,SortMergeJoinExec," +
+        "BroadcastHashJoinExec,BroadcastExchangeExec,AQEShuffleReadExec")
+
   test("AQE join rewrites preserve mandatory CPU execution across query stages") {
-    val conf = minCountFilterConf
-      .set("spark.sql.adaptive.enabled", "true")
-      .set("spark.sql.autoBroadcastJoinThreshold", "-1")
-      .set("spark.sql.adaptive.autoBroadcastJoinThreshold", "10485760")
-      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
-        "ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,SortExec,SortMergeJoinExec," +
-          "BroadcastHashJoinExec,BroadcastExchangeExec,AQEShuffleReadExec")
+    val conf = aqeJoinConf
     def joined(spark: SparkSession): DataFrame = {
       def side = spark.range(0, 4, 1, 1).where(
         "id < 3 AND substring_index(if(id < 3, null, 'a'), 'a', -2147483648) IS NULL")
@@ -248,6 +251,30 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
       assert(TestUtils.findOperator(finalPlan, _.isInstanceOf[QueryStageExec]).nonEmpty)
       assertRowPlan(finalPlan)
       assert(!GpuOverrides.probablyGpuPlan(adaptive, new RapidsConf(adaptive.conf)))
+    }, conf)
+  }
+
+  test("AQE preserves row execution when the broadcast build side reuses a shuffle") {
+    val conf = aqeJoinConf
+      .set("spark.sql.exchange.reuse", "true")
+      .set("spark.sql.shuffle.partitions", "2")
+    def joined(spark: SparkSession): DataFrame = {
+      val df = spark.range(0, 4, 1, 2)
+        .where("substring_index('a_b', '_', cast(id as int)) = 'a'")
+      df.join(df, Seq("id"), "left")
+    }
+    val expected = withCpuSparkSession(spark => joined(spark).collect().toSeq, conf)
+    assert(expected == Seq(Row(1L)))
+    withGpuSparkSession(spark => {
+      val df = joined(spark)
+      assert(df.collect().toSeq == expected)
+      val plan = df.queryExecution.executedPlan
+      val join = TestUtils.findOperator(plan, _.isInstanceOf[BroadcastHashJoinExec])
+        .getOrElse(fail(s"Expected a broadcast hash join:\n$plan"))
+        .asInstanceOf[BroadcastHashJoinExec]
+      assert(join.buildSide == BuildRight)
+      ExecutionPlanCaptureCallback.assertContains(join.right, "ReusedExchangeExec")
+      assertRowPlan(plan)
     }, conf)
   }
 

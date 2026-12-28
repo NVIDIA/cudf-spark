@@ -33,7 +33,7 @@ import org.apache.spark.sql.execution.{ScalarSubquery, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.TimeZoneDB
@@ -70,7 +70,7 @@ object RapidsMeta {
   private[rapids] final val NOT_ALL_EXPRS_REPLACEABLE_MSG = "not all expressions can be replaced"
   private[rapids] final val CANNOT_CONVERT_TO_GPU_MSG = "Cannot be converted to GPU"
 
-  // Query stages and adaptive plans hide their physical plans from ordinary children
+  // Query stages, adaptive plans and reused exchanges hide plans from ordinary children
   // traversal. Do not visit expression subqueries: their row-execution boundary is separate.
   private def foreachCpuPlanNode(plan: SparkPlan)(f: SparkPlan => Unit): Unit = {
     val visited = new java.util.IdentityHashMap[SparkPlan, java.lang.Boolean]()
@@ -82,6 +82,7 @@ object RapidsMeta {
             visit(adaptive.inputPlan)
             visit(adaptive.executedPlan)
           case stage: QueryStageExec => visit(stage.plan)
+          case reused: ReusedExchangeExec => visit(reused.child)
           case _ => node.children.foreach(visit)
         }
       }
