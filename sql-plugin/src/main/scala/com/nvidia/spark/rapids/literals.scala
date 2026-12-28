@@ -22,7 +22,7 @@ import java.time.{LocalDate, OffsetDateTime}
 import java.util
 import java.util.{List => JList, Objects}
 import java.util.concurrent.{CompletableFuture, ExecutorService}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
 import scala.collection.JavaConverters._
 import scala.reflect.runtime.universe.TypeTag
@@ -59,8 +59,17 @@ import org.apache.spark.unsafe.types.UTF8String
 private[rapids] object GpuScalarCache extends Logging {
   private case class Key(device: Int, dataType: DataType, bits: Any)
   @volatile private var generation = 0L
-  private class Lru(val owner: Thread) extends util.LinkedHashMap[Key, Scalar](16, 0.75f, true) {
+  private val reapEpoch = new AtomicLong()
+  private[rapids] def reapCount: Long = reapEpoch.get()
+  private class Lru(val owner: Thread, reap: Long = 0L)
+      extends util.LinkedHashMap[Key, Scalar](16, 0.75f, true) {
     val epoch = generation
+    private var cooldown = 1024
+    def isStale: Boolean = epoch != generation || (owner == null && {
+      val stale = reap != reapEpoch.get() || cooldown <= 0
+      if (!stale) cooldown -= 1
+      stale
+    })
     def detach(): List[(Key, Scalar)] = synchronized {
       val retained = this.asScala.toList
       clear()
@@ -70,7 +79,6 @@ private[rapids] object GpuScalarCache extends Logging {
   private val local = new ThreadLocal[Lru]
   private val pending = new AtomicInteger()
   private var caches = List.empty[Lru]
-  private var disabled = new Lru(null)
   private var reaper: ExecutorService = _
   private var selectDevice: Int => Unit = _
   @volatile private var capacity = 0
@@ -78,7 +86,6 @@ private[rapids] object GpuScalarCache extends Logging {
   def initialize(maxEntries: Int, select: Int => Unit = Cuda.setDevice): Unit = synchronized {
     if (reaper != null) shutdown()
     generation += 1
-    disabled = new Lru(null)
     selectDevice = select
     reaper = TrampolineUtil.newDaemonSingleThreadExecutor("GpuScalarCache")
     capacity = maxEntries
@@ -112,15 +119,20 @@ private[rapids] object GpuScalarCache extends Logging {
   }
 
   private def register(): Lru = synchronized {
+    val observedReap = reapEpoch.get()
     val (dead, live) = caches.partition(c => !c.owner.isAlive)
     if (dead.nonEmpty) {
       pending.addAndGet(dead.size)
       reaper.execute(() => {
-        try release(dead, selectDevice) finally pending.addAndGet(-dead.size)
+        try release(dead, selectDevice) finally {
+          pending.addAndGet(-dead.size)
+          reapEpoch.incrementAndGet()
+        }
       })
       caches = live
     }
-    val entries = if (capacity <= 0 || live.size + pending.get() >= 64) disabled else {
+    val entries = if (capacity <= 0 || live.size + pending.get() >= 64) new Lru(null, observedReap)
+    else {
       caches = new Lru(Thread.currentThread()) :: live
       caches.head
     }
@@ -129,30 +141,31 @@ private[rapids] object GpuScalarCache extends Logging {
   }
 
   def get(t: DataType, bits: Any)(create: => Scalar): Scalar = {
-    val current = local.get()
-    val entries = if (capacity <= 0) disabled
-      else if (current == null || current.epoch != generation) register() else current
-    if (entries.owner == null) create else {
-      val key = Key(Cuda.getDevice, t, bits)
-      val hit = entries.synchronized { Option(entries.get(key)).map(_.incRefCount()) }
-      hit.getOrElse {
-        // RMM may block or request a retry. Never allocate under the cache lock.
-        withResource(create) { fresh =>
-          var evicted: Scalar = null
-          val result = entries.synchronized {
-            if (entries.epoch != generation) fresh.incRefCount() else {
-              Option(entries.get(key)).getOrElse {
-                closeOnExcept(fresh.incRefCount())(entries.put(key, _))
-                if (entries.size() > capacity) {
-                  val oldest = entries.values().iterator()
-                  evicted = oldest.next()
-                  oldest.remove()
-                }
-                fresh
-              }.incRefCount()
+    if (capacity <= 0) create else {
+      val current = local.get()
+      val entries = if (current == null || current.isStale) register() else current
+      if (entries.owner == null) create else {
+        val key = Key(Cuda.getDevice, t, bits)
+        val hit = entries.synchronized { Option(entries.get(key)).map(_.incRefCount()) }
+        hit.getOrElse {
+          // RMM may block or request a retry. Never allocate under the cache lock.
+          withResource(create) { fresh =>
+            var evicted: Scalar = null
+            val result = entries.synchronized {
+              if (entries.epoch != generation) fresh.incRefCount() else {
+                Option(entries.get(key)).getOrElse {
+                  closeOnExcept(fresh.incRefCount())(entries.put(key, _))
+                  if (entries.size() > capacity) {
+                    val oldest = entries.values().iterator()
+                    evicted = oldest.next()
+                    oldest.remove()
+                  }
+                  fresh
+                }.incRefCount()
+              }
             }
+            closeOnExcept(result)(borrowed => withResource(evicted)(_ => borrowed))
           }
-          closeOnExcept(result)(borrowed => withResource(evicted)(_ => borrowed))
         }
       }
     }
