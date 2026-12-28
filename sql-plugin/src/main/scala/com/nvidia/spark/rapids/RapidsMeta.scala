@@ -24,22 +24,23 @@ import com.nvidia.spark.rapids.GpuTypedImperativeSupportedAggregateExecMeta.{pre
 import com.nvidia.spark.rapids.RapidsMeta.noNeedToReplaceReason
 import com.nvidia.spark.rapids.shims.{AggregateInPandasExecShims, DistributionUtil, SparkShimImpl}
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, BinaryExpression, BoundReference, Cast, ComplexTypeMergingExpression, Expression, LambdaFunction, Literal, NamedLambdaVariable, QuaternaryExpression, RuntimeReplaceable, String2TrimExpression, TernaryExpression, TimeZoneAwareExpression, UnaryExpression, UTCTimestamp, WindowExpression, WindowFunction}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, BinaryComparison, BinaryExpression, BoundReference, Cast, ComplexTypeMergingExpression, Expression, LambdaFunction, Literal, NamedLambdaVariable, QuaternaryExpression, RuntimeReplaceable, String2TrimExpression, TernaryExpression, TimeZoneAwareExpression, UnaryExpression, UTCTimestamp, WindowExpression, WindowFunction}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ImperativeAggregate, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag, UnaryLike}
 import org.apache.spark.sql.connector.read.Scan
-import org.apache.spark.sql.execution.{ScalarSubquery, SparkPlan}
+import org.apache.spark.sql.execution.{CollectLimitExec, FileSourceScanExec, FilterExec, GlobalLimitExec, LocalLimitExec, ProjectExec, RangeExec, ScalarSubquery, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
-import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
+import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec}
 import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.TimeZoneDB
 import org.apache.spark.sql.rapids.aggregate.{CpuToGpuAggregateBufferConverter, GpuToCpuAggregateBufferConverter}
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinMetaBase, GpuBroadcastNestedLoopJoinMetaBase}
-import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DateType, IntegerType, LongType, MapType, StringType, StructType}
 
 trait DataFromReplacementRule {
   val operationName: String
@@ -249,6 +250,10 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
     willNotWorkOnGpu(because)
     childPlans.foreach(_.entirePlanWillNotWork(because))
   }
+
+  /** Mark the enclosing operator. Its inputs have not yet been tagged for GPU execution. */
+  def requireRowEvaluation(because: String): Unit =
+    parent.foreach(_.requireRowEvaluation(because))
 
   /** Require row execution for correctness, including when optional plan fallback is off. */
   final def entirePlanMustRunOnCpu(because: String): Unit = parent match {
@@ -697,6 +702,77 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     rule: DataFromReplacementRule)
   extends RapidsMeta[INPUT, SparkPlan, GpuExec](plan, conf, parent, rule) {
 
+  private var rowConsumerReasons = Set.empty[String]
+
+  override final def requireRowEvaluation(because: String): Unit = {
+    rowConsumerReasons += because
+  }
+
+  // A batch filter can read ahead of LIMIT or isEmpty(). For a streaming consumer, only
+  // accept comparisons on range IDs that cannot fail even on rows Spark would skip.
+  private def safeRangeComparison(condition: Expression): Boolean = {
+    def safeOperand(e: Expression): Boolean = e match {
+      case _: AttributeReference | _: Literal => true
+      case c: Cast => c.dataType == LongType && c.child.dataType == IntegerType &&
+        c.child.isInstanceOf[Literal]
+      case _ => false
+    }
+    condition match {
+      case c: BinaryComparison => safeOperand(c.left) && safeOperand(c.right)
+      case _ => false
+    }
+  }
+
+  private def canFilterInBatches(filter: FilterExec): Boolean = {
+    // A partial hash aggregate drains the whole projection before shuffling its results.
+    // Multi-file readers can reorder the input, so only admit ordinary per-file scans.
+    def drainedByAgg = plan.isInstanceOf[ProjectExec] &&
+      plan.expressions.forall(_.deterministic) &&
+      parent.exists(p => p.wrapped.isInstanceOf[HashAggregateExec] &&
+        p.parent.exists(_.wrapped.isInstanceOf[ShuffleExchangeExec]))
+
+    filter.child match {
+      case _: RangeExec => safeRangeComparison(filter.condition) || drainedByAgg
+      case scan: FileSourceScanExec =>
+        drainedByAgg && conf.isParquetPerFileReadEnabled && !conf.isParquetHybridScanEnabled &&
+          scan.relation.fileFormat.isInstanceOf[ParquetFileFormat]
+      case _ => false
+    }
+  }
+
+  private def canAccelerateFilterInput: Boolean = childPlans match {
+    case Seq(input) if input.canThisBeReplaced && !input.hasDirectCpuBridgeExpressions =>
+      input.wrapped match {
+        case f: FilterExec if f.condition.deterministic && canFilterInBatches(f) &&
+            input.childPlans.head.canThisBeReplaced =>
+          input.childExprs.head.convertToGpu() match {
+            case e: GpuExpression => !e.hasSideEffects
+            case _ => false
+          }
+        case _ => false
+      }
+    case _ => false
+  }
+
+  // Only allow a single chain of consumers that GPU rules cannot remove. Ancestors
+  // read the tag in checkExistingTags, after initializing their replacement reasons.
+  private def tryKeepConsumersOnRows(reason: String): Boolean = {
+    val supported = plan match {
+      case _: ProjectExec | _: FilterExec | _: HashAggregateExec | _: ShuffleExchangeExec |
+           _: SortExec | _: CollectLimitExec | _: GlobalLimitExec | _: LocalLimitExec =>
+        parent.forall {
+          case p: SparkPlanMeta[_] => p.tryKeepConsumersOnRows(reason)
+          case _ => false
+        }
+      case _ => false
+    }
+    if (supported) {
+      val reasons = plan.getTagValue(RapidsMeta.gpuSupportedTag).getOrElse(Set.empty)
+      plan.setTagValue(RapidsMeta.gpuSupportedTag, reasons + reason)
+    }
+    supported
+  }
+
   def tagForExplain(): Unit = {
     if (!canThisBeReplaced) {
       childExprs.foreach(_.recursiveSparkPlanPreventsRunningOnGpu())
@@ -905,6 +981,15 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     plan.requiredChildDistribution.foreach { d =>
       if (!DistributionUtil.isSupported(d)) {
         willNotWorkOnGpu(s"unsupported required distribution: $d")
+      }
+    }
+
+    rowConsumerReasons.foreach { reason =>
+      val local = (plan.isInstanceOf[ProjectExec] || plan.isInstanceOf[FilterExec]) &&
+        !plan.conf.adaptiveExecutionEnabled && canAccelerateFilterInput &&
+        tryKeepConsumersOnRows(reason)
+      if (!local) {
+        entirePlanMustRunOnCpu(reason)
       }
     }
 
