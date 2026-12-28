@@ -23,7 +23,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.rapids.execution.RapidsAnalysisException
 import org.apache.spark.sql.types.StructType
 
-trait RapidsQueryErrorUtils {
+trait RapidsQueryErrorUtilsBase {
 
   def outputPathAlreadyExistsError(qualifiedOutputPath: Path): Throwable = {
     QueryCompilationErrors.outputPathAlreadyExistsError(qualifiedOutputPath)
@@ -33,20 +33,12 @@ trait RapidsQueryErrorUtils {
     QueryCompilationErrors.createTableAsSelectWithNonEmptyDirectoryError(tablePath)
   }
 
-  def cannotResolveAttributeError(name: String, outputStr: String): Throwable = {
-    QueryCompilationErrors.cannotResolveAttributeError(name, outputStr)
-  }
-
   def partitionColumnNotSpecifiedError(format: String, partitionColumn: String): Throwable = {
     QueryCompilationErrors.partitionColumnNotSpecifiedError(format, partitionColumn)
   }
 
   def dataSchemaNotSpecifiedError(format: String): Throwable = {
     QueryCompilationErrors.dataSchemaNotSpecifiedError(format)
-  }
-
-  def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
-    QueryCompilationErrors.schemaNotSpecifiedForSchemaRelationProviderError(className)
   }
 
   def userSpecifiedSchemaMismatchActualSchemaError(
