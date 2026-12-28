@@ -344,17 +344,22 @@ case class GpuDecimalRemainder(
     val retCol = withResource(retTab) { retTab =>
       val overflowed = retTab.getColumn(0)
       val remainder = retTab.getColumn(1)
+      val targetType = GpuColumnVector.getNonNestedRapidsType(dataType)
       if (failOnError) {
         withResource(overflowed.any()) { anyOverflow =>
           if (anyOverflow.isValid && anyOverflow.getBoolean) {
             throw new ArithmeticException(GpuCast.INVALID_INPUT_MESSAGE)
           }
         }
-        remainder.incRefCount()
+        if (remainder.getType.equals(targetType)) {
+          remainder.incRefCount()
+        } else {
+          remainder.castTo(targetType)
+        }
       } else {
         // With remainder, the return type can actually be a lower precision type than 
         // DECIMAL128, the output of DecimalUtils.remainder128, so we need to cast it here.
-        val castRemainder = remainder.castTo(GpuColumnVector.getNonNestedRapidsType(dataType))
+        val castRemainder = remainder.castTo(targetType)
         withResource(castRemainder) { castRemainder =>
           withResource(GpuScalar.from(null, dataType)) { nullVal =>
             overflowed.ifElse(nullVal, castRemainder)

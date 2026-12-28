@@ -18,25 +18,69 @@ package org.apache.spark.sql.rapids.suites
 
 import com.nvidia.spark.rapids.VersionUtils
 
-import org.apache.spark.sql.catalyst.expressions.ArithmeticExpressionSuite
+import org.apache.spark.sql.catalyst.expressions.{ArithmeticExpressionSuite, Literal, Multiply}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.utils.{RapidsNativeExpressionConfTrait, RapidsTestsTrait, SharedSuite, SuiteTestSettings}
+import org.apache.spark.sql.types.Decimal
 
 class NativeRapidsArithmeticExpressionSuite extends ArithmeticExpressionSuite
     with RapidsTestsTrait with RapidsNativeExpressionConfTrait with SharedSuite {
   override protected def suiteSettings = NativeRapidsArithmeticExpressionSuite
 
-  testRapids("native multiply routing") {
+  testRapids("native multiply routing and SPARK-45786 allowPrecisionLoss reuse") {
     val df = _spark.range(1).selectExpr("12.34BD * 5.6BD", "(id + 7L) * -6L")
     val row = df.collect().head
     assert(row.getDecimal(0) == new java.math.BigDecimal("69.104") && row.getLong(1) == -42L)
     ExecutionPlanCaptureCallback.assertContains(df, "GpuNativeExpression")
+
+    val spark45786Expr =
+      "CAST(id * 0 - 54308893161297999.6671621913551BD AS DECIMAL(30, 13)) * " +
+        "CAST(-5888.641282905120139488560275690BD AS DECIMAL(31, 27))"
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+        val precLossDf = _spark.range(1).selectExpr(spark45786Expr)
+        val expected = if (VersionUtils.cmpSparkVersion(3, 4, 0) >= 0) {
+          new java.math.BigDecimal("319805590298502958497.6969024976916840")
+        } else {
+          null
+        }
+        assertResult(expected)(precLossDf.collect().head.getDecimal(0))
+        ExecutionPlanCaptureCallback.assertContains(precLossDf, "GpuNativeExpression")
+      }
+      withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "false") {
+        val exactDf = _spark.range(1).selectExpr(spark45786Expr)
+        assert(exactDf.collect().head.isNullAt(0))
+        ExecutionPlanCaptureCallback.assertContains(exactDf, "GpuNativeExpression")
+      }
+    }
+
+    if (VersionUtils.cmpSparkVersion(3, 4, 0) >= 0) {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+        val reusedMul = Multiply(
+          Literal(Decimal(BigDecimal("-54308893161297999.6671621913551"), 30, 13)),
+          Literal(Decimal(BigDecimal("-5888.641282905120139488560275690"), 31, 27)))
+        withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+          checkEvaluation(reusedMul,
+            Decimal(BigDecimal("319805590298502958497.6969024976916840")))
+        }
+        withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "false") {
+          checkEvaluation(reusedMul, null)
+        }
+      }
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val remDf = _spark.range(1).selectExpr(
+          "CAST(id + 1234567890123456789L AS DECIMAL(30, 0)) % " +
+            "CAST(123.45678901234 AS DECIMAL(17, 11))",
+          "CAST(id + 987654321098765L AS DECIMAL(35, 0)) % CAST(12.34567 AS DECIMAL(8, 5))")
+        val remRow = remDf.collect().head
+        assert(remRow.getDecimal(0) != null && remRow.getDecimal(1) != null)
+        ExecutionPlanCaptureCallback.assertContains(remDf, "GpuDecimalRemainder")
+        ExecutionPlanCaptureCallback.assertNotContain(remDf, "GpuCpuBridgeExpression")
+      }
+    }
   }
 }
 
 object NativeRapidsArithmeticExpressionSuite
-    extends SuiteTestSettings[NativeRapidsArithmeticExpressionSuite](strictGpuValidation = false) {
-  suite.exclude("SPARK-45786: Decimal multiply, divide, remainder, quot",
-    ADJUST_UT("Upstream test reuses BinaryArithmetic after lazy allowPrecisionLoss memoization"),
-    condition = VersionUtils.cmpSparkVersion(4, 0, 0) >= 0)
-}
+    extends SuiteTestSettings[NativeRapidsArithmeticExpressionSuite](strictGpuValidation = false)

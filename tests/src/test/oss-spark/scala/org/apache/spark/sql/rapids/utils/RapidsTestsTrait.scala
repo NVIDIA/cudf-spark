@@ -27,6 +27,7 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.SparkConf
+import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.{Column, Row}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.ResolveTimeZone
@@ -147,11 +148,12 @@ trait RapidsTestsTrait extends RapidsTestsCommonTrait {
       expression: => Expression,
       expected: Any,
       inputRow: InternalRow = EmptyRow): Unit = {
+    val serializer = new JavaSerializer(new SparkConf()).newInstance()
     val resolver = ResolveTimeZone
     val expr = resolver.resolveTimeZones(expression)
     assert(expr.resolved)
 
-    rapidsCheckExpression(expr, expected, inputRow)
+    rapidsCheckExpression(serializer.deserialize(serializer.serialize(expr)), expected, inputRow)
   }
 
   /**
