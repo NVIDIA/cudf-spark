@@ -29,8 +29,11 @@ class PercentileFilterSuite extends GpuUnitTests {
     .set("spark.sql.shuffle.partitions", "4")
     .set("spark.sql.adaptive.enabled", "false")
 
-  private def issueInput(spark: SparkSession): Unit = {
-    spark.range(0, 2000, 1, 4).selectExpr("id", "id % 7 AS k", "CAST(id % 13 AS INT) AS v",
+  private def issueInput(spark: SparkSession): Unit = issueInput(spark, numPartitions = 4)
+
+  private def issueInput(spark: SparkSession, numPartitions: Int): Unit = {
+    spark.range(0, 2000, 1, numPartitions).selectExpr(
+      "id", "id % 7 AS k", "CAST(id % 13 AS INT) AS v",
       "id % 4 AS freq", "IF(id % 5 = 0, -1, id % 4) AS fneg").createOrReplaceTempView("t2")
   }
 
@@ -110,14 +113,15 @@ class PercentileFilterSuite extends GpuUnitTests {
           cause.getMessage)
     }
 
+    // Keep other tasks from running during teardown when the expected exception aborts the job.
     withCpuSparkSession({ spark =>
-      issueInput(spark)
+      issueInput(spark, numPartitions = 1)
       val df = spark.sql(query)
       checkNegativeFrequency(intercept[Throwable](df.collect()), useGpu = false)
     }, fourPartitions)
 
     withGpuSparkSession({ spark =>
-      issueInput(spark)
+      issueInput(spark, numPartitions = 1)
       val df = spark.sql(query)
       val plan = df.queryExecution.executedPlan
       val gpuAggregates = plan.collect { case agg: GpuHashAggregateExec => agg }
