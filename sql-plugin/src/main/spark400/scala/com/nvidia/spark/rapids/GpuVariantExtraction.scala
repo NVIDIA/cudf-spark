@@ -34,7 +34,7 @@ import com.nvidia.spark.rapids.Arm.withResource
  * This is not a validator for the complete Variant encoding or an implementation of Spark casts.
  */
 private[rapids] object GpuVariantExtraction {
-  /** Extraction and the exact-type cast, which every target needs. */
+  /** Extraction and the cast without a status, which are required for every target. */
   def hasRequiredApis(loadClass: String => Class[_]): Boolean =
     hasApis(loadClass, statusCastRequired = false)
 

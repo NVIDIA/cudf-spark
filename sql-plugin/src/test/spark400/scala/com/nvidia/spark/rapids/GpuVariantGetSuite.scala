@@ -194,7 +194,7 @@ class GpuVariantGetSuite extends AnyFunSuite {
     }
   }
 
-  test("all integer widths decode independently and retain the original extraction status") {
+  test("all integer widths decode and retain the original extraction status") {
     val numbers = Seq(7L, 300L, 40000L, 3000000000L, -9L, -100L)
     val rows = numbers.zip(Seq(1, 2, 4, 8, 1, 8)).map { case (n, width) =>
       integerObject(n, width)
@@ -239,6 +239,70 @@ class GpuVariantGetSuite extends AnyFunSuite {
             withResource(result.copyToHost()) { host =>
               assert(Seq(0, 4, 5).map(host.getByte(_)) == Seq[Byte](7, -9, -100))
               Seq(1, 2, 3).foreach(i => assert(host.isNull(i)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("integer targets decode every width and read out-of-range values as null on the GPU") {
+    val numbers = Seq(-3000000000L -> 8, -40000L -> 4, -300L -> 2, -9L -> 1,
+      7L -> 1, 300L -> 2, 40000L -> 4, 3000000000L -> 8, 7L -> 8)
+    withVariant(numbers.map { case (n, width) => integerObject(n, width) }) { variant =>
+      Seq[(DataType, Long, Long, (HostColumnVector, Int) => Long)](
+        (ByteType, Byte.MinValue, Byte.MaxValue, _.getByte(_)),
+        (ShortType, Short.MinValue, Short.MaxValue, _.getShort(_)),
+        (IntegerType, Int.MinValue, Int.MaxValue, _.getInt(_)),
+        (LongType, Long.MinValue, Long.MaxValue, _.getLong(_))).foreach {
+        case (dt, min, max, get) =>
+          withClue(dt) {
+            assert(decodeOrFallback(variant, dt) { host =>
+              numbers.map(_._1).zipWithIndex.foreach { case (n, i) =>
+                val expected = if (n >= min && n <= max) Some(n) else None
+                assert((if (host.isNull(i)) None else Some(get(host, i))) == expected)
+              }
+            }.isDefined)
+          }
+      }
+    }
+  }
+
+  test("integer targets need the CPU for values that are not intact integers") {
+    val sources = Seq(
+      "true" -> leafTrue,
+      "false" -> leafFalse,
+      "double" -> primitive(7, littleEndian(java.lang.Double.doubleToLongBits(1.0), 8)),
+      "decimal4" -> primitive(8, Array[Byte](0) ++ littleEndian(1, 4)),
+      "decimal8" -> primitive(9, Array[Byte](0) ++ littleEndian(1, 8)),
+      "decimal16" -> primitive(10, Array[Byte](0) ++ littleEndian(1, 8) ++ littleEndian(0, 8)),
+      "date" -> primitive(11, littleEndian(1, 4)),
+      "timestamp" -> leafTimestamp(1),
+      "timestamp_ntz" -> leafTimestamp(1, typeId = 13),
+      "float" -> primitive(14, littleEndian(java.lang.Float.floatToIntBits(1.0f), 4)),
+      "binary" -> primitive(15, littleEndian(1, 4) :+ 1.toByte),
+      "string" -> leafString("1"),
+      "uuid" -> leafUuid,
+      "object" -> emptyObject,
+      "array" -> Array[Byte](3, 0, 0),
+      "truncated int8" -> primitive(3),
+      "truncated int16" -> primitive(4, new Array[Byte](1)),
+      "truncated int32" -> primitive(5, new Array[Byte](3)),
+      "truncated int64" -> primitive(6, new Array[Byte](7)))
+    // An array element's length comes from the array's offsets, so extraction returns a truncated
+    // integer as it is and only the cast rejects it.
+    def element(leaf: Array[Byte]): Array[Byte] = Array[Byte](3, 1, 0, leaf.length.toByte) ++ leaf
+    sources.foreach { case (name, leaf) =>
+      withVariant(Seq(element(primitive(3, Array[Byte](1))), element(leaf))) { variant =>
+        withClue(name) {
+          GpuVariantExtraction.withRawExtraction(variant, "$[0]") { raw =>
+            withResource(raw.getStatus.copyToHost()) { host =>
+              assert(host.getByte(1) == VariantOperationStatus.SUCCESS.getNativeId)
+            }
+          }
+          Seq(ByteType, ShortType, IntegerType, LongType).foreach { dt =>
+            withClue(dt) {
+              assert(decodeOrFallback(variant, dt, "$[0]")(_ => ()).isEmpty)
             }
           }
         }

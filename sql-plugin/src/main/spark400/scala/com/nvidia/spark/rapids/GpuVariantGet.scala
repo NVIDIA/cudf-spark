@@ -26,7 +26,6 @@ import ai.rapids.cudf.{ColumnVector, ColumnView, DType, Scalar, VariantOperation
   VariantUtils}
 import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.internal.Logging
@@ -193,8 +192,8 @@ object GpuVariantGet extends Logging {
    * needs Spark's CPU semantics, so that the caller evaluates the whole batch on the CPU.
    *
    * The batch stays on the GPU when every row is a SQL-null parent, a missing path, a Variant null,
-   * or a value one of the exact-type decoders accepts. Decimal targets are stricter: a missing path
-   * or Variant null also falls back (see `GpuVariantDecimal.decode`). Spark returns NULL for a
+   * or a value the target's decoder accepts. Decimal targets are stricter: a missing path or
+   * Variant null also falls back (see `GpuVariantDecimal.decode`). Spark returns NULL for a
    * Variant null whatever the target type, and no decoder accepts one. Extraction leaves the raw
    * value null only for ROW_NULL, MISSING_PATH and MALFORMED_VARIANT, and a decoder leaves a row
    * valid only when it decoded the row. Malformed bytes found during extraction, and rows that
@@ -220,12 +219,10 @@ object GpuVariantGet extends Logging {
       case TimestampType =>
         GpuVariantTimestamp.decode(extraction, timeZoneId, castStringToTimestamp)
       case ByteType | ShortType | IntegerType | LongType =>
-        val decoded = Seq(DType.INT8, DType.INT16, DType.INT32, DType.INT64).safeMap {
-          sourceType => VariantUtils.castVariantValue(extraction.getValue, sourceType)
-        }
-        // Coverage uses the combined column, so a row two decoders accept is counted once.
-        withResource(withResource(decoded)(normalizeIntegers)) { logicalLongs =>
-          if (covered(logicalLongs)) Some(narrowInteger(logicalLongs, dt)) else None
+        // The INT64 cast accepts every encoded integer width (NVIDIA/cudf#25770). A value outside
+        // the target's range still counts as covered, and narrowInteger turns it into NULL.
+        withResource(VariantUtils.castVariantValue(extraction.getValue, DType.INT64)) { longs =>
+          if (covered(longs)) Some(narrowInteger(longs, dt)) else None
         }
       case other =>
         throw new IllegalArgumentException(s"unsupported variant target type: $other")
@@ -294,19 +291,6 @@ object GpuVariantGet extends Logging {
           if (count.isValid) count.getLong else 0L
         }
       }
-    }
-  }
-
-  private def normalizeIntegers(decoded: Seq[ColumnVector]): ColumnVector = {
-    require(decoded.length == 4, s"expected four integer decoders, got ${decoded.length}")
-
-    withResource(new CloseableHolder(decoded(3).copyToColumnVector())) { result =>
-      decoded.take(3).reverse.foreach { value =>
-        withResource(value.castTo(DType.INT64)) { widened =>
-          result.setAndCloseOld(result.get.replaceNulls(widened))
-        }
-      }
-      result.get.incRefCount()
     }
   }
 
