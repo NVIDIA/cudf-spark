@@ -88,6 +88,14 @@ def test_checked_arithmetic_stays_inside_skipped_branches():
               'b = 0 AND a + a > 0', 'b = 1 OR a * a > 0'], 0)
 
 
+def test_checked_overflow_before_null_operand():
+    # Spark evaluates the left operand before checking if the right operand is null.
+    rows = [(48000, None), (2, 1)]
+    assert_gpu_and_cpu_error(
+        lambda spark: _project(spark, 'x int, y int', rows, ['x * x + y']).collect(),
+        _conf, 'ArithmeticException')
+
+
 @pytest.mark.parametrize('dtype,exp', [('float', 13), ('double', 27)])
 @pytest.mark.parametrize('ansi', ['true', 'false'])
 def test_float_rounding_and_signed_zero(dtype, exp, ansi):

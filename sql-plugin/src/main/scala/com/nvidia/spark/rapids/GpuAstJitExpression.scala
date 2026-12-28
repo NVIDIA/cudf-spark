@@ -19,7 +19,8 @@ package com.nvidia.spark.rapids
 import scala.collection.mutable
 
 import ai.rapids.cudf.{CudfException, DType, Table}
-import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression}
+import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression, JitOperation,
+  JitOperator, Literal}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
@@ -348,7 +349,22 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
 
   override protected def computeNvtxId: NvtxId = NvtxRegistry.PROJECT_AST_JIT
 
-  override protected def compileAst(ast: AstExpression): CompiledExpression = ast.compileJit()
+  override protected def compileAst(ast: AstExpression): CompiledExpression = {
+    // cuDF can AND all input masks before evaluating a single output. In (x * x) + y,
+    // a null y would then hide an overflow in x * x. COALESCE(expr, NULL) requests
+    // per-operation null handling without changing the result.
+    val needsPerOpNulls = nullable && GpuAnsi.needBasicOpOverflowCheck(dataType) &&
+      child.children.exists {
+        case gpu: GpuExpression => gpu.hasSideEffects
+        case _ => false
+      }
+    if (needsPerOpNulls) {
+      val nullValue = Literal.ofNull(GpuColumnVector.getNonNestedRapidsType(dataType))
+      new JitOperation(JitOperator.COALESCE, ast, nullValue).compileJit()
+    } else {
+      ast.compileJit()
+    }
+  }
 
   protected def compileJitProgram(
       table: Table,

@@ -141,6 +141,7 @@ With `spark.cudf.sql.metrics.level=DEBUG`, `GpuProjectExec` exposes:
 | `astJitEvalAttempts` | Group evaluation calls, including failed attempts. A multi-output group counts once. |
 | `astJitEvalRows` | Input rows summed over group evaluation attempts, including retries and repeated processing by different groups. |
 | `astJitEvalTime` | Host elapsed time of group evaluation, including failed attempts and output wrapping; excludes explicit program construction. |
+| `astJitFallbackAttempts` | Attempts to replay a group containing checked integer arithmetic on the regular GPU path after JIT compilation or evaluation fails. |
 
 These counters measure attempted work, not committed output. In particular, a
 batch processed by two groups contributes twice its row count. Program reuse is

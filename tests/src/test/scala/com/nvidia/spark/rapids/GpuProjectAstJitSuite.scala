@@ -49,7 +49,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
   private def mockCompiledChild(
       compiled: CompiledExpression,
       jit: Boolean = false): GpuExpression = {
-    val child = mock(classOf[GpuExpression])
+    val child = mock(classOf[GpuBoundReference])
     val ast = mock(classOf[AstExpression])
     when(child.convertToAst(Int.MaxValue)).thenReturn(ast)
     if (jit) {
@@ -616,7 +616,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
   }
 
   test("project AST JIT compiles its expression once per task") {
-    val child = mock(classOf[GpuExpression])
+    val child = mock(classOf[GpuBoundReference])
     val ast = mock(classOf[AstExpression])
     val compiled = mock(classOf[CompiledExpression])
     when(child.convertToAst(Int.MaxValue)).thenReturn(ast)
@@ -899,7 +899,21 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     }
   }
 
-  test("a checked intermediate overflow replays the failing group, not just its first output") {
+  test("a null sibling cannot mask an earlier checked overflow in a single JIT output") {
+    val x = boundRef(0, IntegerType)
+    val y = boundRef(1, IntegerType)
+    val product = GpuMultiply(x, x, failOnError = true)()
+    val sum = GpuAdd(product, y, failOnError = true)()
+    def evaluate(first: Int): Seq[Seq[java.lang.Long]] =
+      withResource(gpuTable(ColumnVector.fromInts(first, 2),
+          ColumnVector.fromBoxedInts(null, 1))) { input =>
+        jitOnly(Seq(sum), input)
+      }
+    assertResult(Seq(longs(null, 5L)))(evaluate(3))
+    intercept[CudfException] { evaluate(48000) }
+  }
+
+  test("a checked intermediate overflow replays the entire failing group") {
     val left = boundRef(0, IntegerType)
     val right = boundRef(1, IntegerType)
     val add = GpuAdd(left, right, failOnError = true)()
