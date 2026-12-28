@@ -39,7 +39,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{InputPartition, Scan}
+import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory, Scan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 /**
@@ -347,18 +347,33 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     }
   }
 
-  test("preserve Iceberg locality, explicit options and original partitions on failure") {
+  test("preserve Iceberg locality and explicit options") {
     val scan = scanOf(spark.read.option("locality", "true").table("local.db.t"))
     val original = partitionsOf(scan)
     assert(original.exists(_.preferredLocations().nonEmpty))
     assert(policy(1000).regroup(original) eq original)
     assert(new IcebergGroupingPolicy().regroup(original) eq original)
-    assert(TaskGroupPlanner.tryRegroup(original, _ => throw new IllegalStateException()) eq
-      original)
     val explicit = scanOf(spark.read.option("SPLIT-SIZE", "65536").table("local.db.t"))
     assert(GpuSparkScanAccess.hasExplicitSplitSize(explicit))
     assert(groupsOf(gpuPartitions(gpuScan(explicit))).map(_.sizeBytes()) ==
       groupsOf(partitionsOf(explicit)).map(_.sizeBytes()))
+  }
+
+  test("the planner returns the original batch partitions when regrouping fails") {
+    val gpu = gpuScan(scanOf(spark.table("local.db.t")))
+    var attempted = false
+    val original = Array[InputPartition](new InputPartition {
+      override def preferredLocations(): Array[String] = {
+        attempted = true
+        throw new IllegalStateException("cannot read locations")
+      }
+    })
+    val batch = new Batch {
+      override def planInputPartitions(): Array[InputPartition] = original
+      override def createReaderFactory(): PartitionReaderFactory = fail("unexpected read")
+    }
+    assert(gpu.taskGroupPlanner.planInputPartitions(batch) eq original)
+    assert(attempted)
   }
 
   test("with scan-split history off the GPU scan has no key and records nothing") {

@@ -90,7 +90,7 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
     eventually(timeout(10.seconds), interval(100.millis))(assert(recorded(sql) == 2))
   }
 
-  test("a learned split replaces the adaptive target after the first GPU read") {
+  test("a learned split overrides adaptive packing but respects an explicit split size") {
     // Keep nine files so a split bounded by two-way parallelism can fit multiple files.
     val sql = "SELECT id, p FROM local.db.t WHERE p < 3"
     val conf = "spark.sql.files.maxPartitionBytes"
@@ -107,6 +107,13 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
         assert(partitions(sql) < adaptiveParts)
       }
       assert(rows(sql) == expected)
+
+      // Read the same projection and filters with a smaller, explicit split.
+      def pinnedParts: Int = spark.read.option("split-size", "16384").table("local.db.t")
+        .where("p < 3").select("id", "p").rdd.getNumPartitions
+      val pinned = onCpu(pinnedParts)
+      assert(pinned > partitions(sql))
+      assert(pinnedParts == pinned)
     } finally {
       previous.fold(spark.conf.unset(conf))(value => spark.conf.set(conf, value))
     }

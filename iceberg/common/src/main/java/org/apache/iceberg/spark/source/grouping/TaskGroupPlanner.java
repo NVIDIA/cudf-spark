@@ -19,6 +19,7 @@ package org.apache.iceberg.spark.source.grouping;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.nvidia.spark.rapids.perf.PlanKey;
+import com.nvidia.spark.rapids.perf.ScanSplitHeuristic;
 import org.apache.iceberg.spark.source.GpuSparkScan;
 import org.apache.iceberg.spark.source.GpuSparkScanAccess;
 import org.apache.spark.sql.connector.read.Batch;
@@ -28,47 +29,28 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import scala.Option;
 
-/**
- * Selects the grouping policy once per GPU scan and applies it on the driver.
- *
- * <p>The read options and Spark file scan settings are stable for the scan. A runtime filter
- * can change the partitions, history key and selected bytes, so those belong to the batch.
- */
+/** Selects a grouping policy for each batch of a GPU Iceberg scan on the driver. */
 public final class TaskGroupPlanner {
   private static final Logger LOG = LoggerFactory.getLogger(TaskGroupPlanner.class);
   private static final AtomicBoolean REGROUP_FAILURE_LOGGED = new AtomicBoolean();
   private static final TaskGroupingPolicy ICEBERG = new IcebergGroupingPolicy();
+  // The heuristic returns the supplied default on a miss. All usable splits are positive.
+  private static final long NO_LEARNED_SPLIT = 0L;
 
   private final GpuSparkScan gpuScan;
-  private final TaskGroupingPolicy fallback;
-  private final boolean allowHistory;
+  private SparkAdaptiveGroupingPolicy adaptivePolicy;
 
   /**
-   * Captures the scan settings without planning files or consulting the history store.
+   * Creates a planner shared by the scan's batches before and after runtime filtering.
    *
    * @param gpuScan scan whose batches this planner will group
    */
   public TaskGroupPlanner(GpuSparkScan gpuScan) {
     this.gpuScan = gpuScan;
-    Scan scan = gpuScan.cpuScan();
-    TaskGroupingPolicy policy = ICEBERG;
-    boolean useHistory = false;
-    try {
-      if (gpuScan.sizable() && !GpuSparkScanAccess.hasExplicitSplitSize(scan)) {
-        if (GpuSparkScanAccess.usesAdaptiveSplitSize(scan)) {
-          policy = new SparkAdaptiveGroupingPolicy(GpuSparkScanAccess.sparkSession(scan));
-        }
-        useHistory = true;
-      }
-    } catch (RuntimeException e) {
-      logFailure(e);
-    }
-    this.fallback = policy;
-    this.allowHistory = useHistory;
   }
 
   /**
-   * Applies a learned split when available, otherwise uses the scan's fallback policy.
+   * Plans the current batch and records its partition count for scan history when eligible.
    * An explicit split size prevents regrouping but still allows history recording.
    *
    * @param batch Iceberg batch after applying the current runtime filters
@@ -80,35 +62,50 @@ public final class TaskGroupPlanner {
       return partitions;
     }
 
-    Scan scan = gpuScan.cpuScan();
+    // Runtime filters can change both the history key and the selected data bytes.
     Option<PlanKey> historyKey = gpuScan.historyKey();
-    // Lookup and recording must use the same data bytes, excluding Spark's file open cost.
     long listedBytes = historyKey.isDefined()
-        ? GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(scan))
+        ? GpuSparkScanAccess.dataBytes(GpuSparkScanAccess.tasks(gpuScan.cpuScan()))
         : 0L;
-    TaskGroupingPolicy policy = allowHistory && historyKey.isDefined()
-        ? new HistoryGroupingPolicy(scan, batch, historyKey, listedBytes, fallback)
-        : fallback;
-
-    InputPartition[] result = tryRegroup(partitions, policy);
-    gpuScan.notePlanning(result.length, () -> listedBytes, historyKey);
-    return result;
-  }
-
-  /**
-   * Preserves the original partitions if a policy cannot regroup the scan.
-   *
-   * @param partitions original Iceberg partitions
-   * @param policy grouping policy for this batch
-   * @return the partitions to read
-   */
-  static InputPartition[] tryRegroup(InputPartition[] partitions, TaskGroupingPolicy policy) {
     try {
-      return policy.regroup(partitions);
+      TaskGroupingPolicy policy = selectPolicy(batch, historyKey, listedBytes);
+      partitions = policy.regroup(partitions);
     } catch (RuntimeException e) {
       logFailure(e);
-      return partitions;
     }
+    gpuScan.notePlanning(partitions.length, () -> listedBytes, historyKey);
+    return partitions;
+  }
+
+  /** Prefer an explicit read option, then a learned split, then Spark's adaptive packing. */
+  private TaskGroupingPolicy selectPolicy(
+      Batch batch, Option<PlanKey> historyKey, long listedBytes) {
+    Scan scan = gpuScan.cpuScan();
+    if (GpuSparkScanAccess.hasExplicitSplitSize(scan)) {
+      return ICEBERG;
+    }
+
+    if (historyKey.isDefined()) {
+      long learnedBytes = ScanSplitHeuristic.learnedFileSplit(
+          historyKey, GpuSparkScanAccess.sparkSession(scan), () -> listedBytes, NO_LEARNED_SPLIT);
+      if (learnedBytes != NO_LEARNED_SPLIT) {
+        return new HistoryGroupingPolicy(scan, batch, learnedBytes);
+      }
+    }
+
+    if (GpuSparkScanAccess.usesAdaptiveSplitSize(scan)) {
+      return adaptivePolicy();
+    }
+    return ICEBERG;
+  }
+
+  /** Capture Spark's file scan settings once, only if a batch needs adaptive packing. */
+  private synchronized SparkAdaptiveGroupingPolicy adaptivePolicy() {
+    if (adaptivePolicy == null) {
+      adaptivePolicy = new SparkAdaptiveGroupingPolicy(
+          GpuSparkScanAccess.sparkSession(gpuScan.cpuScan()));
+    }
+    return adaptivePolicy;
   }
 
   private static void logFailure(RuntimeException e) {
