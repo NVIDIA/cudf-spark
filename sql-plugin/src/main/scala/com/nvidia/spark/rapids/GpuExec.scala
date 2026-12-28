@@ -110,17 +110,15 @@ private[rapids] class GpuTaskMetricsRegistrationRDD(
 }
 
 object GpuExec {
-  // Spark copies local properties into jobs. Opt in only synchronous RDD builders, not
-  // subclasses that may submit jobs even when all their inputs are safe.
-  private val SynchronousBuilders: Set[Class[_]] = Set(
-    classOf[GpuRangeExec], classOf[GpuProjectExec], classOf[GpuFilterExec],
-    classOf[GpuCoalesceExec], classOf[GpuUnionExec], classOf[GpuCoalesceBatches],
-    classOf[GpuCustomShuffleReaderExec], classOf[GpuShuffleCoalesceExec],
-    classOf[GpuHashAggregateExec], classOf[GpuSortExec], classOf[GpuTopN],
-    classOf[GpuLocalLimitExec], classOf[GpuGlobalLimitExec])
+  // Jobs inherit local properties. Only trust exact classes: subclasses may submit jobs.
+  private val SynchronousBuilders = Set[Class[_]](
+    classOf[GpuRangeExec], classOf[GpuProjectExec], classOf[GpuFilterExec], classOf[GpuUnionExec],
+    classOf[GpuCoalesceExec], classOf[GpuCoalesceBatches], classOf[GpuCustomShuffleReaderExec],
+    classOf[GpuShuffleCoalesceExec], classOf[GpuHashAggregateExec], classOf[GpuSortExec],
+    classOf[GpuTopN], classOf[GpuLocalLimitExec], classOf[GpuGlobalLimitExec])
 
   private def canCacheCallSite(plan: SparkPlan): Boolean = plan match {
-    case gpu: GpuExec => gpu.canCacheCallSite
+    case gpu: GpuExec => gpu.buildsSynchronously
     case stage: ShuffleQueryStageExec => stage.isMaterialized
     case _ => false
   }
@@ -426,22 +424,19 @@ trait GpuExec extends SparkPlan with Logging {
     }
   }
 
-  final override def doExecuteColumnar(): RDD[ColumnarBatch] =
-    executeColumnarRDD(internalDoExecuteColumnar())
+  @transient private lazy val buildsSynchronously: Boolean =
+    GpuExec.SynchronousBuilders(getClass) && children.forall(GpuExec.canCacheCallSite) &&
+      subqueries.isEmpty
 
-  // A child's executeQuery can start subqueries that are not in its children.
-  @transient private lazy val canCacheCallSite: Boolean =
-    GpuExec.SynchronousBuilders.contains(getClass) &&
-      children.forall(GpuExec.canCacheCallSite) && subqueries.isEmpty
-
-  protected final def withCachedCallSite[T](input: SparkPlan)(body: => T): T = {
+  protected final def withCachedCallSite[T](input: SparkPlan)(body: => T): T =
     if (session == null || !GpuExec.canCacheCallSite(input)) body
     else GpuRddUtils.withCachedCallSite(session.sparkContext)(body)
-  }
+
+  final override def doExecuteColumnar(): RDD[ColumnarBatch] =
+    withCachedCallSite(this)(executeColumnarRDD(internalDoExecuteColumnar()))
 
   /** Applies operator timing, LORE, and task-metric registration to a columnar RDD. */
-  protected final def executeColumnarRDD(
-      rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = withCachedCallSite(this) {
+  protected final def executeColumnarRDD(rdd: => RDD[ColumnarBatch]): RDD[ColumnarBatch] = {
     this.dumpLoreMetaInfo()
     // this is the core of op time new
     val origin = wrapWithTimeTrackingRDD(rdd)
