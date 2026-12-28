@@ -62,7 +62,7 @@ object PipelinedShuffleShims {
     dependency.isInstanceOf[PipelinedShuffleDependency[_, _, _]]
 
   private[shims] def reducer(spec: ShufflePartitionSpec): Option[Int] = spec match {
-    case CoalescedPartitionSpec(start, end, _) if start >= 0 && end > start && end == start + 1 =>
+    case CoalescedPartitionSpec(start, end, _) if start >= 0 && end.toLong == start + 1L =>
       Some(start)
     case _ => None
   }
@@ -92,24 +92,39 @@ object PipelinedShuffleShims {
       context: TaskContext, iter: Iterator[ColumnarBatch]): Iterator[ColumnarBatch] =
     if (isPipelinedDependency(dependency)) new PipelinedBatches(context, iter) else iter
 
-  // Spark's hasNext can block, and its message queue doesn't include rows buffered in the
-  // current frame. Hand off one host batch at a time so only an actual wait yields the GPU.
+  /**
+   * Hands off one host batch at a time from a background reader thread so the owning task thread
+   * only yields its GPU permit when it actually has to wait for upstream data (Spark's `hasNext`
+   * can block, and its message queue does not reflect rows buffered in the current frame).
+   *
+   * Memory budget invariant:
+   * - Lazy startup: `producer` is neither allocated nor started until the first `hasNext` call,
+   *   so operators that short-circuit before reading (e.g., `LIMIT 0` or an empty hash-join build
+   *   side) spawn zero reader threads and pull zero host batches.
+   * - Single-slot handoff: at most one deserialized host `ColumnarBatch` (`pendingBatch`) is
+   *   retained here at any time while `producer` blocks until `next()` consumes it, bounding
+   *   wrapper-held host memory to a single batch alongside streaming transport credit windows
+   *   (#17450).
+   */
   private[shims] class PipelinedBatches(context: TaskContext, input: Iterator[ColumnarBatch])
     extends Iterator[ColumnarBatch] {
     private val taskThread = Thread.currentThread()
     private var pendingBatch: ColumnarBatch = _
     @volatile private var finished = false
     private var failure: Throwable = _
-    private val producer = new Thread(() => produce(), "pipelined shuffle reader")
-    producer.setDaemon(true)
+    private var producer: Thread = _
     context.addTaskPreCompletionListener { _ =>
       // Stop before Spark frees the reader's current frame, even if a read ate the interrupt.
-      finish()
-      producer.interrupt()
-      Uninterruptibles.joinUninterruptibly(producer)
+      val p = synchronized {
+        finish()
+        producer
+      }
+      if (p != null) {
+        p.interrupt()
+        Uninterruptibles.joinUninterruptibly(p)
+      }
       synchronized { withResource(pendingBatch)(_ => pendingBatch = null) }
     }
-    if (!context.isCompleted()) producer.start() else finish()
 
     private def finish(error: Throwable = null): Unit = synchronized {
       if (!finished) failure = error
@@ -125,9 +140,13 @@ object PipelinedShuffleShims {
         while (!finished && input.hasNext) {
           val batch = input.next()
           synchronized {
-            pendingBatch = batch
-            notifyAll()
-            while (pendingBatch != null && !finished) wait()
+            if (finished) {
+              withResource(batch)(_ => ())
+            } else {
+              pendingBatch = batch
+              notifyAll()
+              while (pendingBatch != null && !finished) wait()
+            }
           }
         }
       } finally RmmSpark.poolThreadFinishedForTask(context.taskAttemptId())
@@ -139,6 +158,16 @@ object PipelinedShuffleShims {
     } finally TrampolineUtil.unsetTaskContext()
 
     override def hasNext: Boolean = synchronized {
+      if (producer == null && !finished) {
+        if (context.isCompleted() || context.isInterrupted()) {
+          finish()
+        } else {
+          val p = new Thread(() => produce(), "pipelined shuffle reader")
+          p.setDaemon(true)
+          p.start()
+          producer = p
+        }
+      }
       if (pendingBatch == null && !finished) {
         if ((Thread.currentThread() eq taskThread) && (TaskContext.get() eq context)) {
           GpuSemaphore.releaseIfNecessary(context)
