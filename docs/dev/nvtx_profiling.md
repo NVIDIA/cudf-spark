@@ -109,6 +109,13 @@ columns, and again after CSE, when a fused expression may have become a single
 operation. These operations remain eligible inside compound AST expressions, and
 this rule does not change JIT selection.
 
+Project AST JIT supports addition, subtraction, multiplication, negation and
+absolute value for signed integers, FLOAT and DOUBLE. In ANSI mode, integer
+operations check for overflow. If cuDF reports a generic error for a group
+with checked arithmetic, the plugin re-evaluates its outputs on the regular
+GPU path in projection order to recover the Spark error and SQL context.
+This work contributes to Project time but is outside `astJitEvalTime`.
+
 ## Project AST JIT diagnostics
 
 With either Project AST backend enabled, `spark.cudf.sql.explain=ALL` logs the
@@ -141,7 +148,6 @@ With `spark.cudf.sql.metrics.level=DEBUG`, `GpuProjectExec` exposes:
 | `astJitEvalAttempts` | Group evaluation calls, including failed attempts. A multi-output group counts once. |
 | `astJitEvalRows` | Input rows summed over group evaluation attempts, including retries and repeated processing by different groups. |
 | `astJitEvalTime` | Host elapsed time of group evaluation, including failed attempts and output wrapping; excludes explicit program construction. |
-| `astJitFallbackAttempts` | Attempts to replay a group containing checked integer arithmetic on the regular GPU path after JIT compilation or evaluation fails. |
 
 These counters measure attempted work, not committed output. In particular, a
 batch processed by two groups contributes twice its row count. Program reuse is

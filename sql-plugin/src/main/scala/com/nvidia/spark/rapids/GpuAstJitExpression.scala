@@ -27,11 +27,11 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuAnsi
+import org.apache.spark.sql.rapids.{GpuAnsi, GpuUnaryMinus}
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionEquals
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DateType, DecimalType,
   DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, TimestampType}
-import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 object GpuAstJitExpression {
   /** Extracts an AST JIT wrapper after unwrapping any top-level aliases. */
@@ -148,33 +148,32 @@ object GpuAstJitExpression {
     }
   }
 
-  // The Java binding does not identify the failing Spark expression. Replay just this
-  // deterministic group to get the regular GPU error and SQL context. Do not catch
-  // CUDA errors, retry OOMs or more specific exceptions such as column size overflow.
-  private def withAnsiFallback[T](group: Seq[GpuAstJitExpression])(jit: => T)(regular: => T): T = {
+  // Only the JIT compiler accepts NEG. Keep the original tree for regular GPU evaluation.
+  private case class JitNegate(child: Expression) extends GpuUnevaluableUnaryExpression {
+    override def dataType: DataType = child.dataType
+
+    override def convertToAst(numFirstTableColumns: Int): AstExpression =
+      new JitOperation(JitOperator.NEG,
+        child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
+  }
+
+  // cuDF reports checked overflow as a generic CudfException. Let more specific failures
+  // (including retryable OOMs) propagate to their normal handlers.
+  private def tryJit[T](group: Seq[GpuAstJitExpression])(jit: => T): Either[CudfException, T] = {
     try {
-      jit
+      Right(jit)
     } catch {
       case e: CudfException if e.getClass == classOf[CudfException] && group.exists { root =>
           GpuAnsi.needBasicOpOverflowCheck(root.dataType) && root.child.hasSideEffects
-        } =>
-        group.head.fallbackAttempts += 1
-        try {
-          regular
-        } catch {
-          case overflow: ArithmeticException =>
-            overflow.addSuppressed(e)
-            throw overflow
-        }
+        } => Left(e)
     }
   }
 
   private[rapids] def computeColumns(
       expressions: Seq[GpuAstJitExpression],
-      table: Table,
-      input: ColumnarBatch): ColumnarBatch = {
+      table: Table): Either[CudfException, ColumnarBatch] = {
     require(expressions.nonEmpty, "AST JIT requires at least one expression")
-    withAnsiFallback(expressions) {
+    tryJit(expressions) {
       val owner = expressions.head
       val program = owner.getJitProgram(expressions, table)
       owner.withComputeMetrics(table.getRowCount) {
@@ -182,9 +181,6 @@ object GpuAstJitExpression {
           GpuColumnVector.from(result, expressions.map(_.dataType).toArray)
         }
       }
-    } {
-      val columns = expressions.safeMap(_.child.columnarEval(input)).toArray[ColumnVector]
-      new ColumnarBatch(columns, input.numRows())
     }
   }
 
@@ -316,7 +312,6 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
   private[this] var evalAttempts: GpuMetric = NoopMetric
   private[this] var evalRows: GpuMetric = NoopMetric
   private[this] var evalTime: GpuMetric = NoopMetric
-  private var fallbackAttempts: GpuMetric = NoopMetric
 
   override def injectMetrics(metrics: Map[String, GpuMetric]): Unit = {
     super.injectMetrics(metrics)
@@ -326,7 +321,6 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
     evalAttempts = metrics.getOrElse(AST_JIT_EVAL_ATTEMPTS, NoopMetric)
     evalRows = metrics.getOrElse(AST_JIT_EVAL_ROWS, NoopMetric)
     evalTime = metrics.getOrElse(AST_JIT_EVAL_TIME, NoopMetric)
-    fallbackAttempts = metrics.getOrElse(AST_JIT_FALLBACK_ATTEMPTS, NoopMetric)
   }
 
   override private[rapids] def withComputeMetrics[T](rows: Long)(body: => T): T = {
@@ -339,11 +333,27 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
   override def disableTieredProjectCombine: Boolean = true
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector =
-    GpuAstJitExpression.withAnsiFallback(Seq(this)) {
-      super.columnarEval(batch)
-    } {
+    GpuAstJitExpression.tryJit(Seq(this))(super.columnarEval(batch))
+      .fold(replay(batch, _), identity)
+
+  private[rapids] def replay(batch: ColumnarBatch, cause: CudfException): GpuColumnVector = {
+    try {
       child.columnarEval(batch)
+    } catch {
+      case overflow: ArithmeticException =>
+        overflow.addSuppressed(cause)
+        throw overflow
     }
+  }
+
+  override protected def astInput: GpuExpression = dataType match {
+    case FloatType | DoubleType =>
+      child.transformUp {
+        case minus: GpuUnaryMinus if minus.dataType == FloatType || minus.dataType == DoubleType =>
+          GpuAstJitExpression.JitNegate(minus.child)
+      }.asInstanceOf[GpuExpression]
+    case _ => child
+  }
 
   override protected def compileNvtxId: NvtxId = NvtxRegistry.COMPILE_AST_JIT
 

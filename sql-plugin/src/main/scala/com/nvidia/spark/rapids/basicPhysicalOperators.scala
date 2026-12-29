@@ -173,19 +173,19 @@ object GpuProjectExec {
               jitExpressions,
               RapidsConf.ENABLE_PROJECT_AST_JIT_MULTI_OUTPUT.get(SQLConf.get))
             if (jitGroups.nonEmpty) {
-              val jitBatches = jitGroups.safeMap(
-                GpuAstJitExpression.computeColumns(_, table, cb))
-              withResource(jitBatches) { _ =>
-                val jitColumns = new IdentityHashMap[
-                  GpuAstJitExpression, ArrayDeque[GpuColumnVector]]()
-                jitGroups.zip(jitBatches).foreach { case (group, batch) =>
+              withResource(ArrayBuffer.empty[ColumnarBatch]) { jitBatches =>
+                type JitColumn = Either[CudfException, GpuColumnVector]
+                val jitColumns = new IdentityHashMap[GpuAstJitExpression, ArrayDeque[JitColumn]]()
+                jitGroups.foreach { group =>
+                  val batch = GpuAstJitExpression.computeColumns(group, table)
+                  batch.foreach(jitBatches += _)
                   group.zipWithIndex.foreach { case (jitExpression, index) =>
                     var columns = jitColumns.get(jitExpression)
                     if (columns == null) {
-                      columns = new ArrayDeque[GpuColumnVector]()
+                      columns = new ArrayDeque[JitColumn]()
                       jitColumns.put(jitExpression, columns)
                     }
-                    columns.addLast(batch.column(index).asInstanceOf[GpuColumnVector])
+                    columns.addLast(batch.map(_.column(index).asInstanceOf[GpuColumnVector]))
                   }
                 }
                 projectWithEval { expression =>
@@ -194,7 +194,9 @@ object GpuProjectExec {
                       val columns = jitColumns.get(jitExpression)
                       require(columns != null && !columns.isEmpty,
                         s"Missing AST JIT program output for $jitExpression")
-                      columns.removeFirst().incRefCount()
+                      // Replay failed groups in projection order. An earlier non-JIT output
+                      // may throw a different ANSI error before this column is evaluated.
+                      columns.removeFirst().fold(jitExpression.replay(cb, _), _.incRefCount())
                     case None => evalWithoutJit(expression)
                   }
                 }
@@ -951,7 +953,6 @@ case class GpuProjectExec(
     AST_JIT_EVAL_ATTEMPTS -> createMetric(DEBUG_LEVEL, "AST JIT group evaluation attempts"),
     AST_JIT_EVAL_ROWS -> createMetric(DEBUG_LEVEL, "AST JIT group input rows including retries"),
     AST_JIT_EVAL_TIME -> createNanoTimingMetric(DEBUG_LEVEL, "AST JIT group evaluation time"),
-    AST_JIT_FALLBACK_ATTEMPTS -> createMetric(DEBUG_LEVEL, "AST JIT regular GPU group replays"),
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
     CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
       DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),

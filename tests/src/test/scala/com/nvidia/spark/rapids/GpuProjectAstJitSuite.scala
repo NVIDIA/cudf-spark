@@ -17,12 +17,14 @@
 package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.{BinaryOp, ColumnVector, CudfException, DType, Table}
-import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression}
+import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, BinaryOperation, CompiledExpression,
+  JitOperation}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.ProjectAstTestUtils.collectExpressions
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.GpuRetryOOM
+import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{doThrow, mock, times, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -36,7 +38,6 @@ import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{ArrayType, BinaryType, ByteType, DataType, DateType,
   Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType,
   TimestampType}
-import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.TaskCompletionListener
 
@@ -527,6 +528,21 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     }
   }
 
+  test("only JIT uses a unary operation for nested floating-point negation") {
+    for (dt <- Seq(FloatType, DoubleType)) {
+      val nested = GpuUnaryPositive(GpuUnaryMinus(boundRef(0, dt), failOnError = true))
+      val jit = new GpuAstJitExpression(nested) {
+        override protected def compileAst(ast: AstExpression): CompiledExpression = {
+          assert(ast.isInstanceOf[JitOperation])
+          super.compileAst(ast)
+        }
+      }
+      withResource(jit)(_.getCompiledExpression)
+      assert(nested.convertToAst(Int.MaxValue).isInstanceOf[BinaryOperation])
+      assert(nested.convertToAst(0).isInstanceOf[BinaryOperation])
+    }
+  }
+
   test("project AST JIT inlines integral widening casts but does not compile one alone") {
     val narrow = reference(0, IntegerType)
     val wide = reference(1, LongType)
@@ -706,13 +722,12 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     val input = mockTable(nullable = false)
     when(input.getRowCount).thenReturn(7L)
     doThrow(new IllegalStateException("evaluation failure")).when(program).computeTable(input)
-    val batch = mock(classOf[ColumnarBatch])
     TestUtils.withMockTaskContext() {
       val group = Seq(owner, owner)
-      intercept[IllegalStateException] { GpuAstJitExpression.computeColumns(group, input, batch) }
+      intercept[IllegalStateException] { GpuAstJitExpression.computeColumns(group, input) }
       assertResult(0L)(metrics(AST_JIT_EVAL_ATTEMPTS).value)
-      intercept[IllegalStateException] { GpuAstJitExpression.computeColumns(group, input, batch) }
-      intercept[IllegalStateException] { GpuAstJitExpression.computeColumns(group, input, batch) }
+      intercept[IllegalStateException] { GpuAstJitExpression.computeColumns(group, input) }
+      intercept[IllegalStateException] { GpuAstJitExpression.computeColumns(group, input) }
       assertResult(2L)(metrics(AST_JIT_PROGRAM_BUILD_ATTEMPTS).value)
       assertResult(1L)(metrics(AST_JIT_PROGRAM_CACHE_HITS).value)
       assertResult(2L)(metrics(AST_JIT_EVAL_ATTEMPTS).value)
@@ -913,7 +928,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     intercept[CudfException] { evaluate(48000) }
   }
 
-  test("a checked intermediate overflow replays the entire failing group") {
+  test("checked intermediate overflow reports the regular GPU error on replay") {
     val left = boundRef(0, IntegerType)
     val right = boundRef(1, IntegerType)
     val add = GpuAdd(left, right, failOnError = true)()
@@ -927,7 +942,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
         }
         withResource(Seq(GpuAstJitExpression(good), GpuAstJitExpression(result))) { roots =>
           val replay = intercept[ArithmeticException] {
-            withResource(GpuAstJitExpression.computeColumns(roots, input, cb))(_ => ())
+            withResource(GpuProjectExec.project(cb, roots))(_ => ())
           }
           assertResult(regular.getMessage)(replay.getMessage)
           assert(replay.getSuppressed.exists(_.isInstanceOf[CudfException]))
@@ -939,31 +954,32 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
 
   test("only checked groups replay cuDF failures and retryable OOMs escape") {
     val program = mock(classOf[AstJitProgram])
-    val replays = new LocalGpuMetric
-    def root(ansi: Boolean): GpuAstJitExpression = {
-      val sum = GpuAdd(boundRef(0, IntegerType), boundRef(1, IntegerType), ansi)()
-      val jit = new GpuAstJitExpression(sum) {
+    def root(dt: DataType, ansi: Boolean): GpuAstJitExpression = {
+      val sum = GpuAdd(boundRef(0, dt), boundRef(1, dt), ansi)()
+      new GpuAstJitExpression(sum) {
         override protected def compileJitProgram(
             table: Table,
             expressions: Array[CompiledExpression]): AstJitProgram = program
       }
-      jit.injectMetrics(Map(AST_JIT_FALLBACK_ATTEMPTS -> replays))
-      jit
+    }
+    doThrow(classOf[CudfException]).when(program).computeTable(any(classOf[Table]))
+    withResource(gpuTable(ColumnVector.fromFloats(2f), ColumnVector.fromFloats(3f))) { input =>
+      withResource(root(FloatType, ansi = true)) { expr =>
+        intercept[CudfException] { GpuAstJitExpression.computeColumns(Seq(expr), input) }
+      }
     }
     withResource(gpuTable(ColumnVector.fromInts(2), ColumnVector.fromInts(3))) { input =>
       withResource(GpuColumnVector.from(input, Array[DataType](IntegerType, IntegerType))) { cb =>
-        def run(ansi: Boolean): Seq[java.lang.Long] = withResource(root(ansi)) { expr =>
-          withResource(GpuAstJitExpression.computeColumns(Seq(expr), input, cb)) { output =>
-            collectLongs(output.column(0).asInstanceOf[GpuColumnVector].getBase)
+        def run(ansi: Boolean): Seq[java.lang.Long] =
+          withResource(root(IntegerType, ansi)) { expr =>
+            withResource(GpuProjectExec.project(cb, Seq(expr))) { output =>
+              collectLongs(output.column(0).asInstanceOf[GpuColumnVector].getBase)
+            }
           }
-        }
-        doThrow(classOf[CudfException]).when(program).computeTable(input)
         intercept[CudfException] { run(ansi = false) }
-        assertResult(0L)(replays.value)
         assertResult(longs(5L))(run(ansi = true))
-        doThrow(new GpuRetryOOM("retry")).when(program).computeTable(input)
+        doThrow(new GpuRetryOOM("retry")).when(program).computeTable(any(classOf[Table]))
         intercept[GpuRetryOOM] { run(ansi = true) }
-        assertResult(1L)(replays.value)
         assertResult(2)(input.getColumn(0).getRefCount)
       }
     }
