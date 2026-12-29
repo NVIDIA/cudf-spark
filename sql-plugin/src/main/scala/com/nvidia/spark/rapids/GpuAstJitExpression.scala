@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable
 
-import ai.rapids.cudf.{CudfEvaluationException, DType, Table}
+import ai.rapids.cudf.{DType, Table}
 import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression, JitOperation,
   JitOperator, Literal}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -157,26 +157,15 @@ object GpuAstJitExpression {
         child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
   }
 
-  private def catchOverflow[T](jit: => T): Either[CudfEvaluationException, T] = {
-    try {
-      Right(jit)
-    } catch {
-      case e: CudfEvaluationException
-          if e.getErrorCode == CudfEvaluationException.ARITHMETIC_OVERFLOW => Left(e)
-    }
-  }
-
   private[rapids] def computeColumns(
       expressions: Seq[GpuAstJitExpression],
-      table: Table): Either[CudfEvaluationException, ColumnarBatch] = {
+      table: Table): ColumnarBatch = {
     require(expressions.nonEmpty, "AST JIT requires at least one expression")
-    catchOverflow {
-      val owner = expressions.head
-      val program = owner.getJitProgram(expressions, table)
-      owner.withComputeMetrics(table.getRowCount) {
-        withResource(program.computeTable(table)) { result =>
-          GpuColumnVector.from(result, expressions.map(_.dataType).toArray)
-        }
+    val owner = expressions.head
+    val program = owner.getJitProgram(expressions, table)
+    owner.withComputeMetrics(table.getRowCount) {
+      withResource(program.computeTable(table)) { result =>
+        GpuColumnVector.from(result, expressions.map(_.dataType).toArray)
       }
     }
   }
@@ -328,22 +317,6 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
   }
 
   override def disableTieredProjectCombine: Boolean = true
-
-  override def columnarEval(batch: ColumnarBatch): GpuColumnVector =
-    GpuAstJitExpression.catchOverflow(super.columnarEval(batch))
-      .fold(replay(batch, _), identity)
-
-  private[rapids] def replay(
-      batch: ColumnarBatch,
-      cause: CudfEvaluationException): GpuColumnVector = {
-    try {
-      child.columnarEval(batch)
-    } catch {
-      case overflow: ArithmeticException =>
-        overflow.addSuppressed(cause)
-        throw overflow
-    }
-  }
 
   override protected def astInput: GpuExpression = dataType match {
     case FloatType | DoubleType =>

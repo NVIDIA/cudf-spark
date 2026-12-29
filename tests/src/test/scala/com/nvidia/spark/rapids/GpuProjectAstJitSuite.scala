@@ -930,7 +930,20 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     assertResult(CudfEvaluationException.ARITHMETIC_OVERFLOW)(error.getErrorCode)
   }
 
-  test("checked intermediate overflow reports the regular GPU error on replay") {
+  test("only checked JIT arithmetic requires repeatable CPU expressions") {
+    def sum(t: DataType, ansi: Boolean) =
+      Seq(GpuAdd(boundRef(0, t), boundRef(1, t), failOnError = ansi)())
+    val checked = sum(IntegerType, ansi = true)
+    val unsafe = mock(classOf[Expression])
+    when(unsafe.deterministic).thenReturn(false)
+    assert(!GpuCheckedProject.canUseJit(checked, None))
+    assert(!GpuCheckedProject.canUseJit(checked, Some(Seq(unsafe))))
+    assert(GpuCheckedProject.canUseJit(checked, Some(Seq(reference(0, IntegerType)))))
+    assert(GpuCheckedProject.canUseJit(sum(IntegerType, ansi = false), None))
+    assert(GpuCheckedProject.canUseJit(sum(DoubleType, ansi = true), None))
+  }
+
+  test("checked intermediate overflow identifies the failing add") {
     val left = boundRef(0, IntegerType)
     val right = boundRef(1, IntegerType)
     val add = GpuAdd(left, right, failOnError = true)()
@@ -939,15 +952,13 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     withResource(gpuTable(ColumnVector.fromInts(3, Int.MaxValue),
         ColumnVector.fromInts(2, 1))) { input =>
       withResource(GpuColumnVector.from(input, Array[DataType](IntegerType, IntegerType))) { cb =>
-        val regular = intercept[ArithmeticException] {
-          withResource(result.columnarEval(cb))(_ => ())
-        }
         withResource(Seq(GpuAstJitExpression(good), GpuAstJitExpression(result))) { roots =>
-          val replay = intercept[ArithmeticException] {
+          val overflow = intercept[CudfEvaluationException] {
             withResource(GpuProjectExec.project(cb, roots))(_ => ())
           }
-          assertResult(regular.getMessage)(replay.getMessage)
-          assert(replay.getSuppressed.exists(_.isInstanceOf[CudfEvaluationException]))
+          assertResult(CudfEvaluationException.ARITHMETIC_OVERFLOW)(overflow.getErrorCode)
+          assertResult("ADD_OVERFLOW")(overflow.getOperatorName)
+          assertResult(1)(overflow.getRowIndex)
           assertResult(2)(input.getColumn(0).getRefCount)
         }
       }
@@ -964,11 +975,19 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
               table: Table,
               expressions: Array[CompiledExpression]): AstJitProgram = program
         }) { expr =>
-          GpuAstJitExpression.computeColumns(Seq(expr), input).foreach(_.close())
+          val cpu = Seq(BoundReference(0, IntegerType, nullable = true))
+          val project = new GpuCheckedProject(Seq(Seq(expr)), cpu)
+          val types = Array[DataType](IntegerType, IntegerType)
+          withResource(GpuColumnVector.from(input, types)) { cb =>
+            withResource(project.project(cb))(_ => ())
+          }
         }
       }
       doThrow(classOf[CudfException]).when(program).computeTable(any(classOf[Table]))
       intercept[CudfException] { run() }
+      doThrow(new ArithmeticException("unexpected")).when(program)
+        .computeTable(any(classOf[Table]))
+      assertResult("unexpected")(intercept[ArithmeticException] { run() }.getMessage)
       val division = mock(classOf[CudfEvaluationException])
       when(division.getErrorCode).thenReturn(CudfEvaluationException.DIVISION_BY_ZERO)
       doThrow(division).when(program).computeTable(any(classOf[Table]))

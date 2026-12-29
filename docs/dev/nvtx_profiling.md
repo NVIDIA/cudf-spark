@@ -140,7 +140,7 @@ With `spark.cudf.sql.metrics.level=DEBUG`, `GpuProjectExec` exposes:
 | `astJitProgramBuildTime` | Host elapsed time constructing programs, including failures, native cache lookup, and any compilation/waiting inside that call. |
 | `astJitEvalAttempts` | Group evaluation calls, including failed attempts. A multi-output group counts once. |
 | `astJitEvalRows` | Input rows summed over group evaluation attempts, including retries and repeated processing by different groups. |
-| `astJitEvalTime` | Host elapsed time of group evaluation, including failed attempts and output wrapping. Excludes explicit program construction and regular GPU replay after a checked JIT operation fails. |
+| `astJitEvalTime` | Host elapsed time of group evaluation, including failed attempts and output wrapping; excludes explicit program construction. |
 
 These counters measure attempted work, not committed output. In particular, a
 batch processed by two groups contributes twice its row count. Program reuse is
