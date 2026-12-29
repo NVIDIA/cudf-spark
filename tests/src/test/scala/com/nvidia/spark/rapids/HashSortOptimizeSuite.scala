@@ -60,6 +60,7 @@ class HashSortOptimizeSuite extends SparkQueryCompareTestSuite with FunSuiteWith
     assert(gse.children.length == 1)
     assert(!gse.global)
     assert(gse.sortType == SortEachBatch)
+    assert(gse.outputOrdering.isEmpty)
     val sortChild = gse.children.head
     assertResult(joinNode) { sortChild }
   }

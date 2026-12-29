@@ -82,14 +82,17 @@ def test_element_at_minimum_index_preserves_nulls():
         conf={'spark.sql.ansi.enabled': 'true'})
 
 
+@pytest.mark.parametrize('aqe_enabled', ['true', 'false'])
 @pytest.mark.parametrize('child_expr,ansi,legacy_null_in_empty', [
     ('1L DIV l.id', 'true', None),
+    ('(1L DIV l.id) + (1L DIV l.id)', 'true', None),
     ('1L DIV l.id', 'false', 'false'),
+    ('(1L DIV l.id) + (1L DIV l.id)', 'false', 'false'),
     ('CASE WHEN l.id = 0 THEN CAST(NULL AS BIGINT) ELSE 1L END', 'true', None),
     ('CASE WHEN l.id = 0 THEN CAST(NULL AS BIGINT) ELSE 1L END', 'false', 'false'),
     ('CASE WHEN l.id = 0 THEN CAST(NULL AS BIGINT) ELSE 1L END', 'true', 'true'),
 ])
-def test_in_subquery_empty_skips_child(child_expr, ansi, legacy_null_in_empty):
+def test_in_subquery_empty_skips_child(child_expr, ansi, legacy_null_in_empty, aqe_enabled):
     # Spark 4.3 InSubqueryExec skips child evaluation on empty subquery results when
     # legacyNullInEmptyBehavior is false (including ANSI on with the legacy conf unset).
     sql = (
@@ -98,6 +101,7 @@ def test_in_subquery_empty_skips_child(child_expr, ansi, legacy_null_in_empty):
         f'ON (({child_expr}) IN (SELECT id FROM range(1) WHERE id < 0))'
     )
     conf = {
+        'spark.sql.adaptive.enabled': aqe_enabled,
         'spark.sql.ansi.enabled': ansi,
         'spark.sql.optimizer.optimizeUncorrelatedInSubqueriesInJoinCondition.enabled': 'false',
     }
@@ -110,7 +114,7 @@ def test_in_subquery_empty_skips_child(child_expr, ansi, legacy_null_in_empty):
         df = spark.sql(sql)
         df.collect()
         plan = df._jdf.queryExecution().executedPlan()
-        if hasattr(plan, 'finalPhysicalPlan'):
+        if plan.getClass().getSimpleName() == 'AdaptiveSparkPlanExec':
             plan = plan.finalPhysicalPlan()
         return plan.toJSON()
 

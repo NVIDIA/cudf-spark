@@ -447,24 +447,21 @@ trait GpuNumberToTimestampUnaryExpression extends GpuUnaryExpression {
       }
     }
     if (hasOverflow) {
-      val offending = withResource(Scalar.fromLong(minValid)) { minS =>
-        withResource(Scalar.fromLong(maxValid)) { maxS =>
-          withResource(input.lessThan(minS)) { lt =>
-            withResource(input.greaterThan(maxS)) { gt =>
-              withResource(lt.or(gt)) { mask =>
-                val rowId = withResource(mask.copyToHost()) { hcv =>
-                  (0L until mask.getRowCount)
-                    .find(i => !hcv.isNull(i) && hcv.getBoolean(i))
-                    .get
-                }
-                withResource(input.getScalarElement(rowId.toInt)) { scalar =>
-                  scalar.getLong
-                }
-              }
-            }
-          }
+      val mask = {
+        val lt = withResource(Scalar.fromLong(minValid))(input.lessThan)
+        withResource(lt) { _ =>
+          val gt = withResource(Scalar.fromLong(maxValid))(input.greaterThan)
+          withResource(gt)(lt.or)
         }
       }
+      val rowId = withResource(mask) { _ =>
+        withResource(mask.copyToHost()) { hcv =>
+          (0L until mask.getRowCount)
+            .find(i => !hcv.isNull(i) && hcv.getBoolean(i))
+            .get
+        }
+      }
+      val offending = withResource(input.getScalarElement(rowId.toInt))(_.getLong)
       try {
         Math.multiplyExact(offending, multiplier)
       } catch {

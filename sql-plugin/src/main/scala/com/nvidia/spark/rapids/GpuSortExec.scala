@@ -96,7 +96,11 @@ case class GpuSortExec(
 
   override def output: Seq[Attribute] = child.output
 
-  override def outputOrdering: Seq[SortOrder] = cpuSortOrder
+  // SortEachBatch only orders rows within each batch, not across batches in a partition.
+  override def outputOrdering: Seq[SortOrder] = sortType match {
+    case SortEachBatch => Nil
+    case _ => cpuSortOrder
+  }
 
   // sort performed is local within a given partition so will retain
   // child operator's partitioning

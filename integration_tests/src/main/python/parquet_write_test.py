@@ -1164,3 +1164,30 @@ def test_parquet_write_partitioned_pre_sorted_non_default_order(
         lambda spark, path: spark.read.parquet(path),
         data_path,
         conf=conf)
+
+
+@ignore_order
+@pytest.mark.parametrize('max_concurrent_writers', [0, 1, 100])
+def test_parquet_write_partitioned_hash_optimize_sort(spark_tmp_path, max_concurrent_writers):
+    # SortEachBatch (inserted by hashOptimizeSort) only sorts within each batch, not across
+    # batches. It must not advertise partition-wide outputOrdering or single-writer partitioned
+    # writes will fail with FileAlreadyExistsException across batches.
+    data_path = spark_tmp_path + '/PARQUET_HASH_OPT_SORT_PART_WRITE'
+    conf = {
+        'spark.sql.adaptive.enabled': 'false',
+        'spark.cudf.sql.hashOptimizeSort.enabled': 'true',
+        'spark.cudf.sql.batchSizeBytes': '32768',
+        'spark.sql.maxConcurrentOutputFileWriters': str(max_concurrent_writers),
+    }
+
+    def do_write(spark, path):
+        a = spark.range(0, 100000, 1, 1).selectExpr(
+            'CAST(id % 2 AS INT) AS k', 'CAST(id % 2 AS INT) AS k_val', 'id')
+        b = spark.range(2).selectExpr('CAST(id AS INT) AS k')
+        a.join(f.broadcast(b), 'k').write.mode('overwrite').partitionBy('k').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write,
+        lambda spark, path: spark.read.parquet(path),
+        data_path,
+        conf=conf)

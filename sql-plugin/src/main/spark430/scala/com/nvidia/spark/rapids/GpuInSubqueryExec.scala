@@ -53,6 +53,10 @@ case class GpuInSubqueryExec(
   @transient private lazy val inSet = GpuInSet(child, result)
   private val legacyNullInEmptyBehavior: Boolean = SQLConf.get.legacyNullInEmptyBehavior
 
+  // Prevent tiered projection from pulling out subexpressions of `child` before the empty-result
+  // short-circuit in `columnarEval` runs.
+  override def disableTieredProjectCombine: Boolean = !legacyNullInEmptyBehavior
+
   // The existing InSubqueryShims type rule admits scalar IN only. A nullable RHS can
   // produce UNKNOWN even when the probe is non-nullable (SPARK-58481).
   override def nullable: Boolean = child.nullable ||

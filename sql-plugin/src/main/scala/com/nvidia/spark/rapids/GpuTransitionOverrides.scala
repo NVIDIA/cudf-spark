@@ -633,6 +633,7 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
           val gpuSortOrder = getOptimizedSortOrder(plan)
           GpuSortExec(gpuSortOrder, false, plan, SortEachBatch)(gpuSortOrder)
         case _: GpuHashJoin | _: GpuHashAggregateExec => plan
+        case s: GpuSortExec if s.sortType == SortEachBatch => s
         case p =>
           if (p.outputOrdering.isEmpty) {
             plan.withNewChildren(plan.children.map(c => insertHashOptimizeSorts(c, hasWriteParent)))
