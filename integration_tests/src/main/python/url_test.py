@@ -192,10 +192,15 @@ def test_parse_url_valid_edge_cases(conf):
 
 
 @pytest.mark.parametrize('url', ['http://h/p?q="1"', 'http://[::1]:x/p', 'http://[::G]/p', 'http://'])
-def test_parse_url_invalid_edge_cases_ansi(url):
+@pytest.mark.parametrize(
+    'expr',
+    ["parse_url(u, 'HOST')", "parse_url(u, 'QUERY', 'q')", "parse_url(u, 'QUERY', k)"],
+    ids=['2arg_host', '3arg_literal_key', '3arg_column_key'])
+def test_parse_url_invalid_edge_cases_ansi(url, expr):
     assert_gpu_and_cpu_error(
-        lambda spark: spark.createDataFrame([(url,)], "u string")
-            .selectExpr("parse_url(u, 'HOST')").collect(),
+        lambda spark: spark.createDataFrame(
+            spark.sparkContext.parallelize([("https://example.com/ok", "q"), (url, "q")], 1),
+            "u string, k string").selectExpr(expr).collect(),
         conf=ansi_enabled_conf,
         error_message=f" {url}")
 
