@@ -17,7 +17,7 @@ MAX_BLOB_BYTES = 1024 * 1024
 TRUSTED_BUILD_DIR = Path(__file__).resolve().parents[3] / "build"
 
 UT_RULE_REQUIRED_KEYS = frozenset({"full_only_suites", "shim_dependencies", "versioned_path_prefixes"})
-UT_RULE_OPTIONAL_KEYS = frozenset({"scala_suite_mixins"})
+UT_RULE_OPTIONAL_KEYS = frozenset({"scala_suite_mixins", "shared_suite_roots"})
 IT_SPECIAL_PHASE_KEYS = frozenset({"files", "prefixes", "markers", "phase_only_markers", "excluded_shell_refs"})
 
 IDENT_RE = re.compile(r"[A-Za-z_]\w*", re.ASCII)
@@ -171,6 +171,14 @@ def validate_ut_rules(ut_rules):
                 or not all(PREFIX_SEG_RE.fullmatch(seg) for seg in prefix.rstrip("/").split("/"))):
             raise ValueError(f"Invalid ut_rules.versioned_path_prefixes entry: {prefix!r}")
 
+    # These Maven roots are compiled on every standalone shim. Never let versioned
+    # sources bypass base/merge Shimpler resolution.
+    shared = ut_rules.get("shared_suite_roots", [])
+    if not isinstance(shared, list) or not all(
+            isinstance(root, str) and re.fullmatch(r"tests/src/test/(?!spark\d|scala-)[\w-]+/scala/", root, re.ASCII)
+            for root in shared):
+        raise ValueError("ut_rules.shared_suite_roots must list unversioned Scala source directories")
+
     mixins = ut_rules.get("scala_suite_mixins", [])
     if not isinstance(mixins, list) or not all(isinstance(m, str) and IDENT_RE.fullmatch(m) for m in mixins):
         raise ValueError("ut_rules.scala_suite_mixins must be a list of Scala trait names")
@@ -179,6 +187,7 @@ def validate_ut_rules(ut_rules):
         "full_only_suites": list(suites),
         "shim_dependencies": normalized_deps,
         "versioned_path_prefixes": list(prefixes),
+        "shared_suite_roots": list(shared),
         "scala_suite_mixins": list(mixins),
     }
 

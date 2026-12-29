@@ -1368,8 +1368,8 @@ def test_parquet_read_nano_as_longs_not_configured(std_input_path):
         error_message="Illegal Parquet type: INT64 (TIMESTAMP(NANOS,true))")
 
 @pytest.mark.skipif(is_before_spark_320(), reason='Spark 3.1.x supports reading timestamps in nanos')
-@pytest.mark.skipif(spark_version() >= '3.2.0' and spark_version() < '3.2.4', reason='New config added in 3.2.4')
-@pytest.mark.skipif(spark_version() >= '3.3.0' and spark_version() < '3.3.2', reason='New config added in 3.3.2')
+@pytest.mark.skipif((3, 2, 0) <= spark_version_tuple() < (3, 2, 4), reason='New config added in 3.2.4')
+@pytest.mark.skipif((3, 3, 0) <= spark_version_tuple() < (3, 3, 2), reason='New config added in 3.3.2')
 @pytest.mark.skipif(is_databricks_runtime() and spark_version() == '3.3.2', reason='Config not in DB 12.2')
 @allow_non_gpu('FileSourceScanExec, ColumnarToRowExec')
 def test_parquet_read_nano_as_longs_true(std_input_path):
