@@ -971,23 +971,37 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
 }
 
 object GpuCoalesceBatches {
-  private def rowsOnlyBatches(rows: Long, canSplit: Boolean): Iterator[ColumnarBatch] = {
-    if (rows <= Int.MaxValue) {
-      Iterator.single(new ColumnarBatch(Array.empty, rows.toInt))
-    } else {
-      require(canSplit, s"Cannot concatenate $rows rows into one batch")
-      new Iterator[ColumnarBatch] {
-        private var remaining = rows
-        override def hasNext: Boolean = remaining > 0
-        override def next(): ColumnarBatch = {
-          if (!hasNext) {
-            throw new NoSuchElementException()
-          }
-          val batchRows = math.min(remaining, Int.MaxValue.toLong).toInt
-          remaining -= batchRows
-          new ColumnarBatch(Array.empty, batchRows)
+  private def rowsOnlyBatches(
+      iter: Iterator[ColumnarBatch],
+      canSplit: Boolean): Iterator[ColumnarBatch] = new Iterator[ColumnarBatch] {
+    private var pendingRows = 0L
+    private var emitted = false
+
+    private def fill(): Unit = {
+      while ((!canSplit || pendingRows < Int.MaxValue) && iter.hasNext) {
+        pendingRows += withResource(iter.next())(_.numRows().toLong)
+        if (!canSplit && pendingRows > Int.MaxValue) {
+          throw new IllegalStateException("A single batch is required for this " +
+            s"operation, but cuDF only supports ${Int.MaxValue} rows. " +
+            s"At least $pendingRows are in this partition. Please try increasing " +
+            "your partition count.")
         }
       }
+    }
+
+    override def hasNext: Boolean = {
+      fill()
+      pendingRows > 0 || !emitted
+    }
+
+    override def next(): ColumnarBatch = {
+      if (!hasNext) {
+        throw new NoSuchElementException()
+      }
+      val batchRows = math.min(pendingRows, Int.MaxValue.toLong).toInt
+      pendingRows -= batchRows
+      emitted = true
+      new ColumnarBatch(Array.empty, batchRows)
     }
   }
 
@@ -999,12 +1013,8 @@ object GpuCoalesceBatches {
     val batches = plan.child.executeColumnar()
     if (outputSchema.isEmpty) {
       val canSplit = plan.goal.isInstanceOf[SplittableGoal]
-      GpuRddUtils.mapPartitionsNoClean(batches, (_, _, iter: Iterator[ColumnarBatch]) => {
-        val rows = iter.foldLeft(0L) { (total, cb) =>
-          Math.addExact(total, withResource(cb)(_.numRows().toLong))
-        }
-        rowsOnlyBatches(rows, canSplit)
-      })
+      GpuRddUtils.mapPartitionsNoClean(batches, (_, _, iter: Iterator[ColumnarBatch]) =>
+        rowsOnlyBatches(iter, canSplit))
     } else {
       val numInputRows = plan.gpuLongMetric(GpuMetric.NUM_INPUT_ROWS)
       val numInputBatches = plan.gpuLongMetric(GpuMetric.NUM_INPUT_BATCHES)

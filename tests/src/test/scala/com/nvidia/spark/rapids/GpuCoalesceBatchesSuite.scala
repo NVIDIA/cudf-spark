@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
 
@@ -56,34 +57,60 @@ import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch}
 class GpuCoalesceBatchesSuite extends SparkQueryCompareTestSuite {
   val rapidsConf = new RapidsConf(Map.empty[String, String])
 
-  private case class RowsOnlyExec(counts: Seq[Int]) extends LeafExecNode {
+  private case class RowsOnlyExec(
+      counts: Seq[Int],
+      pulled: AtomicInteger = new AtomicInteger(0)) extends LeafExecNode {
     override def output: Seq[Attribute] = Nil
     override def supportsColumnar: Boolean = true
     override protected def doExecute(): RDD[InternalRow] =
       throw new UnsupportedOperationException("Columnar only")
-    override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
-      sparkContext.parallelize(counts, 1).map(n => new ColumnarBatch(Array.empty, n))
+    override protected def doExecuteColumnar(): RDD[ColumnarBatch] = {
+      val counter = pulled
+      sparkContext.parallelize(counts, 1).map { n =>
+        counter.incrementAndGet()
+        new ColumnarBatch(Array.empty, n)
+      }
+    }
   }
 
   test("rows-only coalescing respects the batch row limit") {
     withGpuSparkSession { _ =>
-      def coalesce(goal: CoalesceGoal, counts: Int*): List[Int] = {
-        val rdd = GpuCoalesceBatches(RowsOnlyExec(counts), goal).executeColumnar()
+      def compute(goal: CoalesceGoal, counts: Int*): (Iterator[ColumnarBatch], AtomicInteger) = {
+        val pulled = new AtomicInteger(0)
+        val rdd = GpuCoalesceBatches(RowsOnlyExec(counts, pulled), goal).executeColumnar()
         val context = new MockTaskContext(taskAttemptId = 1, partitionId = 0)
-        rdd.compute(rdd.partitions.head, context).map(cb => withResource(cb)(_.numRows())).toList
+        (rdd.compute(rdd.partitions.head, context), pulled)
+      }
+      def coalesce(goal: CoalesceGoal, counts: Int*): List[Int] = {
+        val (iter, _) = compute(goal, counts: _*)
+        iter.map(cb => withResource(cb)(_.numRows())).toList
       }
       val max = Int.MaxValue
       val target = TargetSize(1024)
       assert(coalesce(target) == List(0))
+      assert(coalesce(target, 0, 0) == List(0))
       assert(coalesce(target, 4, 0, 7) == List(11))
+      assert(coalesce(target, max, 0) == List(max))
       assert(coalesce(RequireSingleBatch, max - 1, 1) == List(max))
       assert(coalesce(target, max, max, 8) == List(max, max, 8))
+
+      val (streamIter, streamPulled) = compute(target, max, max, 8)
+      assert(streamPulled.get() == 0)
+      assert(withResource(streamIter.next())(_.numRows()) == max)
+      assert(streamPulled.get() == 1)
+      assert(streamIter.map(cb => withResource(cb)(_.numRows())).toList == List(max, 8))
+      assert(streamPulled.get() == 3)
+
       Seq(RequireSingleBatch, RequireSingleBatchWithFilter(GpuLiteral(true)),
         BatchedByKey(Nil)(Nil)).foreach { nonSplittable =>
-        val error = intercept[IllegalArgumentException] {
-          coalesce(nonSplittable, max, 1)
+        val (iter, pulled) = compute(nonSplittable, max, 1, 100)
+        assert(pulled.get() == 0)
+        val error = intercept[IllegalStateException] {
+          iter.hasNext
         }
-        assert(error.getMessage.contains("Cannot concatenate"))
+        assert(pulled.get() == 2)
+        assert(error.getMessage.contains("A single batch is required"))
+        assert(error.getMessage.contains("increasing your partition count"))
       }
     }
   }
