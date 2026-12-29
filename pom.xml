@@ -68,6 +68,7 @@
         <module>integration_tests</module>
         <module>shuffle-plugin</module>
         <module>iceberg-common</module>
+        <module>gpu-shuffle</module>
         <module>sql-plugin-api</module>
         <module>sql-plugin-format</module>
         <module>sql-plugin-fileio</module>
