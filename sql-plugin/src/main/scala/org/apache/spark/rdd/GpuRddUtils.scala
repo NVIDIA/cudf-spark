@@ -47,16 +47,23 @@ object GpuRddUtils {
       opTime: GpuMetric,
       descendantTimes: Seq[GpuMetric]): RDD[T] = {
     def wrap() = new GpuOpTimeTrackingRDD(input, opTime, descendantTimes)
-    def canLabel(sc: SparkContext): Boolean =
-      sc.getLocalProperty(CallSite.SHORT_FORM) == null &&
+    def canLabel(sc: SparkContext): Boolean = {
+      val activeScope = sc.getLocalProperty(SparkContext.RDD_SCOPE_KEY)
+      activeScope != null &&
+        sc.getLocalProperty(CallSite.SHORT_FORM) == null &&
         sc.getLocalProperty(CallSite.LONG_FORM) == null &&
         !sc.conf.get(EVENT_LOG_CALLSITE_LONG_FORM) &&
-        input.scope.exists(_.toJson == sc.getLocalProperty(SparkContext.RDD_SCOPE_KEY))
+        input.scope.exists(_.toJson == activeScope)
+    }
 
     // Spark calls input.context in the RDD constructor. A subclass could run arbitrary code.
-    if (input.getClass == classOf[MapPartitionsRDD[_, _]] &&
-        input.creationSite != null && canLabel(input.sparkContext)) {
-      val sc = input.sparkContext
+    val sc =
+      if (input.getClass == classOf[MapPartitionsRDD[_, _]] && input.creationSite != null) {
+        input.sparkContext
+      } else {
+        null
+      }
+    if (sc != null && canLabel(sc)) {
       val site = input.creationSite
       try {
         sc.setCallSite(CallSite(s"Timing for ${site.shortForm}",
