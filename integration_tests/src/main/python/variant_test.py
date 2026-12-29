@@ -1552,6 +1552,8 @@ def test_variant_null_checks_run_on_gpu(spark_tmp_path, query):
 @incompat
 @ignore_order(local=True)
 @allow_non_gpu('BroadcastHashJoinExec', 'BroadcastExchangeExec', 'ColumnarToRowExec')
+# Databricks broadcasts from the executors, with a shuffle exchange instead of a broadcast exchange.
+@allow_non_gpu_conditional(is_databricks_runtime(), 'ShuffleExchangeExec')
 @pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
 def test_variant_null_checks_on_outer_join_nulls(spark_tmp_path):
     # Joins do not support Variant on the GPU, so the join runs on the CPU. The null checks above
