@@ -24,12 +24,14 @@ import com.nvidia.spark.rapids.{GpuBuildLeft, GpuBuildRight, RapidsConf}
 import com.nvidia.spark.rapids.shims.BroadcastExchangeShims
 
 import org.apache.spark.{SparkEnv, SparkException}
+import org.apache.spark.sql.catalyst.expressions.BindReferences
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{ExecSubqueryExpression, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.{BroadcastQueryStageExec, QueryStageExec}
+import org.apache.spark.sql.execution.{ExecSubqueryExpression, ReusedSubqueryExec, ScalarSubquery, SparkPlan, SubqueryAdaptiveBroadcastExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ReusedExchangeExec}
+import org.apache.spark.sql.execution.joins.{HashedRelationBroadcastMode, HashJoin}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuShuffleEnv
+import org.apache.spark.sql.rapids.{GpuScalarSubquery, GpuShuffleEnv}
 import org.apache.spark.sql.rapids.shims.SparkSessionUtils
 
 /** Shared planning checks; each planning phase analyzes its current consumer graph. */
@@ -74,51 +76,112 @@ private[execution] object DriverlessBroadcastEligibility {
     // The custom RDD does not execute the base join's empty/all-null NAAJ handling.
     if (join.isNullAwareAntiJoin) Some("null-aware anti join") else None,
     if (join.isSkewJoin) Some("skew-optimized broadcast join") else None,
-    if (join.exists(_.expressions.exists(_.exists(_.isInstanceOf[ExecSubqueryExpression])))) {
+    if (hasUnsupportedSubquery(join)) {
       Some("join contains a subquery")
     } else None
   ).flatten
 
-  /** Broadcast consumers other than eligible GPU joins require a real payload, not a token. */
+  private[execution] def hasUnsupportedSubquery(plan: SparkPlan): Boolean = {
+    // Each scalar's owning operator waits for its result before executing. Other subqueries
+    // (including DPP) can consume a broadcast payload, which a shuffle token cannot supply.
+    plan.exists { node =>
+      node.expressions.exists { expression =>
+        expression.exists {
+          case _: GpuScalarSubquery | _: ScalarSubquery => false
+          case _: ExecSubqueryExpression => true
+          case _ => false
+        }
+      }
+    }
+  }
+
+  /**
+   * Broadcast consumers other than eligible GPU joins require a real payload, not a token.
+   * Without exchange reuse, Spark gives each broadcast exchange a single consumer.
+   */
   private[execution] def sharedBuilds(plan: SparkPlan): Seq[SparkPlan] = {
     val blocked = ArrayBuffer.empty[SparkPlan]
     val normal = Collections.newSetFromMap(
       new IdentityHashMap[SparkPlan, JBoolean]())
-    val subqueries = Collections.newSetFromMap(
-      new IdentityHashMap[SparkPlan, JBoolean]())
     val builds = Collections.newSetFromMap(
       new IdentityHashMap[SparkPlan, JBoolean]())
+    val nestedNodes = Collections.newSetFromMap(
+      new IdentityHashMap[SparkPlan, JBoolean]())
+
+    // A nested adaptive plan resolved its own consumers, including DPP, into eligibility tags
+    // during its AQE preparation. Its staged exchanges already have fixed stage-cache entries.
+    def nested(node: SparkPlan): Unit = {
+      if (nestedNodes.add(node)) {
+        node match {
+          case exchange: BroadcastExchangeExec =>
+            if (!exchange.getTagValue(DriverlessBroadcastStage.eligible).contains(true)) {
+              blocked += exchange.canonicalized
+            }
+            nested(exchange.child)
+          case adaptive: AdaptiveSparkPlanExec => nested(adaptive.executedPlan)
+          case reused: ReusedSubqueryExec => nested(reused.child)
+          case _: QueryStageExec | _: ReusedExchangeExec =>
+          case _ => node.children.foreach(nested)
+        }
+        node.expressions.foreach(_.foreach {
+          case subquery: ExecSubqueryExpression => nested(subquery.plan)
+          case _ =>
+        })
+      }
+    }
+
     def canonical(build: SparkPlan): Unit = build match {
       case exchange: GpuBroadcastExchangeExec => blocked += exchange.cpuCanonical.canonicalized
-      case exchange: BroadcastExchangeExec =>
+      case exchange: BroadcastExchangeExec
+          if !exchange.getTagValue(DriverlessBroadcastStage.eligible).contains(true) =>
         blocked += exchange.canonicalized
       case stage: BroadcastQueryStageExec => canonical(stage.plan)
       case reused: ReusedExchangeExec => canonical(reused.child)
       case _ =>
     }
-    def visit(node: SparkPlan, inSubquery: Boolean, gpuBuild: Boolean = false): Unit = {
-      val seen = if (inSubquery) subqueries else if (gpuBuild) builds else normal
+
+    def visit(node: SparkPlan, gpuBuild: Boolean = false): Unit = {
+      val seen = if (gpuBuild) builds else normal
       if (seen.add(node)) {
-        if (inSubquery || !gpuBuild) canonical(node)
+        if (!gpuBuild) canonical(node)
         node match {
           case join: GpuBroadcastHashJoinExec if joinRejections(join).isEmpty =>
             val (build, stream) = join.buildSide match {
               case GpuBuildLeft => (join.left, join.right)
               case GpuBuildRight => (join.right, join.left)
             }
-            visit(build, inSubquery, gpuBuild = true)
-            visit(stream, inSubquery)
-          case stage: QueryStageExec => visit(stage.plan, inSubquery, gpuBuild)
-          case reused: ReusedExchangeExec => visit(reused.child, inSubquery, gpuBuild)
-          case _ => node.children.foreach(visit(_, inSubquery))
+            visit(build, gpuBuild = true)
+            visit(stream)
+          case stage: QueryStageExec => visit(stage.plan, gpuBuild)
+          case reused: ReusedExchangeExec => visit(reused.child, gpuBuild)
+          // These wrappers are leaves to ordinary plan traversal. Their broadcasts may be
+          // reused by this query through the shared AQE stage cache.
+          case reused: ReusedSubqueryExec => visit(reused.child)
+          case adaptive: AdaptiveSparkPlanExec => nested(adaptive)
+          case dpp: SubqueryAdaptiveBroadcastExec =>
+            // Spark reuses a broadcast for this DPP only through a matching join in this plan.
+            dpp.child match {
+              case adaptive: AdaptiveSparkPlanExec if dpp.buildKeys.nonEmpty =>
+                val buildPlan = adaptive.executedPlan
+                val keys = BindReferences.bindReferences(
+                  HashJoin.rewriteKeyExpr(dpp.buildKeys), buildPlan.output)
+                blocked += BroadcastExchangeExec(
+                  HashedRelationBroadcastMode(keys), buildPlan).canonicalized
+              case _ =>
+            }
+            visit(dpp.child)
+          case _ => node.children.foreach(visit(_))
         }
         node.expressions.foreach(_.foreach {
-          case subquery: ExecSubqueryExpression => visit(subquery.plan, inSubquery = true)
+          case subquery: ExecSubqueryExpression => visit(subquery.plan)
           case _ =>
         })
       }
     }
-    visit(plan, inSubquery = false)
+
+    if (plan.conf.exchangeReuseEnabled) {
+      visit(plan)
+    }
     blocked.toSeq
   }
 
@@ -152,9 +215,13 @@ private[execution] object DriverlessBroadcastEligibility {
     }
   }
 
-  def analyze(plan: SparkPlan, conf: RapidsConf): Analysis =
-    new Analysis(planRejections(plan, conf), sharedBuilds(plan))
+  def analyze(plan: SparkPlan, conf: RapidsConf): Analysis = {
+    val reasons = planRejections(plan, conf)
+    new Analysis(reasons, if (reasons.isEmpty) sharedBuilds(plan) else Seq.empty)
+  }
 
-  def analyze(plan: SparkPlan, conf: SQLConf): Analysis =
-    new Analysis(planRejections(plan, conf), sharedBuilds(plan))
+  def analyze(plan: SparkPlan, conf: SQLConf): Analysis = {
+    val reasons = planRejections(plan, conf)
+    new Analysis(reasons, if (reasons.isEmpty) sharedBuilds(plan) else Seq.empty)
+  }
 }

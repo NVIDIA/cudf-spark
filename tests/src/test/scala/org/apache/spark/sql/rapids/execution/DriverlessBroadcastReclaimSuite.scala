@@ -83,7 +83,7 @@ class DriverlessBroadcastReclaimSuite extends AnyFunSuite with BeforeAndAfterEac
       .set("spark.sql.classic.shuffleDependency.fileCleanup.enabled", "false")
       .set(RowBasedShuffleChecksumConf.ChecksumEnabledKey, "false")
       .set(RowBasedShuffleChecksumConf.ChecksumMismatchFullRetryKey, "false")
-      .set("spark.rapids.shuffle.ucx.cleanupOnQueryEnd.enabled", gateOn.toString)
+      .set("spark.rapids.memory.cleanup.queryEnd", if (gateOn) "shuffle" else "")
       .set("spark.rapids.sql.driverlessBroadcast.enabled", "true")
       .set("spark.rapids.sql.join.hashTable.reuse", "false")
     spark = SparkSession.builder().config(conf).getOrCreate()
@@ -167,7 +167,7 @@ class DriverlessBroadcastReclaimSuite extends AnyFunSuite with BeforeAndAfterEac
   private def rows(df: DataFrame): Seq[String] = df.collect().map(_.toString).sorted.toSeq
 
   test("with the reclaim gate off, a second collect reuses the cached build, and an ABSENT " +
-      "reclaim that detaches the build logs its line at INFO") {
+      "reclaim logs the build it detaches, at DEBUG only") {
     val listener = start(gateOn = false)
     val df = query()
     val first = rows(df)
@@ -185,15 +185,21 @@ class DriverlessBroadcastReclaimSuite extends AnyFunSuite with BeforeAndAfterEac
     val reclaimer = new UcxCatalogReclaimer(send = result => sent += result)
     val reply =
       RapidsShuffleReclaimResponseMsg(Array(ShuffleReclaimRequest(buildId, Long.MaxValue)))
-    val lines = LogCaptureUtils.captureLogsFrom(
-        Seq(classOf[RapidsShuffleInternalManagerBase].getName), "INFO") {
-      // the second reclaim detaches nothing, so its line stays at DEBUG
-      (1 to 2).foreach(_ => reclaimer.poll(SparkEnv.get.executorId, _ => reply, () => false))
+    val reclaimLogger = Seq(classOf[RapidsShuffleInternalManagerBase].getName)
+    var lines = Array.empty[String]
+    // a capture at INFO drops DEBUG lines, and one at DEBUG keeps INFO lines too
+    val infoLines = LogCaptureUtils.captureLogsFrom(reclaimLogger, "INFO") {
+      lines = LogCaptureUtils.captureLogsFrom(reclaimLogger) {
+        (1 to 2).foreach(_ => reclaimer.poll(SparkEnv.get.executorId, _ => reply, () => false))
+      }.filter(_.startsWith(s"Reclaimed shuffle $buildId "))
     }.filter(_.startsWith(s"Reclaimed shuffle $buildId "))
+    assert(infoLines.isEmpty, s"a reclaim logged at INFO: ${infoLines.toSeq}")
     assertResult(Seq(ABSENT, ABSENT))(sent.map(_.outcome))
-    assertResult(1, lines.toSeq)(lines.length)
+    assertResult(2, lines.toSeq)(lines.length)
     assert(lines.head.contains("ABSENT") && lines.head.contains(" 1 cached broadcast builds"),
       lines.head)
+    // the second reclaim finds the build gone
+    assert(lines(1).contains(" 0 cached broadcast builds"), lines(1))
     assertResult(0, "builds cached after the reclaim")(cachedBuilds)
     drain()
     assertResult(Seq.empty, "failed tasks")(listener.failedTasks)
@@ -243,7 +249,7 @@ class DriverlessBroadcastReclaimSuite extends AnyFunSuite with BeforeAndAfterEac
         "no task of the second collect reached the UDF")
       assertResult(2, "builds cached before the reclaim")(cachedBuilds)
       val lines = LogCaptureUtils.captureLogsFrom(
-          Seq(classOf[RapidsShuffleInternalManagerBase].getName), "INFO") {
+          Seq(classOf[RapidsShuffleInternalManagerBase].getName)) {
         ShuffleCleanupManagerTestUtils.releaseReclaimPolls()
         held = false
         awaitAnswered(buildId)
