@@ -15,15 +15,14 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["500"],"carryForward":"all"}
+{"spark":["500"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids.shims
 
 import org.apache.spark.sql.catalyst.trees.SQLQueryContext
-import org.apache.spark.sql.errors.{DataTypeErrors, QueryExecutionErrors}
-import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, StringType}
-import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.sql.errors.DataTypeErrors
+import org.apache.spark.sql.types.{Decimal, DecimalType}
 
 object RapidsErrorUtils extends RapidsErrorUtils340PlusBase
   with SequenceSizeExceededLimitErrorBuilder with ArrayInvalidArgumentErrorUtils {
@@ -34,11 +33,5 @@ object RapidsErrorUtils extends RapidsErrorUtils340PlusBase
       context: SQLQueryContext = null): ArithmeticException = {
     DataTypeErrors.cannotChangeDecimalPrecisionError(
       value, toType.precision, toType.scale, context)
-  }
-
-  override def invalidInputSyntaxForBooleanError(
-      s: UTF8String,
-      errorContext: SQLQueryContext): RuntimeException = {
-    QueryExecutionErrors.invalidInputSyntaxForCastError(s, StringType, BooleanType, errorContext)
   }
 }

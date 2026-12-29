@@ -25,7 +25,6 @@ package org.apache.spark.sql.rapids.shims
 import org.apache.spark.sql.catalyst.trees.SQLQueryContext
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types.{Decimal, DecimalType}
-import org.apache.spark.unsafe.types.UTF8String
 
 trait RapidsErrorUtils340To420Base extends RapidsErrorUtils340PlusBase {
 
@@ -35,11 +34,5 @@ trait RapidsErrorUtils340To420Base extends RapidsErrorUtils340PlusBase {
       context: SQLQueryContext = null): ArithmeticException = {
     QueryExecutionErrors.cannotChangeDecimalPrecisionError(
       value, toType.precision, toType.scale, context)
-  }
-
-  override def invalidInputSyntaxForBooleanError(
-      s: UTF8String,
-      errorContext: SQLQueryContext): RuntimeException = {
-    QueryExecutionErrors.invalidInputSyntaxForBooleanError(s, errorContext)
   }
 }

@@ -361,7 +361,7 @@ class SourceResolverTest(unittest.TestCase):
         targets = set(root_graph) | set(graph)
         cases = {
             'sql-plugin': (
-                'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala',
+                'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsCastErrorUtilsShims.scala',
                 'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsQueryErrorUtils.scala',
                 'src/main/scala/org/apache/spark/sql/execution/datasources/'
                 'parquet/rapids/shims/ShimVectorizedColumnReader.scala',
