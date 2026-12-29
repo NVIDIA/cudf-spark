@@ -561,15 +561,14 @@ case class GpuMergeIntoCommand(
       buildDeletionVectors: Boolean
   ): Seq[AddFile] = recordMergeOperation(sqlMetricName = "scanTimeMs") {
 
-    // Prune non-matching files if we don't need to collect them for NOT MATCHED BY SOURCE clauses.
-    val dataSkippedFiles =
-      if (notMatchedBySourceClauses.isEmpty) {
-        val targetOnlyPredicates =
-          splitConjunctivePredicates(condition).filter(_.references.subsetOf(target.outputSet))
-        deltaTxn.filterFiles(targetOnlyPredicates, keepNumRecords = true)
-      } else {
-        deltaTxn.filterFiles(Seq(Literal.TrueLiteral), keepNumRecords = true)
-      }
+    // Prune the files whose rows can neither match a source row nor take a NOT MATCHED BY SOURCE
+    // action.
+    val targetOnlyPredicates =
+      splitConjunctivePredicates(condition).filter(_.references.subsetOf(target.outputSet))
+    val dataSkippedFiles = deltaTxn.filterFiles(
+      dataSkippingFilters(
+        targetOnlyPredicates, matchedClauses, notMatchedClauses, notMatchedBySourceClauses),
+      keepNumRecords = true)
 
     // UDF to increment metrics
     val incrSourceRowCountCol = makeMetricUpdateUDF("numSourceRows")
@@ -1877,6 +1876,36 @@ object GpuMergeIntoCommand {
           .join(targetDF, DFUDFShims.exprToColumn(condition), "right_outer")
           .filter(if (keepPairs) isMatchedPair || takesAction else !isMatchedPair && takesAction)
       (joined, isMatchedPair)
+    }
+  }
+
+  /**
+   * The filters by which a MERGE skips target files before joining them with the source, as
+   * delta-io/delta#4236 does. `targetOnlyPredicates` are the conjuncts of the merge condition that
+   * reference only the target. A file must be read only if one of its rows satisfies them, so that
+   * it can match a source row, or satisfies the condition of a WHEN NOT MATCHED BY SOURCE clause,
+   * which references only the target. With WHEN NOT MATCHED clauses, a matched row is read even
+   * when no WHEN MATCHED clause changes it, so that the write does not insert its source row.
+   * Without WHEN MATCHED and WHEN NOT MATCHED clauses a matched target row is not changed and its
+   * source row is not inserted, so then only the latter counts.
+   */
+  private[rapids] def dataSkippingFilters(
+      targetOnlyPredicates: Seq[Expression],
+      matchedClauses: Seq[DeltaMergeIntoMatchedClause],
+      notMatchedClauses: Seq[DeltaMergeIntoNotMatchedClause],
+      notMatchedBySourceClauses: Seq[DeltaMergeIntoNotMatchedBySourceClause]): Seq[Expression] = {
+    if (notMatchedBySourceClauses.isEmpty) {
+      targetOnlyPredicates
+    } else {
+      val notMatchedBySourcePredicate = clauseDisjunction(notMatchedBySourceClauses)
+      if (matchedClauses.isEmpty && notMatchedClauses.isEmpty) {
+        Seq(notMatchedBySourcePredicate)
+      } else {
+        val matchPredicate = targetOnlyPredicates
+            .reduceOption[Expression]((a, b) => And(a, b))
+            .getOrElse(Literal.TrueLiteral)
+        Seq(Or(matchPredicate, notMatchedBySourcePredicate))
+      }
     }
   }
 

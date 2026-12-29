@@ -511,6 +511,41 @@ def test_delta_low_shuffle_merge_not_matched_by_source(
 @delta_lake
 @ignore_order
 @pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
+                    reason="DBR 17.3/18.3 low-shuffle NOT MATCHED BY SOURCE support")
+@pytest.mark.parametrize("merge_condition,clauses,files_after_skipping", [
+    ("t.id = s.id", "WHEN NOT MATCHED BY SOURCE AND t.grp = 2 AND t.id < 2010 THEN DELETE", 1),
+    ("t.id = s.id AND t.grp = 0",
+     "WHEN MATCHED THEN UPDATE SET t.v = s.v "
+     "WHEN NOT MATCHED THEN INSERT (id, grp, is_current, v, note) "
+     "VALUES (s.id, s.grp, true, s.v, NULL) "
+     "WHEN NOT MATCHED BY SOURCE AND t.grp = 2 AND t.id < 2010 "
+     "THEN UPDATE SET t.is_current = false", 2)],
+    ids=["not_matched_by_source_only", "target_only_condition"])
+def test_delta_low_shuffle_merge_not_matched_by_source_skips_files(
+        spark_tmp_path, spark_tmp_table_factory, merge_condition, clauses, files_after_skipping):
+    """File statistics skip the files whose rows can neither match a source row nor take a NOT
+    MATCHED BY SOURCE action. Each group of grouped_merge_target is in a file of its own, so
+    only the files of groups 2 and, with the target-only condition, 0 remain."""
+    def assert_func(do_merge, data_path, conf, expect_write=True):
+        _assert_collect_with_counters(
+            do_merge, data_path, conf, expect_write,
+            expected_command_metrics={"numTargetFilesAfterSkipping": files_after_skipping})
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=False, enable_deletion_vectors=False,
+        src_table_func=lambda spark: grouped_merge_source(
+            spark, [(100, 10, 1), (3000, 5, 1), (9000, 5, 1)]),
+        dest_table_func=grouped_merge_target,
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON " + merge_condition + " " +
+                  clauses,
+        compare_logs=False, conf=_delta_merge_conf("PERFILE"), assert_func=assert_func)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
                     reason="DBR 17.3/18.3 effective duplicate-match semantics")
 @pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
 @pytest.mark.parametrize("has_effective_match", [True, False], ids=idfn)

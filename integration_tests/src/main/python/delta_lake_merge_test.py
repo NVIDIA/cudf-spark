@@ -1122,6 +1122,51 @@ def test_delta_merge_insert_only_without_second_scan_db173(spark_tmp_path,
         compare_logs=False, conf=conf, assert_func=_assert_merge_capturing_plans([]))
 
 
+# MERGEs into grouped_merge_target where file statistics on grp can skip files: the merge
+# condition, the clauses, the source key ranges, the groups with a changed row, and the number of
+# files left after skipping.
+_SKIPPING_MERGES = {
+    # Without WHEN MATCHED and WHEN NOT MATCHED clauses, only the files of rows that can take a
+    # NOT MATCHED BY SOURCE action are read: groups 2 and 5.
+    "not_matched_by_source_only": (
+        "t.id = s.id",
+        "WHEN NOT MATCHED BY SOURCE AND t.grp = 2 AND t.id < 2010 THEN DELETE "
+        "WHEN NOT MATCHED BY SOURCE AND t.grp = 5 AND t.id < 5010 "
+        "THEN UPDATE SET t.is_current = false",
+        [(100, 10, 1)], [2, 5], 2),
+    # The files whose rows can match (group 0) or take the NOT MATCHED BY SOURCE action (group 2).
+    "target_only_condition": (
+        "t.id = s.id AND t.grp = 0",
+        "WHEN MATCHED THEN UPDATE SET t.v = s.v " + _TOUCHED_FILES_INSERT + _TOUCHED_FILES_EXPIRE,
+        [(100, 10, 1), (3000, 5, 1), (9000, 5, 1)], [0, 2], 2),
+    # Statistics cannot tell which files hold the rows of the NOT MATCHED BY SOURCE condition, so
+    # every file stays.
+    "unskippable_not_matched_by_source": (
+        "t.id = s.id AND t.grp = 0",
+        "WHEN MATCHED THEN UPDATE SET t.v = s.v "
+        "WHEN NOT MATCHED BY SOURCE AND t.id % 1000 < 10 THEN UPDATE SET t.is_current = false",
+        [(100, 10, 1)], list(range(grouped_merge_target_files)), grouped_merge_target_files),
+}
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Row-level touched files require Databricks 17.3+")
+@pytest.mark.parametrize("merge_kind", list(_SKIPPING_MERGES), ids=idfn)
+@pytest.mark.parametrize("persistent_dv", [False, True], ids=idfn)
+def test_delta_merge_skips_files_by_not_matched_by_source_db173(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, persistent_dv):
+    """With WHEN NOT MATCHED BY SOURCE clauses, file statistics skip the files whose rows can
+    neither match a source row nor take a NOT MATCHED BY SOURCE action."""
+    merge_condition, clauses, source_ranges, changed, files_after_skipping = \
+        _SKIPPING_MERGES[merge_kind]
+    _assert_touched_files_merge(
+        spark_tmp_path, spark_tmp_table_factory, merge_condition, clauses, source_ranges,
+        changed, changed, persistent_dv, files_after_skipping=files_after_skipping)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order

@@ -919,15 +919,12 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
   }
 
   private lazy val dataSkippedFiles: Seq[AddFile] = {
-    if (context.cmd.notMatchedBySourceClauses.isEmpty) {
-      // Skip data based on the merge condition when target-only rows cannot be modified.
-      val targetOnlyPredicates = splitConjunctivePredicates(context.cmd.condition)
-        .filter(_.references.subsetOf(context.cmd.target.outputSet))
-      context.deltaTxn.filterFiles(targetOnlyPredicates)
-    } else {
-      // A target-only row can take an NMBS action even when it is outside target predicates in ON.
-      context.deltaTxn.filterFiles(Seq(TrueLiteral))
-    }
+    // Skip the files whose rows can neither match a source row nor take an NMBS action.
+    val targetOnlyPredicates = splitConjunctivePredicates(context.cmd.condition)
+      .filter(_.references.subsetOf(context.cmd.target.outputSet))
+    context.deltaTxn.filterFiles(GpuMergeIntoCommand.dataSkippingFilters(
+      targetOnlyPredicates, context.cmd.matchedClauses, context.cmd.notMatchedClauses,
+      context.cmd.notMatchedBySourceClauses))
   }
 
   private lazy val discoverySourceDF = sourceDF
