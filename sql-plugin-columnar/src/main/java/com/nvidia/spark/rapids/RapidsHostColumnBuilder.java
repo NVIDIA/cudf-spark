@@ -129,7 +129,9 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
    * The size in bytes of an offset entry
    */
   static final int OFFSET_SIZE = DType.INT32.getSizeInBytes();
-  private static final int bitShiftByOffset = (int) (Math.log(OFFSET_SIZE) / Math.log(2));
+  private static final int BIT_SHIFT_BY_OFFSET = (int) (Math.log(OFFSET_SIZE) / Math.log(2));
+  private static final String ROW_COUNT_OVERFLOW_MSG =
+      "Row count cannot go over Integer.MAX_VALUE";
 
   public RapidsHostColumnBuilder(HostColumnVector.DataType dataType, long estimatedRows) {
     this(dataType, estimatedRows, 0L, currentLimits());
@@ -261,14 +263,14 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
         this.growListBuffersAndRows();
         this.growValidBuffer();
         setNullAt(currentIndex++);
-        offsets.setInt(currentIndex << bitShiftByOffset, childBuilders.get(0).getCurrentIndex());
+        offsets.setInt(currentIndex << BIT_SHIFT_BY_OFFSET, childBuilders.get(0).getCurrentIndex());
       };
     } else if (this.type == DType.STRING) {
       this.nullHandler = () -> {
         this.growStringBuffersAndRows(0);
         this.growValidBuffer();
         setNullAt(currentIndex++);
-        offsets.setInt(currentIndex << bitShiftByOffset, currentStringByteIndex);
+        offsets.setInt(currentIndex << BIT_SHIFT_BY_OFFSET, currentStringByteIndex);
       };
     } else if (this.type == DType.STRUCT) {
       this.nullHandler = () -> {
@@ -437,7 +439,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
       throw limitExceeded("The number of elements", rows + numRows,
           limits.maxFixedWidthElements);
     }
-    assert rows + numRows <= Integer.MAX_VALUE : "Row count cannot go over Integer.MAX_VALUE";
+    assert rows + numRows <= Integer.MAX_VALUE : ROW_COUNT_OVERFLOW_MSG;
     rows += numRows;
 
     if (data == null) {
@@ -464,17 +466,17 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
     if (offsets == null || rows + numRows > rowCapacity) {
       checkOffsetRows(numRows);
     }
-    assert rows + numRows + 1 <= Integer.MAX_VALUE : "Row count cannot go over Integer.MAX_VALUE";
+    assert rows + numRows + 1 <= Integer.MAX_VALUE : ROW_COUNT_OVERFLOW_MSG;
     rows += numRows;
 
     if (offsets == null) {
       long initialRows = Math.max(rows, Math.min(estimatedRows, limits.maxOffsetRows));
-      offsets = HostMemoryBuffer.allocate((initialRows + 1) << bitShiftByOffset);
+      offsets = HostMemoryBuffer.allocate((initialRows + 1) << BIT_SHIFT_BY_OFFSET);
       offsets.setInt(0, 0);
       rowCapacity = initialRows;
     } else if (rows > rowCapacity) {
       long newCap = Math.min(Math.max(rows, rowCapacity * 2), limits.maxOffsetRows);
-      offsets = copyBuffer(HostMemoryBuffer.allocate((newCap + 1) << bitShiftByOffset), offsets);
+      offsets = copyBuffer(HostMemoryBuffer.allocate((newCap + 1) << BIT_SHIFT_BY_OFFSET), offsets);
       rowCapacity = newCap;
     }
   }
@@ -509,7 +511,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
             limits.maxStringBytes);
       }
     }
-    assert rows + numRows + 1 <= Integer.MAX_VALUE : "Row count cannot go over Integer.MAX_VALUE";
+    assert rows + numRows + 1 <= Integer.MAX_VALUE : ROW_COUNT_OVERFLOW_MSG;
     rows += numRows;
 
     if (offsets == null) {
@@ -517,7 +519,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
       data = HostMemoryBuffer.allocate(Math.max(1,
           Math.max(numBytes, Math.min(estimatedDataSize, limits.maxStringBytes))));
       long initialRows = Math.max(rows, Math.min(estimatedRows, limits.maxOffsetRows));
-      offsets = HostMemoryBuffer.allocate((initialRows + 1) << bitShiftByOffset);
+      offsets = HostMemoryBuffer.allocate((initialRows + 1) << BIT_SHIFT_BY_OFFSET);
       offsets.setInt(0, 0);
       rowCapacity = initialRows;
       return;
@@ -525,7 +527,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
 
     if (rows > rowCapacity) {
       long newCap = Math.min(Math.max(rows, rowCapacity * 2), limits.maxOffsetRows);
-      offsets = copyBuffer(HostMemoryBuffer.allocate((newCap + 1) << bitShiftByOffset), offsets);
+      offsets = copyBuffer(HostMemoryBuffer.allocate((newCap + 1) << BIT_SHIFT_BY_OFFSET), offsets);
       rowCapacity = newCap;
     }
 
@@ -554,7 +556,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
     if ((rowCapacity == 0 || rows + 1 > rowCapacity) && rows + 1 > limits.maxStructRows) {
       throw limitExceeded("The number of rows", rows + 1, limits.maxStructRows);
     }
-    assert rows + 1 <= Integer.MAX_VALUE : "Row count cannot go over Integer.MAX_VALUE";
+    assert rows + 1 <= Integer.MAX_VALUE : ROW_COUNT_OVERFLOW_MSG;
     rows++;
 
     if (rowCapacity == 0) {
@@ -688,7 +690,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
   public RapidsHostColumnBuilder endList() {
     assert type.equals(DType.LIST);
     growListBuffersAndRows();
-    offsets.setInt(++currentIndex << bitShiftByOffset, childBuilders.get(0).getCurrentIndex());
+    offsets.setInt(++currentIndex << BIT_SHIFT_BY_OFFSET, childBuilders.get(0).getCurrentIndex());
     return this;
   }
 
@@ -870,7 +872,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
       data.setBytes(currentStringByteIndex, value, srcOffset, length);
     }
     currentStringByteIndex += length;
-    offsets.setInt(++currentIndex << bitShiftByOffset, currentStringByteIndex);
+    offsets.setInt(++currentIndex << BIT_SHIFT_BY_OFFSET, currentStringByteIndex);
     return length;
   }
 
@@ -969,7 +971,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
     }
     ByteBuffer srcOffsets = offsets.duplicate().order(ByteOrder.LITTLE_ENDIAN);
     int first = srcOffsets.getInt(0);
-    int length = srcOffsets.getInt(numRows << bitShiftByOffset) - first;
+    int length = srcOffsets.getInt(numRows << BIT_SHIFT_BY_OFFSET) - first;
     long firstRow = currentIndex;
     int firstByte = currentStringByteIndex;
     growStringBuffersAndRows(numRows, length);
@@ -978,7 +980,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
     currentStringByteIndex += length;
     currentIndex += numRows;
     appendNulls(validity, firstRow, numRows, nulls);
-    return length + ((long) numRows << bitShiftByOffset);
+    return length + ((long) numRows << BIT_SHIFT_BY_OFFSET);
   }
 
   /**
@@ -998,7 +1000,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
     checkOffsetRows(numRows);
     ByteBuffer srcOffsets = offsets.duplicate().order(ByteOrder.LITTLE_ENDIAN);
     int first = srcOffsets.getInt(0);
-    int length = srcOffsets.getInt(numRows << bitShiftByOffset) - first;
+    int length = srcOffsets.getInt(numRows << BIT_SHIFT_BY_OFFSET) - first;
     RapidsHostColumnBuilder child = getChild(0);
     long firstRow = currentIndex;
     int firstChild = child.getCurrentIndex();
@@ -1011,7 +1013,7 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
     copyOffsets(srcOffsets, first, firstChild, firstRow, numRows);
     currentIndex += numRows;
     appendNulls(validity, firstRow, numRows, nulls);
-    return length + ((long) numRows << bitShiftByOffset);
+    return length + ((long) numRows << BIT_SHIFT_BY_OFFSET);
   }
 
   private void checkBulkType(boolean supported) {
@@ -1060,15 +1062,15 @@ public final class RapidsHostColumnBuilder implements AutoCloseable {
       int numRows) {
     long delta = dstFirst - srcFirst;
     if (delta == 0) {
-      copyFrom(srcOffsets, Integer.BYTES, offsets, (firstRow + 1) << bitShiftByOffset,
-          (long) numRows << bitShiftByOffset);
+      copyFrom(srcOffsets, Integer.BYTES, offsets, (firstRow + 1) << BIT_SHIFT_BY_OFFSET,
+          (long) numRows << BIT_SHIFT_BY_OFFSET);
       return;
     }
     // The limits keep the data length, and so every offset, within an int.
     int shift = Math.toIntExact(delta);
     IntBuffer src = srcOffsets.duplicate().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
-    IntBuffer dst = offsets.asByteBuffer((firstRow + 1) << bitShiftByOffset,
-        numRows << bitShiftByOffset).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+    IntBuffer dst = offsets.asByteBuffer((firstRow + 1) << BIT_SHIFT_BY_OFFSET,
+        numRows << BIT_SHIFT_BY_OFFSET).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
     for (int i = 0; i < numRows; i++) {
       dst.put(i, src.get(i + 1) + shift);
     }

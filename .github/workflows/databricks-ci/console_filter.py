@@ -50,8 +50,13 @@ _GH_COMMAND = re.compile(r"::(?:warning|notice|error|debug|add-mask|stop-command
 _ARMOR = re.compile(rb"-----(BEGIN|END) [A-Z0-9 ]+-----")
 # At an unknown byte boundary don't publish unframed text as if it began a new
 # record. Once a new build record starts, ordinary lines need no known vocabulary.
-_RECORD = re.compile(rb"^(?:\[(?:INFO|WARN(?:ING)?|ERROR|DEBUG|FATAL|JUnit|driver|GPU)\b|"
-                     rb"\d{2,4}[-/]\d\d[-/]\d\d[ T]|=== |Traceback \(|(?:FAIL|ERROR): )")
+_RECORD = re.compile(
+    rb"^(?:\[(?:INFO|WARN(?:ING)?|ERROR|DEBUG|FATAL|JUnit|driver|GPU)\b|"
+    rb"\d{2,4}[-/]\d\d[-/]\d\d[ T]|=== |Traceback \(|(?:FAIL|ERROR): |"
+    rb"={5,}\s+(?:FAILURES|ERRORS|short test summary info|"
+    rb"(?:\d+\s+[a-z]+,\s*)*\d+\s+(?:failed|error|errors|passed|skipped)"
+    rb"(?:,\s*\d+\s+[a-z]+)*\s+in\s+[0-9.]+s(?:\s+\([0-9:]+\))?)\s+={5,}\s*$)"
+)
 _HEREDOC = re.compile(r"<<-?\s*['\"]?([A-Za-z_]\w*)['\"]?")
 _XML = re.compile(r"<(/?)(password|passphrase|privateKey|secret|token)>", re.I)
 _TRACE = re.compile(r"^\s*(?:\[[A-Z]+\]\s*)?(?:\++\s|\$\s|>>>\s|(?:Environment|Environment variables):\s*$)")
@@ -155,12 +160,126 @@ def public_lines(records, hidden=()):
     return public
 
 
+_PAGE_BYTES = 8000
+_MAX_DIAG_LINES = 1000
+_FAILED_TAIL_LINES = 80
+_JUNIT_FAILURE_CAP = 64 * 1024
+
+
+def _page_count(lines):
+    """Count transport pages using https_transport_v2.run_driver's exact 8000-byte greedy packing."""
+    if not lines:
+        return 0
+    pages, size = 1, 2
+    for line in lines:
+        cost = len(json.dumps(line)) + 2
+        if size > 2 and size + cost > _PAGE_BYTES:
+            pages += 1
+            size = 2
+        size += cost
+    return pages
+
+
+def _fit_tail_pages(lines, max_pages):
+    """Keep the longest suffix of lines that fits within max_pages serialized transport pages."""
+    if _page_count(lines) <= max_pages:
+        return lines
+    kept = []
+    pages, size = 1, 2
+    for line in reversed(lines):
+        cost = len(json.dumps(line)) + 2
+        if size > 2 and size + cost > _PAGE_BYTES:
+            if pages >= max_pages:
+                break
+            pages += 1
+            size = 2
+        kept.append(line)
+        size += cost
+    kept.reverse()
+    return kept
+
+
+def _fit_head_pages(lines, max_pages):
+    """Keep the longest prefix of lines that fits within max_pages serialized transport pages."""
+    if _page_count(lines) <= max_pages:
+        return lines
+    kept = []
+    pages, size = 1, 2
+    for line in lines:
+        cost = len(json.dumps(line)) + 2
+        if size > 2 and size + cost > _PAGE_BYTES:
+            if pages >= max_pages:
+                break
+            pages += 1
+            size = 2
+        kept.append(line)
+        size += cost
+    return kept
+
+
+def _fit_diag_pages(lines, max_pages):
+    """Keep head and tail diagnostic lines within max_pages serialized transport pages."""
+    if _page_count(lines) <= max_pages:
+        return lines
+    head_budget = max(1, (max_pages - 1) // 2)
+    tail_budget = max(1, max_pages - 1 - head_budget)
+    head = _fit_head_pages(lines, head_budget)
+    tail = _fit_tail_pages(lines[len(head):], tail_budget)
+    combined = head + [_OMITTED] + tail
+    while len(combined) > 1 and _page_count(combined) > max_pages:
+        if len(tail) > 1:
+            tail.pop(0)
+        elif len(head) > 1:
+            head.pop()
+        else:
+            break
+        combined = head + [_OMITTED] + tail
+    return combined
+
+
+def _read_optional_lines(path, cap):
+    """Read an optional regular single-link text file safely, or return [] if absent or invalid."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return []
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > cap:
+                return []
+            raw = stream.read(cap + 1)
+    except OSError:
+        return []
+    if len(raw) > cap:
+        return []
+    return public_lines(re.sub(rb"\x1b\[[0-9;:]*m", b"", raw).split(b"\n"))
+
+
+def _fit_junit_lines(lines, max_lines, max_pages):
+    """Keep a bounded prefix of JUnit failure lines with a visible omission notice if truncated."""
+    if len(lines) <= max_lines and _page_count(lines) <= max_pages:
+        return lines
+    kept = _fit_head_pages(lines[:max(1, max_lines - 1)], max_pages)
+    if len(kept) < len(lines):
+        while kept and (len(kept) + 1 > max_lines or _page_count(kept + [_OMITTED]) > max_pages):
+            kept.pop()
+        kept.append(_OMITTED)
+    return kept
+
+
 def snapshot(directory, finished, ok):
     """Return bounded post-run output; never follow links or block on a driver-supplied pipe."""
     if not finished:
         raise ValueError("No live preview")
+    junit_lines = [] if ok else _read_optional_lines(directory / "junit_failures.txt", _JUNIT_FAILURE_CAP)
     cap = 512 * 1024
-    fd = os.open(directory / "console.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fd = os.open(directory / "console.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if junit_lines:
+            return {"stdout": [], "stderr": [], "diagnostics": _fit_junit_lines(junit_lines, _MAX_DIAG_LINES, 28)}
+        raise
     with os.fdopen(fd, "rb") as stream:
         meta = os.fstat(fd)
         if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > cap:
@@ -177,8 +296,36 @@ def snapshot(directory, finished, ok):
         if len(raw) > max_kb * 1024:
             raise ValueError("Oversized driver stream")
         streams.append(public_lines(re.sub(rb"\x1b\[[0-9;:]*m", b"", raw).split(b"\n")))
-    limit = 1000 if ok else 10
-    diag = [] if ok else (streams[2] + streams[3] or (streams[1] or streams[0])[-80:])
-    if len(diag) > 1000:
-        diag = diag[:499] + [_OMITTED] + diag[-500:]
-    return {"stdout": streams[0][-limit:], "stderr": streams[1][-limit:], "diagnostics": diag}
+    limit = 1000 if ok else _FAILED_TAIL_LINES
+    tail_pages = 28 if ok else 4
+    stdout_lines = _fit_tail_pages(streams[0][-limit:], tail_pages)
+    stderr_lines = _fit_tail_pages(streams[1][-limit:], tail_pages)
+    if ok:
+        diag = []
+    else:
+        console_diag = streams[2] + streams[3]
+        if junit_lines and console_diag:
+            junit_kept = _fit_junit_lines(junit_lines, 700, 16)
+            remaining_lines = max(0, _MAX_DIAG_LINES - len(junit_kept))
+            remaining_pages = max(1, 28 - _page_count(junit_kept))
+            if len(console_diag) > remaining_lines and remaining_lines >= 3:
+                half = (remaining_lines - 1) // 2
+                console_diag = console_diag[:half] + [_OMITTED] + console_diag[-(remaining_lines - 1 - half):]
+            else:
+                console_diag = console_diag[:remaining_lines]
+            console_kept = _fit_diag_pages(console_diag, remaining_pages) if remaining_lines else []
+            diag = junit_kept + console_kept
+            if _page_count(diag) > 28:
+                budget = max(0, 28 - _page_count(junit_kept) - 1)
+                diag = junit_kept + (_fit_diag_pages(console_kept, budget) if budget else [])
+            while len(diag) > len(junit_kept) and _page_count(diag) > 28:
+                diag.pop()
+        elif junit_lines:
+            diag = _fit_junit_lines(junit_lines, _MAX_DIAG_LINES, 28)
+        elif console_diag:
+            if len(console_diag) > _MAX_DIAG_LINES:
+                console_diag = console_diag[:499] + [_OMITTED] + console_diag[-500:]
+            diag = _fit_diag_pages(console_diag, 28)
+        else:
+            diag = _fit_tail_pages((streams[1] or streams[0])[-_FAILED_TAIL_LINES:], 8)
+    return {"stdout": stdout_lines, "stderr": stderr_lines, "diagnostics": diag}

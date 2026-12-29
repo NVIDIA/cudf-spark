@@ -2837,6 +2837,9 @@ abstract class AbstractMultiFileCloudParquetPartitionReader(
     if (queryUsesInputFile) {
       logDebug("Query uses input file name, can't use combine mode")
       false
+    } else if (ignoreCorruptFiles) {
+      logDebug("Corrupt files are ignored, can't use combine mode")
+      false
     } else {
       combineConf.combineThresholdSize > 0
     }

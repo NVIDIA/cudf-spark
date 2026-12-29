@@ -462,8 +462,10 @@ object GpuOrcScan {
         GpuCast.doCast(col, fromDataType, targetType)
 
       case (DType.STRING, DType.STRING) if originalFromDt.isInstanceOf[CharType] =>
-        // Trim trailing whitespace off of output strings, to match CPU output.
-        col.rstrip()
+        // ORC CHAR padding is ASCII space. The default rstrip also removes tabs and newlines.
+        withResource(Scalar.fromString(" ")) { space =>
+          col.rstrip(space)
+        }
 
       // TODO more types, tracked in https://github.com/NVIDIA/spark-rapids/issues/5895
       case (f, t) =>
@@ -2474,6 +2476,9 @@ class MultiFileCloudOrcPartitionReader(
   override def canUseCombine: Boolean = {
     if (queryUsesInputFile) {
       logDebug("Can't use combine mode because query uses 'input_file_xxx' function(s)")
+      false
+    } else if (ignoreCorruptFiles) {
+      logDebug("Can't use combine mode because corrupt files are ignored")
       false
     } else {
       val canUse = combineConf.combineThresholdSize > 0

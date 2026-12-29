@@ -447,8 +447,9 @@ class BroadcastEvictionSuite extends SpillUnitTestBase with Eventually {
           awaitThread(closerThread, Thread.State.WAITING,
             "closeInternal did not wait for the hash build")(
             _.getClassName == classOf[HashBuildCache].getName)
+          // The close marked the broadcast closed before it waited, so the write fails at once
           evict("deadlock: closing the broadcast holds its locks while waiting for a hash build",
-            () => mayBuild.countDown())(write(broadcast))
+            () => mayBuild.countDown())(intercept[IllegalStateException](write(broadcast)))
           mayBuild.countDown()
           awaitOrFail(closer, "closeInternal did not finish")
           intercept[ExecutionException](builder.get(30, TimeUnit.SECONDS))
