@@ -15,6 +15,8 @@
  */
 package org.apache.spark.rdd
 
+import scala.reflect.ClassTag
+
 import com.nvidia.spark.rapids.NoopMetric
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
@@ -24,9 +26,6 @@ import org.apache.spark.internal.config.EVENT_LOG_CALLSITE_LONG_FORM
 import org.apache.spark.util.CallSite
 
 object GpuRddUtilsSuite {
-  private def captureCallSiteA(sc: SparkContext): CallSite = sc.getCallSite()
-  private def captureCallSiteB(sc: SparkContext): CallSite = sc.getCallSite()
-
   private val multiplyWithPartitionMeta: (TaskContext, Int, Iterator[Int]) => Iterator[(Int, Int)] =
     (tc, pid, it) => {
       require(tc != null, "TaskContext must not be null")
@@ -71,27 +70,55 @@ class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
     GpuRddUtils.newTimingRDD(input, NoopMetric, Nil).creationSite
 
   test("timing labels apply only to a map created in the current scope") {
-    inScope {
+    val unscopedMap = GpuRddUtils.mapPartitionsNoClean(
+      sc.parallelize(Seq(1)), (_: TaskContext, _: Int, it: Iterator[Int]) => it)
+    assert(unscopedMap.scope.isEmpty)
+    assert(timingSite(unscopedMap).longForm.contains("GpuOpTimeTrackingRDD"))
+
+    val scopedMap = inScope {
       val source = sc.parallelize(Seq(1))
       val mapped = source.map(_ + 1)
-      assert(timingSite(mapped).shortForm == s"Timing for ${mapped.creationSite.shortForm}")
+      val subclass = new MapPartitionsRDD[Int, Int](source, (_, _, it) => it) {}
+      assert(subclass.scope == mapped.scope)
+
+      val labeled = timingSite(mapped)
+      assert(labeled.shortForm == s"Timing for ${mapped.creationSite.shortForm}")
+      assert(labeled.longForm.startsWith(s"Timing wrapper for RDD ${mapped.id};"))
+      assert(labeled.longForm.endsWith(mapped.creationSite.longForm))
       assert(timingSite(source).longForm.contains("GpuOpTimeTrackingRDD"))
+      assert(timingSite(subclass).longForm.contains("GpuOpTimeTrackingRDD"))
+      assert(timingSite(unscopedMap).longForm.contains("GpuOpTimeTrackingRDD"))
       // A different scope can have the same name.
       inScope {
         assert(timingSite(mapped).longForm.contains("GpuOpTimeTrackingRDD"))
       }
+      mapped
     }
+    assert(scopedMap.scope.nonEmpty)
+    assert(timingSite(scopedMap).longForm.contains("GpuOpTimeTrackingRDD"))
   }
 
-  test("timing wrappers honor partial call sites and long-form event logging") {
+  test("timing wrappers honor explicit call sites and long-form event logging") {
     inScope {
       val input = sc.parallelize(Seq(1)).map(_ + 1)
-      Seq(CallSite("caller", null), CallSite(null, "trace")).foreach { caller =>
+      Seq(
+        CallSite("caller", "trace"),
+        CallSite("caller", null),
+        CallSite(null, "trace")
+      ).foreach { caller =>
         sc.setCallSite(caller)
         try {
           val site = timingSite(input)
-          if (caller.shortForm != null) assert(site.shortForm == caller.shortForm)
-          if (caller.longForm != null) assert(site.longForm == caller.longForm)
+          if (caller.shortForm != null) {
+            assert(site.shortForm == caller.shortForm)
+          } else {
+            assert(!site.shortForm.startsWith("Timing for "))
+          }
+          if (caller.longForm != null) {
+            assert(site.longForm == caller.longForm)
+          } else {
+            assert(site.longForm.contains("GpuOpTimeTrackingRDD"))
+          }
           assert(sc.getLocalProperty(CallSite.SHORT_FORM) == caller.shortForm)
           assert(sc.getLocalProperty(CallSite.LONG_FORM) == caller.longForm)
         } finally {
@@ -107,74 +134,14 @@ class GpuRddUtilsSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
-  test("withCachedCallSite handles null SparkContext") {
-    assert(GpuRddUtils.withCachedCallSite(null) { 42 } == 42)
-  }
-
-  test("withCachedCallSite caches call site, reuses across nested calls, and restores on exit") {
-    assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
-    assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
-
-    val (csA, csB, nestedCs) = GpuRddUtils.withCachedCallSite(sc) {
-      val shortProp = sc.getLocalProperty(CallSite.SHORT_FORM)
-      val longProp = sc.getLocalProperty(CallSite.LONG_FORM)
-      assert(shortProp != null && shortProp.nonEmpty)
-      assert(longProp != null && longProp.nonEmpty)
-      assert(shortProp != longProp)
-
-      val a = GpuRddUtilsSuite.captureCallSiteA(sc)
-      val b = GpuRddUtilsSuite.captureCallSiteB(sc)
-      val nested = GpuRddUtils.withCachedCallSite(sc) {
-        GpuRddUtilsSuite.captureCallSiteB(sc)
+  test("timing wrappers clear temporary call site on constructor failure") {
+    inScope {
+      val input = sc.parallelize(Seq(1)).map(_ + 1)
+      intercept[NullPointerException] {
+        GpuRddUtils.newTimingRDD[Int](input, NoopMetric, Nil)(null: ClassTag[Int])
       }
-      assert(a.shortForm == shortProp)
-      assert(a.longForm == longProp)
-      (a, b, nested)
-    }
-    assert(csA == csB)
-    assert(csA == nestedCs)
-    assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
-    assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
-  }
-
-  test("withCachedCallSite restores both properties on exception") {
-    intercept[IllegalStateException] {
-      GpuRddUtils.withCachedCallSite(sc) {
-        assert(sc.getLocalProperty(CallSite.SHORT_FORM) != null)
-        assert(sc.getLocalProperty(CallSite.LONG_FORM) != null)
-        throw new IllegalStateException("boom")
-      }
-    }
-    assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
-    assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
-  }
-
-  test("withCachedCallSite preserves full and partial outer call site properties") {
-    sc.setLocalProperty(CallSite.SHORT_FORM, "outer-short")
-    sc.setLocalProperty(CallSite.LONG_FORM, "outer-long")
-    try {
-      GpuRddUtils.withCachedCallSite(sc) {
-        assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "outer-short")
-        assert(sc.getLocalProperty(CallSite.LONG_FORM) == "outer-long")
-      }
-      assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "outer-short")
-      assert(sc.getLocalProperty(CallSite.LONG_FORM) == "outer-long")
-    } finally {
-      sc.setLocalProperty(CallSite.SHORT_FORM, null)
-      sc.setLocalProperty(CallSite.LONG_FORM, null)
-    }
-
-    sc.setLocalProperty(CallSite.SHORT_FORM, "partial-short")
-    try {
-      GpuRddUtils.withCachedCallSite(sc) {
-        assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "partial-short")
-        assert(sc.getLocalProperty(CallSite.LONG_FORM) != null)
-      }
-      assert(sc.getLocalProperty(CallSite.SHORT_FORM) == "partial-short")
+      assert(sc.getLocalProperty(CallSite.SHORT_FORM) == null)
       assert(sc.getLocalProperty(CallSite.LONG_FORM) == null)
-    } finally {
-      sc.setLocalProperty(CallSite.SHORT_FORM, null)
-      sc.setLocalProperty(CallSite.LONG_FORM, null)
     }
   }
 
