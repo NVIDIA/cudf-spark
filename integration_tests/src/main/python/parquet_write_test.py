@@ -1108,3 +1108,59 @@ def test_parquet_append_with_downcast(spark_tmp_table_factory, spark_tmp_path):
         do_append,
         lambda spark, path: spark.read.parquet(path),
         data_path)
+
+
+@ignore_order
+def test_parquet_write_partitioned_sort_agg_gpu_hash_agg(spark_tmp_path):
+    # SPARK-58210 enables replaceHashWithSortAgg by default in Spark 4.3. CPU planning sees
+    # SortAggregateExec's ordering and omits the write sort, while RAPIDS replaces SortAggregate
+    # with GpuHashAggregateExec (unsorted). Keep k_val alongside partition column k so any row
+    # placed in the wrong partition directory fails the comparison.
+    data_path = spark_tmp_path + '/PARQUET_SORT_AGG_PART_WRITE'
+    conf = {
+        'spark.sql.autoBroadcastJoinThreshold': '-1',
+        'spark.sql.maxConcurrentOutputFileWriters': '0',
+    }
+
+    def do_write(spark, path):
+        a = spark.range(0, 200).selectExpr('CAST(id % 17 AS INT) AS k', 'id AS v')
+        b = spark.range(0, 200).selectExpr('CAST(id % 17 AS INT) AS k')
+        a.join(b, on='k').groupBy('k').agg(
+            f.sum('v').alias('s'), f.first('k').alias('k_val')
+        ).write.mode('overwrite').partitionBy('k').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write,
+        lambda spark, path: spark.read.parquet(path),
+        data_path,
+        conf=conf)
+
+
+@ignore_order
+@pytest.mark.parametrize('max_concurrent_writers', [0, 100])
+@pytest.mark.parametrize('order_fn', [
+    lambda: f.desc('k'),
+    lambda: f.asc_nulls_last('k'),
+    lambda: f.desc_nulls_first('k'),
+])
+def test_parquet_write_partitioned_pre_sorted_non_default_order(
+        spark_tmp_path, max_concurrent_writers, order_fn):
+    # GpuDynamicPartitionDataSingleWriter requires ascending, nulls-first input ordering.
+    # Descending or nulls-last pre-sorted inputs must not be treated as orderingMatched.
+    data_path = spark_tmp_path + '/PARQUET_PRESORTED_PART_WRITE'
+    conf = {
+        'spark.sql.maxConcurrentOutputFileWriters': str(max_concurrent_writers),
+    }
+
+    def do_write(spark, path):
+        df = spark.range(0, 200).selectExpr(
+            'CASE WHEN id % 10 = 0 THEN CAST(NULL AS INT) ELSE CAST(id % 13 AS INT) END AS k',
+            'id AS v'
+        ).withColumn('k_val', f.col('k')).coalesce(1).sortWithinPartitions(order_fn())
+        df.write.mode('overwrite').partitionBy('k').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write,
+        lambda spark, path: spark.read.parquet(path),
+        data_path,
+        conf=conf)

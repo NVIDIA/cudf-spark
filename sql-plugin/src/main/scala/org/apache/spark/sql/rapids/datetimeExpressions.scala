@@ -438,20 +438,41 @@ trait GpuNumberToTimestampUnaryExpression extends GpuUnaryExpression {
       input: ColumnVector,
       multiplier: Long,
       unit: String): Unit = {
-    def checkBound(bound: Scalar): Unit = {
-      if (bound.isValid) {
-        val value = bound.getLong
-        try {
-          Math.multiplyExact(value, multiplier)
-        } catch {
-          case e: ArithmeticException =>
-            throw RapidsErrorUtils.timestampConstructorOverflowError(
-              value, LongType, unit, e.getMessage)
-        }
+    val minValid = Long.MinValue / multiplier
+    val maxValid = Long.MaxValue / multiplier
+    val hasOverflow = withResource(input.min()) { minS =>
+      withResource(input.max()) { maxS =>
+        (minS.isValid && minS.getLong < minValid) ||
+          (maxS.isValid && maxS.getLong > maxValid)
       }
     }
-    withResource(input.max())(checkBound)
-    withResource(input.min())(checkBound)
+    if (hasOverflow) {
+      val offending = withResource(Scalar.fromLong(minValid)) { minS =>
+        withResource(Scalar.fromLong(maxValid)) { maxS =>
+          withResource(input.lessThan(minS)) { lt =>
+            withResource(input.greaterThan(maxS)) { gt =>
+              withResource(lt.or(gt)) { mask =>
+                val rowId = withResource(mask.copyToHost()) { hcv =>
+                  (0L until mask.getRowCount)
+                    .find(i => !hcv.isNull(i) && hcv.getBoolean(i))
+                    .get
+                }
+                withResource(input.getScalarElement(rowId.toInt)) { scalar =>
+                  scalar.getLong
+                }
+              }
+            }
+          }
+        }
+      }
+      try {
+        Math.multiplyExact(offending, multiplier)
+      } catch {
+        case e: ArithmeticException =>
+          throw RapidsErrorUtils.timestampConstructorOverflowError(
+            offending, LongType, unit, e.getMessage)
+      }
+    }
   }
 
   protected val convertTo : GpuColumnVector => ColumnVector

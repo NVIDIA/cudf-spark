@@ -156,4 +156,53 @@ class TimestampConditionalSuite extends SparkQueryCompareTestSuite {
         "(timestamp_micros(other_micros), timestamp_seconds(seconds))")
     }
   }
+
+  for ((function, multiplier) <- Seq(
+      ("timestamp_seconds", 1000000L), ("timestamp_millis", 1000L))) {
+    val positiveOverflow = Long.MaxValue / multiplier + 2
+    val negativeOverflow = Long.MinValue / multiplier - 1
+    for ((label, values) <- Seq(
+        ("negative first", Seq(negativeOverflow, positiveOverflow)),
+        ("positive first", Seq(positiveOverflow, negativeOverflow)))) {
+      val firstValue = values.head.toString
+      testBothCpuGpuExpectedException[Exception](
+          s"$function reports first overflowing Long row ($label)",
+          e => Iterator.iterate(e: Throwable)(_.getCause).takeWhile(_ != null).exists {
+            cause => cause.isInstanceOf[ArithmeticException] && {
+              if (cmpSparkVersion(4, 3, 0) >= 0) {
+                cause.getMessage.contains("DATETIME_OVERFLOW") &&
+                  cause.getMessage.contains(s"from ${firstValue}L ")
+              } else {
+                cause.getMessage.contains("long overflow")
+              }
+            }
+          },
+          spark => {
+            import spark.implicits._
+            values.toDF("a").coalesce(1)
+          },
+          conf = new SparkConf()
+            .set("spark.sql.session.timeZone", "UTC")
+            .set("spark.sql.datetime.java8API.enabled", "true"),
+          repart = 0) { frame =>
+        frame.selectExpr(s"$function(a)")
+      }
+    }
+  }
+
+  testSparkResultsAreEqual(
+      "timestamp_seconds exact decimal microsecond boundaries as Instants",
+      spark => {
+        import spark.implicits._
+        Seq(
+          "9223372036854.7758070",
+          "-9223372036854.7758080",
+          "0.0000010",
+          "-0.0000010").toDF("a").selectExpr("cast(a as decimal(20, 7)) as a")
+      },
+      conf = new SparkConf()
+        .set("spark.sql.session.timeZone", "UTC")
+        .set("spark.sql.datetime.java8API.enabled", "true")) { frame =>
+    frame.selectExpr("timestamp_seconds(a)")
+  }
 }

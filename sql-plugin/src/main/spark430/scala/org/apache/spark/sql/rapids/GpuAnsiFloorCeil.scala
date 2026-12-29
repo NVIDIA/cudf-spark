@@ -25,7 +25,7 @@ import com.nvidia.spark.rapids.{FloatUtils, GpuColumnVector}
 import com.nvidia.spark.rapids.Arm.withResource
 
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.trees.CurrentOrigin
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.rapids.shims.{OriginContextShim, RapidsErrorUtils}
 import org.apache.spark.sql.types.{DataType, DoubleType, LongType}
 
@@ -34,6 +34,7 @@ abstract class GpuAnsiFloorCeil(name: String) extends CudfUnaryMathExpression(na
   override def dataType: DataType = LongType
   override def outputTypeOverride: DType = DType.INT64
   override def hasSideEffects: Boolean = true
+  override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
 
   override def doColumnar(input: GpuColumnVector): ColumnVector = {
     // MathUtils.doubleToLong accepts NaN as zero; a generic ANSI cast would reject it.
@@ -45,7 +46,7 @@ abstract class GpuAnsiFloorCeil(name: String) extends CudfUnaryMathExpression(na
           if ((min.isValid && min.getDouble < Long.MinValue.toDouble) ||
               (max.isValid && max.getDouble >= Long.MaxValue.toDouble)) {
             throw RapidsErrorUtils.arithmeticOverflowError(
-              "long overflow", "", OriginContextShim.queryContext(CurrentOrigin.get))
+              "long overflow", "", OriginContextShim.queryContext(origin))
           }
         }
       }
@@ -54,10 +55,12 @@ abstract class GpuAnsiFloorCeil(name: String) extends CudfUnaryMathExpression(na
   }
 }
 
-case class GpuAnsiFloor(child: Expression) extends GpuAnsiFloorCeil("FLOOR") {
+case class GpuAnsiFloor(child: Expression)(
+    override val origin: Origin = CurrentOrigin.get) extends GpuAnsiFloorCeil("FLOOR") {
   override def unaryOp: UnaryOp = UnaryOp.FLOOR
 }
 
-case class GpuAnsiCeil(child: Expression) extends GpuAnsiFloorCeil("CEIL") {
+case class GpuAnsiCeil(child: Expression)(
+    override val origin: Origin = CurrentOrigin.get) extends GpuAnsiFloorCeil("CEIL") {
   override def unaryOp: UnaryOp = UnaryOp.CEIL
 }

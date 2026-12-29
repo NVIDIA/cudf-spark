@@ -15,9 +15,10 @@
 import pytest
 import pyspark.sql.functions as f
 
-from asserts import assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_error
-from marks import incompat
-from spark_session import is_spark_430_or_later
+from asserts import (assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_error,
+                     assert_gpu_fallback_collect)
+from marks import allow_non_gpu, incompat
+from spark_session import is_spark_430_or_later, with_cpu_session, with_gpu_session
 
 
 pytestmark = pytest.mark.skipif(
@@ -79,3 +80,61 @@ def test_element_at_minimum_index_preserves_nulls():
             [(None, -(2**31)), ([1, 2], None)], 'a array<int>, i int').selectExpr(
                 'element_at(a, i)'),
         conf={'spark.sql.ansi.enabled': 'true'})
+
+
+@pytest.mark.parametrize('child_expr,ansi,legacy_null_in_empty', [
+    ('1L DIV l.id', 'true', None),
+    ('1L DIV l.id', 'false', 'false'),
+    ('CASE WHEN l.id = 0 THEN CAST(NULL AS BIGINT) ELSE 1L END', 'true', None),
+    ('CASE WHEN l.id = 0 THEN CAST(NULL AS BIGINT) ELSE 1L END', 'false', 'false'),
+    ('CASE WHEN l.id = 0 THEN CAST(NULL AS BIGINT) ELSE 1L END', 'true', 'true'),
+])
+def test_in_subquery_empty_skips_child(child_expr, ansi, legacy_null_in_empty):
+    # Spark 4.3 InSubqueryExec skips child evaluation on empty subquery results when
+    # legacyNullInEmptyBehavior is false (including ANSI on with the legacy conf unset).
+    sql = (
+        f'SELECT l.id AS lid, r.id AS rid '
+        f'FROM range(1) l LEFT JOIN range(2) r '
+        f'ON (({child_expr}) IN (SELECT id FROM range(1) WHERE id < 0))'
+    )
+    conf = {
+        'spark.sql.ansi.enabled': ansi,
+        'spark.sql.optimizer.optimizeUncorrelatedInSubqueriesInJoinCondition.enabled': 'false',
+    }
+    if legacy_null_in_empty is not None:
+        conf['spark.sql.legacy.nullInEmptyListBehavior'] = legacy_null_in_empty
+
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: spark.sql(sql), conf=conf)
+
+    def check_plan(spark):
+        df = spark.sql(sql)
+        df.collect()
+        plan = df._jdf.queryExecution().executedPlan()
+        if hasattr(plan, 'finalPhysicalPlan'):
+            plan = plan.finalPhysicalPlan()
+        return plan.toJSON()
+
+    gpu_plan_json = with_gpu_session(check_plan, conf=conf)
+    assert 'com.nvidia.spark.rapids.GpuInSubqueryExec' in gpu_plan_json, (
+        f'Expected GpuInSubqueryExec in GPU plan:\n{gpu_plan_json}')
+
+
+@allow_non_gpu('FileSourceScanExec')
+def test_single_task_execution_file_scan_fallback(spark_tmp_path):
+    # Spark 4.3 single-task execution marks eligible single-file scans as SinglePartition and
+    # omits the shuffle before final aggregation; fall back FileSourceScanExec so GPU file
+    # splitting cannot emit multiple aggregate rows.
+    data_path = spark_tmp_path + '/SINGLE_TASK_PARQUET'
+    with_cpu_session(
+        lambda spark: spark.range(0, 200000).selectExpr(
+            'id', 'repeat("x", 32) as payload').coalesce(1).write
+        .option('parquet.block.size', 32768).parquet(data_path))
+
+    conf = {
+        'spark.sql.optimizer.singleTaskExecution.enabled': 'true',
+        'spark.sql.files.openCostInBytes': '1024',
+    }
+    assert_gpu_fallback_collect(
+        lambda spark: spark.read.parquet(data_path).selectExpr('count(*)'),
+        'FileSourceScanExec',
+        conf=conf)

@@ -21,12 +21,15 @@ spark-rapids-shim-json-lines ***/
 
 package com.nvidia.spark.rapids
 
+import ai.rapids.cudf.{ColumnVector, Scalar}
+import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.shims.ShimExpression
 
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId, Predicate}
 import org.apache.spark.sql.execution.{BaseSubqueryExec, ExecSubqueryExpression, InSubqueryExec}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.BooleanType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
@@ -48,6 +51,7 @@ case class GpuInSubqueryExec(
   override def children: Seq[Expression] = Seq(child)
 
   @transient private lazy val inSet = GpuInSet(child, result)
+  private val legacyNullInEmptyBehavior: Boolean = SQLConf.get.legacyNullInEmptyBehavior
 
   // The existing InSubqueryShims type rule admits scalar IN only. A nullable RHS can
   // produce UNKNOWN even when the probe is non-nullable (SPARK-58481).
@@ -82,7 +86,15 @@ case class GpuInSubqueryExec(
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     prepareResult()
-    inSet.columnarEval(batch)
+    if (result.isEmpty && !legacyNullInEmptyBehavior) {
+      // Match Spark 4.3 InSubqueryExec/InSet: skip child evaluation on empty subquery results.
+      withResource(Scalar.fromBool(false)) { falseS =>
+        GpuColumnVector.from(
+          ColumnVector.fromScalar(falseS, batch.numRows()), BooleanType)
+      }
+    } else {
+      inSet.columnarEval(batch)
+    }
   }
 
   override lazy val canonicalized: GpuInSubqueryExec = {

@@ -20,7 +20,9 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
-import com.nvidia.spark.rapids.{GpuBoundReference, GpuInSubqueryExec}
+import com.nvidia.spark.rapids.{GpuBoundReference, GpuColumnVector, GpuInSubqueryExec,
+  GpuLeafExpression}
+import com.nvidia.spark.rapids.Arm.withResource
 import org.mockito.Mockito.when
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
@@ -28,7 +30,8 @@ import org.scalatestplus.mockito.MockitoSugar.mock
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, ExprId}
 import org.apache.spark.sql.execution.{BaseSubqueryExec, InSubqueryExec}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class InSubqueryNullabilitySuite extends AnyFunSuite {
   for (legacy <- Seq(false, true); lhsNullable <- Seq(false, true);
@@ -64,5 +67,38 @@ class InSubqueryNullabilitySuite extends AnyFunSuite {
       updated.columnarEval(null)
     }
     assert(ex.getMessage.contains("has not finished"))
+  }
+
+  test("GpuInSubqueryExec skips child evaluation on empty result when legacy conf is disabled") {
+    case object ThrowingChild extends GpuLeafExpression {
+      override def dataType: DataType = IntegerType
+      override def nullable: Boolean = true
+      override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+        fail("child should not be evaluated for an empty IN subquery")
+      }
+    }
+    val plan = mock[BaseSubqueryExec]
+    when(plan.output).thenReturn(Seq(AttributeReference("rhs", IntegerType, nullable = false)()))
+
+    for ((ansi, legacyOpt) <- Seq((true, None), (false, Some(false)))) {
+      val conf = new SQLConf()
+      conf.setConf(SQLConf.ANSI_ENABLED, ansi)
+      legacyOpt.foreach { legacy =>
+        conf.setConfString(SQLConf.LEGACY_NULL_IN_EMPTY_LIST_BEHAVIOR.key, legacy.toString)
+      }
+      SQLConf.withExistingConf(conf) {
+        val gpu = GpuInSubqueryExec(
+          ThrowingChild, plan, ExprId(0), false, null, Array.empty[Any])
+        val batch = new ColumnarBatch(Array.empty, 3)
+        withResource(gpu.columnarEval(batch)) { res =>
+          withResource(res.copyToHost()) { host =>
+            assert(host.getRowCount == 3)
+            for (i <- 0 until 3) {
+              assert(!host.isNullAt(i) && !host.getBoolean(i))
+            }
+          }
+        }
+      }
+    }
   }
 }

@@ -24,8 +24,9 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.jni.Histogram.PercentileInterpolation
 
 import org.apache.spark.sql.SaveMode
-import org.apache.spark.sql.catalyst.expressions.{Ceil, Expression, Floor, GetJsonObject, JsonToStructs,
-  NamedLambdaVariable, RegExpExtract, RegExpExtractAll, StringTranslate, SubstringIndex}
+import org.apache.spark.sql.catalyst.expressions.{Ceil, CsvToStructs, Expression, Floor,
+  FormatNumber, GetJsonObject, JsonToStructs, NamedLambdaVariable, RegExpExtract,
+  RegExpExtractAll, RegExpReplace, StringTranslate, StructsToCsv, SubstringIndex}
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection}
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
@@ -56,7 +57,7 @@ object SparkShimImpl extends Spark420PlusShims {
         (floor, conf, p, r) => new FloorRuleMeta(floor, conf, p, r) {
           override def convertToGpu(child: Expression): GpuExpression =
             if (floor.failOnError && floor.child.dataType == DoubleType) {
-              GpuAnsiFloor(child)
+              GpuAnsiFloor(child)(floor.origin)
             } else {
               super.convertToGpu(child)
             }
@@ -65,7 +66,7 @@ object SparkShimImpl extends Spark420PlusShims {
         (ceil, conf, p, r) => new CeilRuleMeta(ceil, conf, p, r) {
           override def convertToGpu(child: Expression): GpuExpression =
             if (ceil.failOnError && ceil.child.dataType == DoubleType) {
-              GpuAnsiCeil(child)
+              GpuAnsiCeil(child)(ceil.origin)
             } else {
               super.convertToGpu(child)
             }
@@ -110,6 +111,9 @@ object SparkShimImpl extends Spark420PlusShims {
           if (SQLConf.get.getConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED)) {
             willNotWorkOnGpu("Archive file reads are not supported on the GPU")
           }
+          if (scan.useSingleTaskExecution) {
+            willNotWorkOnGpu("Single-task file scan execution is not supported on the GPU")
+          }
         }
       })
     super.getExecs.updated(classOf[FileSourceScanExec], fileScan)
@@ -117,8 +121,9 @@ object SparkShimImpl extends Spark420PlusShims {
 
   override protected def isBridgeCloneSafeStatefulExpression(expr: Expression): Boolean =
     expr match {
-      case _: GetJsonObject | _: JsonToStructs | _: RegExpExtract | _: RegExpExtractAll |
-          _: StringTranslate => true
+      case _: CsvToStructs | _: FormatNumber | _: GetJsonObject | _: JsonToStructs |
+          _: RegExpExtract | _: RegExpExtractAll | _: RegExpReplace | _: StringTranslate |
+          _: StructsToCsv => true
       case _ => super.isBridgeCloneSafeStatefulExpression(expr)
     }
 
