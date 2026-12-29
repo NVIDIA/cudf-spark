@@ -146,13 +146,19 @@ case class GpuMergeStats(
 
 object GpuMergeStats {
 
+  /**
+   * @param performedSecondSourceScan whether the write scanned the source a second time, so that
+   *                                  `numSourceRowsInSecondScan` holds that scan's row count. The
+   *                                  insert-only write and a skipped write do not.
+   */
   def fromMergeSQLMetrics(
       metrics: Map[String, SQLMetric],
       condition: Expression,
       matchedClauses: Seq[DeltaMergeIntoMatchedClause],
       notMatchedClauses: Seq[DeltaMergeIntoNotMatchedClause],
       notMatchedBySourceClauses: Seq[DeltaMergeIntoNotMatchedBySourceClause],
-      isPartitioned: Boolean): GpuMergeStats = {
+      isPartitioned: Boolean,
+      performedSecondSourceScan: Boolean): GpuMergeStats = {
 
     def metricValueIfPartitioned(metricName: String): Option[Long] = {
       if (isPartitioned) Some(metrics(metricName).value) else None
@@ -179,8 +185,11 @@ object GpuMergeStats {
           files = Some(metrics("numTargetFilesAfterSkipping").value),
           bytes = Some(metrics("numTargetBytesAfterSkipping").value),
           partitions = metricValueIfPartitioned("numTargetPartitionsAfterSkipping")),
-      sourceRowsInSecondScan =
-        metrics.get("numSourceRowsInSecondScan").map(_.value).filter(_ >= 0),
+      sourceRowsInSecondScan = if (performedSecondSourceScan) {
+        metrics.get("numSourceRowsInSecondScan").map(_.value).filter(_ >= 0)
+      } else {
+        None
+      },
 
       // Data change sizes
       targetFilesAdded = metrics("numTargetFilesAdded").value,
@@ -306,18 +315,9 @@ case class GpuMergeIntoCommand(
   // this is the amount of the overcount, so we can subtract it to get a correct final metric.
   private var multipleMatchDeleteOnlyOvercount: Option[Long] = None
 
-  /**
-   * Whether a joined source/target row pair takes a WHEN MATCHED action. Databricks Runtime 16.0
-   * and later report multiple matches only for source rows that satisfy the ON condition and at
-   * least one WHEN MATCHED clause condition (an undefined condition is implicitly true); source
-   * rows that match on ON alone take no action and do not make the target row ambiguous.
-   */
+  /** See [[GpuMergeIntoCommand.effectiveMatchPredicate]]. */
   private lazy val effectiveMatchPredicate: Expression =
-    if (matchedClauses.isEmpty) {
-      Literal.FalseLiteral
-    } else {
-      matchedClauses.map(_.condition.getOrElse(Literal.TrueLiteral)).reduce((a, b) => Or(a, b))
-    }
+    GpuMergeIntoCommand.effectiveMatchPredicate(matchedClauses)
 
   // Set by findTouchedFiles when it built the persistent deletion vectors (see
   // joinToFindTouchedRows); writeDVs writes them and releases them.
@@ -451,22 +451,32 @@ case class GpuMergeIntoCommand(
           notMatchedClauses,
           isSingleInsertOnly)
 
-        val deltaActions = {
+        // performedSecondSourceScan: whether writeAllChanges scanned the source a second time. The
+        // insert-only write scans it once, so it has nothing to compare.
+        val (deltaActions, performedSecondSourceScan) = {
           if (isSingleInsertOnly && spark.conf.get(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED)) {
-            writeInsertsOnlyWhenNoMatchedClauses(spark, deltaTxn)
+            (writeInsertsOnlyWhenNoMatchedClauses(spark, deltaTxn), false)
           } else {
             val shouldWriteDVs = shouldWritePersistentDeletionVectors(deltaTxn)
             val filesToRewrite = findTouchedFiles(
               spark, deltaTxn, buildDeletionVectorsInDiscovery(shouldWriteDVs))
-            val newWrittenFiles = withStatusCode("DELTA", "Writing merged data") {
-              writeAllChanges(
-                spark, deltaTxn, filesToRewrite, writeUnmodifiedRows = !shouldWriteDVs)
+            // Without touched files or inserts no row changes, so skip the write, which would
+            // scan the source only to join it with no target rows.
+            val needsWrite = filesToRewrite.nonEmpty || notMatchedClauses.nonEmpty
+            val newWrittenFiles = if (needsWrite) {
+              withStatusCode("DELTA", "Writing merged data") {
+                writeAllChanges(
+                  spark, deltaTxn, filesToRewrite, writeUnmodifiedRows = !shouldWriteDVs)
+              }
+            } else {
+              Nil
             }
-            if (shouldWriteDVs) {
+            val actions = if (shouldWriteDVs) {
               newWrittenFiles ++ writeDVs(spark, deltaTxn, filesToRewrite)
             } else {
               filesToRewrite.map(_.remove) ++ newWrittenFiles
             }
+            (actions, needsWrite)
           }
         }
 
@@ -475,7 +485,8 @@ case class GpuMergeIntoCommand(
         deltaTxn.registerSQLMetrics(spark, metrics)
 
         // This is a best-effort sanity check.
-        if (metrics("numSourceRowsInSecondScan").value >= 0 &&
+        if (performedSecondSourceScan &&
+            metrics("numSourceRowsInSecondScan").value >= 0 &&
             metrics("numSourceRows").value != metrics("numSourceRowsInSecondScan").value) {
           log.warn(s"Merge source has ${metrics("numSourceRows").value} rows in initial scan but " +
               s"${metrics("numSourceRowsInSecondScan").value} rows in second scan")
@@ -499,7 +510,7 @@ case class GpuMergeIntoCommand(
         // Record metrics
         val stats = GpuMergeStats.fromMergeSQLMetrics(
           metrics, condition, matchedClauses, notMatchedClauses, notMatchedBySourceClauses,
-          deltaTxn.metadata.partitionColumns.nonEmpty)
+          deltaTxn.metadata.partitionColumns.nonEmpty, performedSecondSourceScan)
         recordDeltaEvent(targetDeltaLog, "delta.dml.merge.stats", data = stats)
 
       }
@@ -537,7 +548,8 @@ case class GpuMergeIntoCommand(
    * Find the target table files that contain the rows that satisfy the merge condition. This is
    * implemented as an inner-join between the source query/table and the target table using
    * the merge condition. When there are NOT MATCHED BY SOURCE clauses a right outer join is used
-   * instead so that target rows without a source match are also collected.
+   * instead so that target rows without a source match that take such an action are also
+   * collected.
    *
    * With `buildDeletionVectors`, the join also builds the deletion vectors of the target rows
    * that a WHEN MATCHED clause modifies, for `writeDVs` to persist (see
@@ -597,6 +609,12 @@ case class GpuMergeIntoCommand(
   /**
    * The join of `findTouchedFiles` without deletion vectors: returns the touched files and the
    * target DataFrame it joined.
+   *
+   * A file is touched when one of its rows takes a WHEN MATCHED or WHEN NOT MATCHED BY SOURCE
+   * action. With WHEN NOT MATCHED clauses, the file of every matched pair is touched as well: the
+   * write joins the source with the touched files only, so a source row whose matches all lie in
+   * untouched files would be inserted. The rows of the other files are unchanged and stay where
+   * they are.
    */
   private def joinToFindTouchedFiles(
       spark: SparkSession,
@@ -608,18 +626,14 @@ case class GpuMergeIntoCommand(
     val touchedFilesAccum = new SetAccumulator[String]()
     spark.sparkContext.register(touchedFilesAccum, TOUCHED_FILES_ACCUM_NAME)
 
-    // UDFs to records touched files names and add them to the accumulator
-    val recordTouchedFileName = udf(new GpuDeltaRecordTouchedFileNameUDF(touchedFilesAccum))
-        .asNondeterministic()
-
-    // Join the source and target table using the merge condition to find touched files. An inner
-    // join collects all candidate files for MATCHED clauses, a right outer join also includes
-    // candidates for NOT MATCHED BY SOURCE clauses.
-    // In addition, we attach two columns
-    // - a monotonically increasing row id for target rows to later identify whether the same
-    //     target row is modified by multiple user or not
-    // - the target file name the row is from to later identify the files touched by matched rows
-    val joinType = if (notMatchedBySourceClauses.isEmpty) "inner" else "right_outer"
+    // Join the source and target table using the merge condition to find touched files (see
+    // discoveryJoin). The join adds three columns:
+    // - on the target, a monotonically increasing row id, to identify the target rows that
+    //     several source rows match;
+    // - on the target, the name of the file the row is from, to record the files of the rows that
+    //     take an action;
+    // - with NOT MATCHED BY SOURCE clauses, on the source, a marker that tells the matched pairs
+    //     from the target-only rows.
     val targetPlanDF = Dataset.ofRows(spark, buildTargetPlanWithFiles(deltaTxn, dataSkippedFiles))
     // The helper names are chosen to be absent from both sides (see uniqueColumnName), so
     // attaching them cannot replace a user column and they resolve unambiguously after the join.
@@ -629,18 +643,42 @@ case class GpuMergeIntoCommand(
     val targetDF = targetPlanDF
         .withColumn(rowIdCol, monotonically_increasing_id())
         .withColumn(fileNameCol, input_file_name())
-    val joinedDF = sourceDF.join(targetDF, DFUDFShims.exprToColumn(condition), joinType)
+    val (joinedDF, isMatchedPair) = discoveryJoin(sourceDF, targetDF, condition,
+      notMatchedBySourceClauses,
+      uniqueColumnName(SOURCE_ROW_PRESENT_COL, userColumns ++ Seq(rowIdCol, fileNameCol)))
 
-    // Process the matches from the join to record touched files and find multiple matches. A pair
-    // is an effective match when it takes a WHEN MATCHED action; only effective matches can make a
-    // target row ambiguous (Databricks Runtime 16.0+ semantics, see effectiveMatchPredicate).
+    // A pair is an effective match when it takes a WHEN MATCHED action; only effective matches can
+    // make a target row ambiguous (Databricks Runtime 16.0+ semantics, see
+    // effectiveMatchPredicate).
+    val isEffectiveMatch = isMatchedPair &&
+        DFUDFShims.exprToColumn(EqualNullSafe(effectiveMatchPredicate, Literal.TrueLiteral))
+    // Records the touched file names in the accumulator. Its UDF returns 1 for every row, recorded
+    // or not, so the multiple-match checks below count every joined pair. Without WHEN NOT MATCHED
+    // clauses only the rows that take an action are recorded: the effective matches and the
+    // target-only rows that remain. Otherwise, or when every matched pair takes an action, all are.
+    val recordTouchedFile =
+      if (notMatchedClauses.nonEmpty || matchedClauses.exists(_.condition.isEmpty)) {
+        udf(new GpuDeltaRecordTouchedFileNameUDF(touchedFilesAccum)).asNondeterministic()(
+          col(fileNameCol))
+      } else {
+        // The argument is never NULL: the UDF returns NULL rather than 1 for it, and the sums
+        // below would miss the row.
+        udf(new GpuDeltaRecordTouchedFilesStringBoolUDF(touchedFilesAccum)).asNondeterministic()(
+          col(fileNameCol), !isMatchedPair || isEffectiveMatch)
+      }
+
+    // Process the matches from the join to record touched files and find multiple matches.
     val collectTouchedFiles = joinedDF
-        .select(col(rowIdCol), recordTouchedFileName(col(fileNameCol)).as("one"),
-          when(DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
-              .as("effective"))
+        .select(col(rowIdCol), recordTouchedFile.as("one"),
+          when(isEffectiveMatch, lit(1)).otherwise(lit(0)).as("effective"),
+          isMatchedPair.as("pair"))
 
-    // Calculate frequency of matches per target row: all joined pairs and effective pairs
-    val matchedRowCounts = collectTouchedFiles.groupBy(rowIdCol)
+    // Calculate frequency of matches per target row: all joined pairs and effective pairs. A
+    // target-only row is its target row's only joined row and cannot be a multiple match, so it
+    // stays out of the shuffle. Spark does not push the filter below the projection with the
+    // nondeterministic UDF (PushPredicateThroughNonJoin requires deterministic fields), so every
+    // row's file is still recorded.
+    val matchedRowCounts = collectTouchedFiles.filter(col("pair")).groupBy(rowIdCol)
         .agg(sum("one").as("count"), sum("effective").as("effectiveCount"))
 
     // Get multiple matches and simultaneously collect (using touchedFilesAccum) the file names
@@ -788,8 +826,11 @@ case class GpuMergeIntoCommand(
     hasNonEffectiveDuplicateMatches = matchedPairs - matchedRows > effectiveDuplicates
     checkMultipleMatches(spark, effectiveDuplicates)
 
-    // Every file in fileMatches has at least one joined pair.
-    val touchedAddFiles = fileMatches.map(m => nameToAddFileMap(files.paths(m.fileId))).toSeq
+    // Every file in fileMatches has at least one joined pair. Without WHEN NOT MATCHED clauses, a
+    // file whose pairs all take no action is not touched (see joinToFindTouchedFiles).
+    val touchedAddFiles = fileMatches
+        .filter(m => notMatchedClauses.nonEmpty || m.effectiveRows > 0)
+        .map(m => nameToAddFileMap(files.paths(m.fileId))).toSeq
     logTrace("findTouchedFiles: matched files:\n\t" + touchedAddFiles.map(_.path).mkString("\n\t"))
     // The empty-target check needs only the target rows, not the GPU row index.
     (touchedAddFiles, Dataset.ofRows(spark, buildTargetPlanWithFiles(deltaTxn, dataSkippedFiles)))
@@ -954,9 +995,6 @@ case class GpuMergeIntoCommand(
       DFUDFShims.exprToColumn(generateFilterForModifiedRows(sourceRowPresentCol, None)),
       nameToAddFileMap)
   }
-
-  private def clauseDisjunction(clauses: Seq[DeltaMergeIntoClause]): Expression =
-    clauses.map(_.condition.getOrElse(Literal.TrueLiteral)).reduce(Or)
 
   private def generateFilterForModifiedRows(
       sourceRowPresentCol: String,
@@ -1765,6 +1803,82 @@ object GpuMergeIntoCommand {
       files: GpuDeletionVectorBitmapGenerator.CandidateFiles,
       dvFileIds: Seq[Int],
       nameToAddFileMap: Map[String, AddFile])
+
+  /**
+   * Whether a joined source/target row pair takes a WHEN MATCHED action. Databricks Runtime 16.0
+   * and later report multiple matches only for source rows that satisfy the ON condition and at
+   * least one WHEN MATCHED clause condition (an undefined condition is implicitly true); source
+   * rows that match on ON alone take no action and do not make the target row ambiguous. The
+   * predicate is NULL where no condition is true and one is NULL, which also takes no action.
+   */
+  private[rapids] def effectiveMatchPredicate(
+      matchedClauses: Seq[DeltaMergeIntoMatchedClause]): Expression = {
+    if (matchedClauses.isEmpty) {
+      Literal.FalseLiteral
+    } else {
+      clauseDisjunction(matchedClauses)
+    }
+  }
+
+  /**
+   * The disjunction of the conditions of `clauses`, which must not be empty; an undefined
+   * condition is implicitly true.
+   */
+  private[rapids] def clauseDisjunction(clauses: Seq[DeltaMergeIntoClause]): Expression =
+    clauses.map(_.condition.getOrElse(Literal.TrueLiteral)).reduce[Expression](Or(_, _))
+
+  /**
+   * Whether a target-only row takes a WHEN NOT MATCHED BY SOURCE action: the condition of at least
+   * one such clause is true. An undefined condition is implicitly true; a NULL condition takes no
+   * action, as in the merge processor. Never NULL.
+   */
+  private[rapids] def effectiveNotMatchedBySourcePredicate(
+      notMatchedBySourceClauses: Seq[DeltaMergeIntoNotMatchedBySourceClause]): Expression = {
+    if (notMatchedBySourceClauses.isEmpty) {
+      Literal.FalseLiteral
+    } else {
+      notMatchedBySourceClauses
+          .map(clause =>
+            EqualNullSafe(clause.condition.getOrElse(Literal.TrueLiteral), Literal.TrueLiteral))
+          .reduce[Expression](Or(_, _))
+    }
+  }
+
+  /**
+   * The join of the source with the target on the merge condition by which a MERGE finds the rows
+   * it changes. Without WHEN NOT MATCHED BY SOURCE clauses it is an inner join, and every joined
+   * row is a matched pair. With them it is a right outer join that keeps the matched pairs and
+   * only the target-only rows that take a WHEN NOT MATCHED BY SOURCE action: a target-only row
+   * that takes none is copied unchanged and is its target row's only joined row, so neither the
+   * touched files nor the multiple-match checks need it. `markerCol`, true on every source row,
+   * tells the pairs from the target-only rows, also when every source column of a pair is NULL.
+   *
+   * @param markerCol a column name that neither side has
+   * @param keepPairs false to drop the matched pairs too, when the caller needs only the
+   *                  target-only rows; requires a WHEN NOT MATCHED BY SOURCE clause
+   * @return the joined rows, and whether a joined row is a matched pair
+   */
+  private[rapids] def discoveryJoin(
+      sourceDF: DataFrame,
+      targetDF: DataFrame,
+      condition: Expression,
+      notMatchedBySourceClauses: Seq[DeltaMergeIntoNotMatchedBySourceClause],
+      markerCol: String,
+      keepPairs: Boolean = true): (DataFrame, Column) = {
+    require(keepPairs || notMatchedBySourceClauses.nonEmpty,
+      "Only a MERGE with NOT MATCHED BY SOURCE clauses has target-only rows to keep")
+    if (notMatchedBySourceClauses.isEmpty) {
+      (sourceDF.join(targetDF, DFUDFShims.exprToColumn(condition), "inner"), lit(true))
+    } else {
+      val isMatchedPair = col(markerCol).isNotNull
+      val takesAction = DFUDFShims.exprToColumn(
+        effectiveNotMatchedBySourcePredicate(notMatchedBySourceClauses))
+      val joined = sourceDF.withColumn(markerCol, lit(true))
+          .join(targetDF, DFUDFShims.exprToColumn(condition), "right_outer")
+          .filter(if (keepPairs) isMatchedPair || takesAction else !isMatchedPair && takesAction)
+      (joined, isMatchedPair)
+    }
+  }
 
   /**
    * The merge processor's input, narrowed to the columns its expressions read.

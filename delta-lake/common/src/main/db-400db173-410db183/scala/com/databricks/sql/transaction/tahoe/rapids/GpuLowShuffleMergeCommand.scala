@@ -71,8 +71,7 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.encoders.{ExpressionEncoder, RowEncoder}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference,
-  CaseWhen, EqualNullSafe, Expression, If, IsNull, Literal, NamedExpression, Not, Or,
-  PredicateHelper}
+  CaseWhen, EqualNullSafe, Expression, If, IsNull, Literal, NamedExpression, Not, PredicateHelper}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{DeltaMergeAction, DeltaMergeIntoClause,
   DeltaMergeIntoMatchedClause, DeltaMergeIntoMatchedDeleteClause,
@@ -342,8 +341,10 @@ case class GpuLowShuffleMergeCommand(
     metrics("executionTimeMs").set((System.nanoTime() - startTime) / 1000 / 1000)
     deltaTxn.registerSQLMetrics(spark, metrics - "numTargetRowsInRetentionScan")
 
+    val performedSecondSourceScan = mergeExecutor.performedSecondSourceScan
     // This is a best-effort sanity check.
-    if (metrics("numSourceRowsInSecondScan").value >= 0 &&
+    if (performedSecondSourceScan &&
+      metrics("numSourceRowsInSecondScan").value >= 0 &&
       metrics("numSourceRows").value != metrics("numSourceRowsInSecondScan").value) {
       log.warn(s"Merge source has ${metrics("numSourceRows").value} rows in initial scan but " +
         s"${metrics("numSourceRowsInSecondScan").value} rows in second scan")
@@ -371,7 +372,8 @@ case class GpuLowShuffleMergeCommand(
       matchedClauses,
       notMatchedClauses,
       notMatchedBySourceClauses,
-      deltaTxn.metadata.partitionColumns.nonEmpty)
+      deltaTxn.metadata.partitionColumns.nonEmpty,
+      performedSecondSourceScan)
     recordDeltaEvent(targetDeltaLog, "delta.dml.merge.stats", data = stats)
 
 
@@ -431,6 +433,11 @@ trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging wit
 
   val context: MergeExecutorContext
 
+  /**
+   * Whether `execute` scanned the source a second time, after discovery, so that the MERGE can
+   * compare that scan's row count with the first one's.
+   */
+  def performedSecondSourceScan: Boolean = true
 
   /**
    * Map to get target output attributes by name.
@@ -561,6 +568,9 @@ trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging wit
  * This will currently only optimize for the case when there is a _single_ notMatchedClause.
  */
 class InsertOnlyMergeExecutor(override val context: MergeExecutorContext) extends MergeExecutor {
+  // It scans the source once.
+  override def performedSecondSourceScan: Boolean = false
+
   override def execute(): Seq[FileAction] = {
     context.cmd.recordMergeOperation(sqlMetricName = "rewriteTimeMs") {
 
@@ -699,27 +709,13 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
   // this is the amount of the overcount, so we can subtract it to get a correct final metric.
   private var multipleMatchDeleteOnlyOvercount: Option[Long] = None
 
-  /** Whether a joined pair takes at least one WHEN MATCHED action. */
+  /** See [[GpuMergeIntoCommand.effectiveMatchPredicate]]. */
   private lazy val effectiveMatchPredicate: Expression =
-    if (context.cmd.matchedClauses.isEmpty) {
-      Literal.FalseLiteral
-    } else {
-      context.cmd.matchedClauses
-          .map(_.condition.getOrElse(Literal.TrueLiteral))
-          .reduce((a, b) => Or(a, b))
-    }
+    GpuMergeIntoCommand.effectiveMatchPredicate(context.cmd.matchedClauses)
 
-  /** Whether a target-only row takes at least one WHEN NOT MATCHED BY SOURCE action. */
+  /** See [[GpuMergeIntoCommand.effectiveNotMatchedBySourcePredicate]]. */
   private lazy val effectiveNotMatchedBySourcePredicate: Expression =
-    if (context.cmd.notMatchedBySourceClauses.isEmpty) {
-      Literal.FalseLiteral
-    } else {
-      context.cmd.notMatchedBySourceClauses
-          .map { clause =>
-            EqualNullSafe(clause.condition.getOrElse(TrueLiteral), TrueLiteral): Expression
-          }
-          .reduce((a, b) => Or(a, b))
-    }
+    GpuMergeIntoCommand.effectiveNotMatchedBySourcePredicate(context.cmd.notMatchedBySourceClauses)
 
   // Set when several source rows match one target row on the ON condition but at most one of
   // those joined pairs takes a WHEN MATCHED action. The write pass must retain one pair.
@@ -861,7 +857,22 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
     checkPlanMeta(overridePlan)
   }
 
+  private var wroteChanges = false
+
+  // Without touched files or insert clauses no row changes, and execute skips the write, which
+  // would scan the source only to join it with no target rows.
+  override def performedSecondSourceScan: Boolean = wroteChanges
+
   override def execute(): Seq[FileAction] = {
+    if (touchedFiles.isEmpty && hasNoInserts) {
+      Nil
+    } else {
+      wroteChanges = true
+      writeChanges()
+    }
+  }
+
+  private def writeChanges(): Seq[FileAction] = {
     val newFiles = context.cmd.withStatusCode("DELTA",
       s"Rewriting ${touchedFiles.size} files and saving modified data") {
       val df = planForMergeExecution(touchedFilesWithTemporaryDVs)

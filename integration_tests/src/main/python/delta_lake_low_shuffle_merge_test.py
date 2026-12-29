@@ -215,10 +215,15 @@ def test_delta_merge_not_match_insert_only(spark_tmp_path, spark_tmp_table_facto
 @pytest.mark.parametrize("reader_type", low_shuffle_merge_reader_types, ids=idfn)
 def test_delta_merge_match_delete_only(spark_tmp_path, spark_tmp_table_factory, table_ranges,
                                        use_cdf, partition_columns, num_slices, reader_type):
+    src_range, dest_range = table_ranges
+    # Without a matched row the Databricks low shuffle MERGE touches no file and skips its write.
+    expect_write = bool(set(src_range) & set(dest_range)) or \
+        not supports_databricks_delta_low_shuffle_merge()
     do_test_delta_merge_match_delete_only(spark_tmp_path, spark_tmp_table_factory, table_ranges,
                                           use_cdf, False, partition_columns, num_slices, False,
                                           _delta_merge_conf(reader_type),
-                                          assert_func=_assert_collect_with_counters)
+                                          assert_func=_assert_collect_with_counters,
+                                          expect_write=expect_write)
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake

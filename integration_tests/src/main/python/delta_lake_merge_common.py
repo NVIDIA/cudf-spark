@@ -25,6 +25,32 @@ from spark_session import is_databricks_runtime
 num_slices_to_test = [10] if is_databricks_runtime() else [1, 10]
 
 
+# A MERGE target of 8 files of 1,000 rows each, where file g holds the rows of group g
+# (id DIV 1000), so the groups of a file's rows tell which files a MERGE touched. `v` is 0 and
+# `note` is NULL in group 4 only.
+grouped_merge_target_files = 8
+
+
+def grouped_merge_target(spark):
+    # parallelize splits the rows evenly and in order over the slices, and each slice writes one
+    # file. The columns are nullable, as the source's are, so the table has no NOT NULL
+    # constraints for the MERGE to check.
+    rows = [(key, key // 1000, True, 0, None if key // 1000 == 4 else str(key))
+            for key in range(grouped_merge_target_files * 1000)]
+    return spark.createDataFrame(
+        spark.sparkContext.parallelize(rows, grouped_merge_target_files),
+        "id INT, grp INT, is_current BOOLEAN, v INT, note STRING")
+
+
+def grouped_merge_source(spark, key_ranges):
+    """Source rows (id, grp, v) of a MERGE into `grouped_merge_target`: for each
+    (first id, row count, v) of `key_ranges`, that many consecutive ids with that v."""
+    return spark.createDataFrame(
+        [(key, key // 1000, v) for first, count, v in key_ranges
+         for key in range(first, first + count)],
+        "id INT, grp INT, v INT")
+
+
 def make_df(spark, gen, num_slices):
     return three_col_df(spark, gen, SetValuesGen(StringType(), string.ascii_lowercase),
                         SetValuesGen(StringType(), string.ascii_uppercase), num_slices=num_slices)

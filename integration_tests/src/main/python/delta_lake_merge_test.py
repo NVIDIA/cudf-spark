@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import re
 from contextlib import contextmanager
 
@@ -888,6 +889,237 @@ def test_delta_merge_not_matched_by_source_db173(spark_tmp_path, spark_tmp_table
                            read_delta_path(spark, data_path + "/" + run).orderBy("a").collect()],
             conf=delta_merge_enabled_conf)
         assert_equal(expected, actual)
+
+
+_TOUCHED_FILES_INSERT = ("WHEN NOT MATCHED THEN INSERT (id, grp, is_current, v, note) "
+                         "VALUES (s.id, s.grp, true, s.v, NULL) ")
+# Expires rows 2000..2009 of group 2.
+_TOUCHED_FILES_EXPIRE = ("WHEN NOT MATCHED BY SOURCE AND t.grp = 2 AND t.id < 2010 "
+                         "THEN UPDATE SET t.is_current = false ")
+# The target's v is 0: a source row with v = 1 takes this action, one with v = -1 or NULL does not.
+_TOUCHED_FILES_UPDATE_IF_GREATER = "WHEN MATCHED AND s.v > t.v THEN UPDATE SET t.v = s.v "
+
+# MERGEs into grouped_merge_target ON t.id = s.id: the clauses, the source key ranges, the groups
+# with a changed row, and, where it differs, the groups whose files the GPU MERGE touches.
+_TOUCHED_FILES_MERGES = {
+    "nmbs_update_insert": (
+        "WHEN MATCHED THEN UPDATE SET t.v = s.v " + _TOUCHED_FILES_INSERT + _TOUCHED_FILES_EXPIRE,
+        [(100, 10, 1), (9000, 5, 1)], [0, 2], None),
+    "nmbs_delete_only": (
+        "WHEN NOT MATCHED BY SOURCE AND t.grp = 2 AND t.id < 2010 THEN DELETE",
+        [(100, 10, 1), (9000, 5, 1)], [2], None),
+    "matched_only_conditional": (
+        _TOUCHED_FILES_UPDATE_IF_GREATER,
+        [(100, 5, 1), (3000, 5, -1)], [0], None),
+    "nmbs_matched_conditional_no_insert": (
+        _TOUCHED_FILES_UPDATE_IF_GREATER + _TOUCHED_FILES_EXPIRE,
+        [(100, 5, 1), (3000, 5, -1)], [0, 2], None),
+    # Source rows 3000..3004 match only rows that take no action. The write must see them as
+    # matched, or it would insert them, so the GPU touches their file too.
+    "nmbs_insert_non_effective": (
+        _TOUCHED_FILES_UPDATE_IF_GREATER + _TOUCHED_FILES_INSERT + _TOUCHED_FILES_EXPIRE,
+        [(100, 5, 1), (3000, 5, -1), (9000, 5, 1)], [0, 2], [0, 2, 3]),
+    # The WHEN MATCHED condition is NULL for the matches in group 3, the NOT MATCHED BY SOURCE
+    # condition for every row of group 4: neither takes an action.
+    "null_conditions": (
+        _TOUCHED_FILES_UPDATE_IF_GREATER +
+        "WHEN NOT MATCHED BY SOURCE AND t.note = '2005' THEN DELETE",
+        [(100, 5, 1), (3000, 5, None)], [0, 2], None),
+    # Row 100 matches an effective and a non-effective source row, row 3000 two non-effective ones.
+    "nmbs_duplicates": (
+        _TOUCHED_FILES_UPDATE_IF_GREATER + _TOUCHED_FILES_EXPIRE,
+        [(100, 1, 1), (100, 1, -1), (3000, 1, -1), (3000, 1, -1)], [0, 2], None),
+    "nmbs_duplicates_insert": (
+        _TOUCHED_FILES_UPDATE_IF_GREATER + _TOUCHED_FILES_INSERT + _TOUCHED_FILES_EXPIRE,
+        [(100, 1, 1), (100, 1, -1), (9000, 1, 1)], [0, 2], None),
+    # Only an unconditional DELETE allows several effective matches of a target row.
+    "delete_duplicates_nmbs": (
+        "WHEN MATCHED THEN DELETE " + _TOUCHED_FILES_EXPIRE,
+        [(100, 2, 1), (100, 1, 1)], [0, 2], None),
+}
+_TOUCHED_FILES_CDF_MERGES = ["nmbs_update_insert", "nmbs_duplicates", "nmbs_duplicates_insert"]
+# The logical counters, which do not depend on the touched files. The CPU MERGE reports no source
+# rows for some of the MERGEs, so the GPU's numSourceRows is checked against the source instead.
+_TOUCHED_FILES_ROW_COUNTERS = [
+    "numTargetRowsInserted", "numTargetRowsUpdated", "numTargetRowsDeleted",
+    "numTargetRowsMatchedUpdated", "numTargetRowsMatchedDeleted",
+    "numTargetRowsNotMatchedBySourceUpdated", "numTargetRowsNotMatchedBySourceDeleted"]
+
+
+def _assert_touched_files_merge(spark_tmp_path, spark_tmp_table_factory, merge_condition,
+                                clauses, source_ranges, changed, touched, persistent_dv,
+                                use_cdf=False, files_after_skipping=None):
+    """Runs a MERGE into grouped_merge_target on the CPU and the GPU and compares the results, the
+    tables and the logical counters. `changed` are the groups with a changed row and `touched`
+    the groups whose files the GPU joins with the source to write the changes. Without persistent
+    DVs the MERGE removes the touched files, with them the changed ones, which get a DV. The CPU
+    MERGE removes the changed files, so when they are the touched ones the file counters equal
+    the CPU's too. `files_after_skipping`, if given, is the number of files the GPU MERGE keeps
+    after skipping by statistics."""
+    conf = copy_and_update(_persistent_dv_merge_conf, {
+        "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dv).lower(),
+        # The Databricks runtime filters of the joins stay on the CPU.
+        "spark.rapids.sql.expression.cpuBridge.enabled": "false"})
+    captured_plans = []
+    file_groups = {}
+
+    def groups_by_file(spark, path):
+        rows = read_delta_path(spark, path) \
+            .select(f.input_file_name().alias("file"), "grp").distinct().collect()
+        groups = {os.path.basename(row.file): row.grp for row in rows}
+        assert sorted(groups.values()) == list(range(grouped_merge_target_files)), groups
+        return groups
+
+    def assert_func(do_merge, data_path, conf, expect_write=True):
+        for run in ["CPU", "GPU"]:
+            file_groups[run] = with_cpu_session(
+                lambda spark: groups_by_file(spark, data_path + "/" + run), conf=conf)
+        _assert_merge_capturing_plans(captured_plans)(do_merge, data_path, conf, expect_write)
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=persistent_dv,
+        src_table_func=lambda spark: grouped_merge_source(spark, source_ranges),
+        dest_table_func=grouped_merge_target,
+        merge_sql=f"MERGE INTO {{dest_table}} t USING {{src_table}} s ON {merge_condition} " +
+                  clauses,
+        compare_logs=False, conf=conf, assert_func=assert_func)
+
+    data_path = spark_tmp_path + "/DELTA_DATA"
+
+    def removed_groups(spark, run):
+        logs = read_delta_logs(spark, data_path + "/" + run + "/_delta_log/*.json")
+        merges = [actions for _, actions in sorted(logs.items())
+                  if any(action.get("commitInfo", {}).get("operation") == "MERGE"
+                         for action in actions)]
+        assert len(merges) == 1, sorted(logs)
+        return sorted(file_groups[run][os.path.basename(action["remove"]["path"])]
+                      for action in merges[0] if "remove" in action)
+
+    for run, expected in [("CPU", changed), ("GPU", changed if persistent_dv else touched)]:
+        actual = with_cpu_session(lambda spark: removed_groups(spark, run), conf=conf)
+        assert actual == expected, f"{run} removed the files of groups {actual}, not {expected}"
+
+    # The GPU MERGE joins the source with the touched files only.
+    scanned = [plan_metric(scan, "numFiles")
+               for scan in _merge_join_scans(captured_plans, file_scans_only=True)]
+    assert set(scanned) == {len(touched)}, f"files read by the merge join: {scanned}"
+
+    counters = list(_TOUCHED_FILES_ROW_COUNTERS)
+    if not persistent_dv and touched == changed:
+        counters += ["numTargetFilesRemoved", "numTargetRowsCopied", "numOutputRows"]
+    cpu_metrics, gpu_metrics = [
+        with_cpu_session(lambda spark: _merge_history_metrics(spark, data_path + "/" + run)[-1],
+                         conf=conf)
+        for run in ["CPU", "GPU"]]
+    for key in counters:
+        assert cpu_metrics.get(key) == gpu_metrics.get(key), \
+            f"{key}: CPU {cpu_metrics.get(key)}, GPU {gpu_metrics.get(key)}"
+    source_rows = sum(count for _, count, _ in source_ranges)
+    assert int(gpu_metrics["numSourceRows"]) == source_rows, gpu_metrics
+    if persistent_dv:
+        assert int(gpu_metrics["numTargetDeletionVectorsAdded"]) == len(changed), gpu_metrics
+    else:
+        assert int(gpu_metrics["numTargetFilesRemoved"]) == len(touched), gpu_metrics
+
+    if files_after_skipping is not None:
+        command_plans = [node for plan in captured_plans for node in collect_plan_nodes(plan)
+                         if node.nodeName().startswith("GpuExecute GpuMergeIntoCommand")]
+        assert command_plans, "GPU MERGE command was not captured"
+        actual = plan_metric(command_plans[-1], "numTargetFilesAfterSkipping")
+        assert actual == files_after_skipping, f"files after skipping: {actual}"
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Row-level touched files require Databricks 17.3+")
+@pytest.mark.parametrize("merge_kind,use_cdf",
+                         [(kind, False) for kind in _TOUCHED_FILES_MERGES] +
+                         [(kind, True) for kind in _TOUCHED_FILES_CDF_MERGES], ids=idfn)
+@pytest.mark.parametrize("persistent_dv", [False, True], ids=idfn)
+def test_delta_merge_touched_files_db173(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, use_cdf, persistent_dv):
+    """A MERGE touches only the files with a row that a clause changes, and, with a WHEN NOT
+    MATCHED clause, the files of the matched rows. The rows of the other files stay in place."""
+    clauses, source_ranges, changed, touched = _TOUCHED_FILES_MERGES[merge_kind]
+    _assert_touched_files_merge(
+        spark_tmp_path, spark_tmp_table_factory, "t.id = s.id", clauses, source_ranges,
+        changed, touched or changed, persistent_dv, use_cdf=use_cdf)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Row-level touched files require Databricks 17.3+")
+@pytest.mark.parametrize("clauses", [
+    _TOUCHED_FILES_UPDATE_IF_GREATER,
+    _TOUCHED_FILES_UPDATE_IF_GREATER +
+    "WHEN NOT MATCHED BY SOURCE AND t.note = 'none' THEN DELETE"],
+    ids=["matched_only", "not_matched_by_source"])
+@pytest.mark.parametrize("persistent_dv", [False, True], ids=idfn)
+def test_delta_merge_without_changes_db173(spark_tmp_path, spark_tmp_table_factory, clauses,
+                                           persistent_dv):
+    """A MERGE whose matched and target-only rows take no action touches no file and writes
+    nothing, so it does not scan the source again, and failIfSourceChanged has nothing to
+    compare."""
+    conf = copy_and_update(_persistent_dv_merge_conf, {
+        "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dv).lower(),
+        "spark.databricks.delta.merge.failIfSourceChanged": "true"})
+    captured_plans = []
+
+    def assert_func(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+
+        def gpu_merge(spark):
+            with _assert_discovery_dvs_unpersisted(spark):
+                return do_merge(spark, data_path + "/GPU")
+
+        gpu_result = assert_rapids_delta_write(
+            gpu_merge, conf=conf, required_gpu_classes=[],
+            expected_command="GpuMergeIntoCommand", captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=False, enable_deletion_vectors=persistent_dv,
+        src_table_func=lambda spark: grouped_merge_source(spark, [(3000, 5, -1)]),
+        dest_table_func=grouped_merge_target,
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " + clauses,
+        compare_logs=False, conf=conf, assert_func=assert_func)
+
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    assert not any(callback.contains(plan, "GpuRapidsProcessDeltaMergeJoinExec")
+                   for plan in captured_plans), "The GPU MERGE ran its write"
+    logs = with_cpu_session(
+        lambda spark: read_delta_logs(spark, spark_tmp_path + "/DELTA_DATA/GPU/_delta_log/*.json"),
+        conf=conf)
+    actions = [action for _, log in sorted(logs.items()) for action in log]
+    assert not [action for action in actions if "remove" in action], "The GPU MERGE removed files"
+    assert len([action for action in actions if "add" in action]) == grouped_merge_target_files
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Row-level touched files require Databricks 17.3+")
+def test_delta_merge_insert_only_without_second_scan_db173(spark_tmp_path,
+                                                           spark_tmp_table_factory):
+    """An insert-only MERGE scans the source once, so failIfSourceChanged has no second scan to
+    compare."""
+    conf = copy_and_update(_persistent_dv_merge_conf, {
+        "spark.databricks.delta.merge.failIfSourceChanged": "true"})
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=False, enable_deletion_vectors=False,
+        src_table_func=lambda spark: grouped_merge_source(spark, [(3000, 5, 1), (9000, 5, 1)]),
+        dest_table_func=grouped_merge_target,
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " +
+                  _TOUCHED_FILES_INSERT,
+        compare_logs=False, conf=conf, assert_func=_assert_merge_capturing_plans([]))
 
 
 @allow_non_gpu(*delta_meta_allow)
@@ -3338,6 +3570,51 @@ def test_delta_merge_dv_null_safe_unmatched_source_ansi(
     assert sorted(rows, key=lambda row: (row[0] is None, row[0] or 0)) == [
         (1, 1), (2, 20), (None, 0)]
     assert dv_count > 0
+
+
+@allow_non_gpu("EmptyRelationExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.parametrize("persistent_dv", [False, True], ids=idfn)
+def test_delta_merge_no_touched_files_skips_write(
+        spark_tmp_path, spark_tmp_table_factory, persistent_dv):
+    """A MERGE without insert clauses whose source matches no target row has nothing to write.
+    It must skip the write, whose second source scan can count fewer rows than the first once
+    AQE drops the join with the empty target, and the check that compares the two scans, which
+    failIfSourceChanged turns into an error."""
+    conf = copy_and_update(_persistent_dv_merge_conf, {
+        "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dv).lower(),
+        "spark.databricks.delta.merge.failIfSourceChanged": "true",
+        "spark.sql.adaptive.enabled": "true",
+        # Persistent DVs then come from a second join, as without discovery DVs.
+        _DISCOVERY_DV_CONF: "false"})
+    captured_plans = []
+
+    def assert_func(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+        # Only the join that finds the touched files runs: there is no Delta write to require.
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            required_gpu_classes=[], expected_command="GpuMergeIntoCommand",
+            captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory, use_cdf=False,
+        enable_deletion_vectors=persistent_dv,
+        src_table_func=lambda spark: spark.range(1000, 1100).selectExpr(
+            "CAST(id AS INT) AS k", "CAST(id AS INT) AS v"),
+        dest_table_func=lambda spark: spark.range(0, 100, 1, 4).selectExpr(
+            "CAST(id AS INT) AS k", "CAST(id AS INT) AS v"),
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.k = s.k "
+                  "WHEN MATCHED THEN UPDATE SET t.v = s.v",
+        compare_logs=False, conf=conf, assert_func=assert_func)
+    assert not any(node.getClass().getSimpleName() == "GpuRapidsProcessDeltaMergeJoinExec"
+                   for plan in captured_plans
+                   for node in collect_plan_nodes(plan, include_wrapped=True)), \
+        "The MERGE planned its write without touched files"
 
 
 @allow_non_gpu("BroadcastHashJoinExec", "BroadcastExchangeExec",

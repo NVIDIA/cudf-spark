@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids.delta
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream}
 
-import ai.rapids.cudf.{ColumnVector, Scalar, Table}
+import ai.rapids.cudf.{ColumnVector, DType, Scalar, Table}
 import ai.rapids.cudf.Table.DuplicateKeepOption
 import com.nvidia.spark.RapidsUDF
 import com.nvidia.spark.rapids.Arm.withResource
@@ -64,44 +64,54 @@ class GpuDeltaRecordTouchedFileNameUDF(accum: AccumulatorV2[String, java.util.Se
   }
 }
 
+/**
+ * Records the file names of the rows whose `shouldRecord` is true. Returns 1 for every row,
+ * recorded or not, so that callers can count the rows by summing the results. A NULL
+ * `shouldRecord` records nothing, and Spark's null-input handling of the primitive argument makes
+ * the result NULL for that row, on the CPU and the GPU.
+ */
 class GpuDeltaRecordTouchedFilesStringBoolUDF(accum: AccumulatorV2[String, java.util.Set[String]])
   extends Function2[String, Boolean, Int] with RapidsUDF with Serializable {
 
-  override def apply(fileName: String, shouldRecord: Boolean = true): Int = {
+  override def apply(fileName: String, shouldRecord: Boolean): Int = {
     if (shouldRecord) {
       accum.add(fileName)
-      1
-    } else {
-      0
     }
+    1
   }
 
   override def evaluateColumnar(numRows: Int, args: ColumnVector*): ColumnVector = {
-    require(args.length == 2, s"Expected two argument, received ${args.length}")
+    require(args.length == 2, s"Expected two arguments, received ${args.length}")
     val fileName = args(0)
     val shouldRecord = args(1)
-    require(numRows == fileName.getRowCount,
-      s"Expected $numRows rows, received ${fileName.getRowCount}")
-    withResource(new Table(args: _*)) { t =>
-      withResource(t.filter(shouldRecord)) { filteredTable =>
-        val hostData =
+    require(numRows == fileName.getRowCount && numRows == shouldRecord.getRowCount,
+      s"Expected $numRows rows, received ${fileName.getRowCount} and ${shouldRecord.getRowCount}")
+    require(shouldRecord.getType == DType.BOOL8,
+      s"Expected a BOOL8 flag, received ${shouldRecord.getType}")
+    // A reduction first: often no row of the batch is to be recorded, and then the file names
+    // need no filter and no copy to the host.
+    val anyToRecord = withResource(shouldRecord.any()) { s => s.isValid && s.getBoolean }
+    if (anyToRecord) {
+      val hostData = withResource(new Table(fileName)) { t =>
+        withResource(t.filter(shouldRecord)) { filteredTable =>
           withResource(filteredTable.dropDuplicates(Array(0), DuplicateKeepOption.KEEP_ANY, true)) {
             _.getColumn(0).copyToHost()
           }
-        withResource(hostData) { _ =>
-          (0 until hostData.getRowCount.toInt).foreach { i =>
-            val str = if (hostData.isNull(i)) {
-              null
-            } else {
-              hostData.getJavaString(i)
-            }
-            accum.add(str)
-          }
-        }
-        withResource(Scalar.fromInt(1)) { one =>
-          ColumnVector.fromScalar(one, fileName.getRowCount.toInt)
         }
       }
+      withResource(hostData) { _ =>
+        (0 until hostData.getRowCount.toInt).foreach { i =>
+          val str = if (hostData.isNull(i)) {
+            null
+          } else {
+            hostData.getJavaString(i)
+          }
+          accum.add(str)
+        }
+      }
+    }
+    withResource(Scalar.fromInt(1)) { one =>
+      ColumnVector.fromScalar(one, fileName.getRowCount.toInt)
     }
   }
 }
