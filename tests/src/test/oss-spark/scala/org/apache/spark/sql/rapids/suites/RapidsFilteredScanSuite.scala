@@ -17,6 +17,7 @@
 package org.apache.spark.sql.rapids.suites
 
 import com.nvidia.spark.rapids.{GpuProjectExec, GpuRowToColumnarExec}
+import org.scalatest.Ignore
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.{DataSourceScanExec, SparkPlan}
@@ -24,6 +25,7 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.utils.{RapidsQueryTestUtil, RapidsSQLTestsTrait, SharedSuite,
   SuiteTestSettings}
+import org.apache.spark.sql.rapids.utils.RapidsTestConstants.RAPIDS_TEST
 import org.apache.spark.sql.sources.{ColumnsRequired, EqualTo, Filter, FilteredScanSuite,
   FiltersPushed, LessThan}
 
@@ -125,6 +127,15 @@ class RapidsFilteredScanSuite
     Set("a", "b"),
     Set(LessThan("b", 16)))
 
+  testRapids("every excluded Spark pushdown case has a runnable GPU replacement") {
+    val prefix = RapidsFilteredScanSuite.pushDownPrefix
+    val sparkCases = testNames.filter(_.startsWith(prefix))
+    val ignored = tags.collect { case (name, ts) if ts.contains(classOf[Ignore].getName) => name }
+    val gpuCases = (testNames -- ignored).filter(_.startsWith(RAPIDS_TEST + prefix))
+    assert(sparkCases.nonEmpty)
+    assert(gpuCases.map(_.stripPrefix(RAPIDS_TEST)) === sparkCases)
+  }
+
   private def testRapidsPushDown(
       sqlString: String,
       expectedCount: Int,
@@ -203,9 +214,11 @@ class RapidsFilteredScanSuite
 
 object RapidsFilteredScanSuite
     extends SuiteTestSettings[RapidsFilteredScanSuite](strictGpuValidation = false) {
+  private val pushDownPrefix = "PushDown Returns "
+
   suite
     .excludeByPrefix(
-      "PushDown Returns ",
+      pushDownPrefix,
       ADJUST_UT(
         "Replaced by testRapids coverage that executes the full query plan, requires " +
           "GpuRowToColumnarExec and GpuProjectExec, and preserves the pushdown, required-column, " +

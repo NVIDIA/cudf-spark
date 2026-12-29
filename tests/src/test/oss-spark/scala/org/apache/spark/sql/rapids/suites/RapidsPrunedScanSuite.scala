@@ -17,10 +17,12 @@
 package org.apache.spark.sql.rapids.suites
 
 import com.nvidia.spark.rapids.{GpuProjectExec, GpuRowToColumnarExec}
+import org.scalatest.Ignore
 
 import org.apache.spark.sql.execution.{DataSourceScanExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, SharedSuite, SuiteTestSettings}
+import org.apache.spark.sql.rapids.utils.RapidsTestConstants.RAPIDS_TEST
 import org.apache.spark.sql.sources.PrunedScanSuite
 
 class RapidsPrunedScanSuite
@@ -43,6 +45,20 @@ class RapidsPrunedScanSuite
   testRapidsPruning("SELECT a FROM oneToTenPruned WHERE rand(11) > 0.5", "a")
   testRapidsPruning("SELECT a, rand(7) FROM oneToTenPruned WHERE rand(11) > 0.5", "a")
   testRapidsPruning("SELECT a, rand(7) FROM oneToTenPruned WHERE b > 5", "a", "b")
+
+  testRapids("every excluded Spark pruning case has a runnable GPU replacement") {
+    val prefix = RapidsPrunedScanSuite.pruningPrefix
+    val sparkCases = testNames.filter(_.startsWith(prefix))
+    val ignored = tags.collect { case (name, ts) if ts.contains(classOf[Ignore].getName) => name }
+    val gpuCases = (testNames -- ignored).filter(_.startsWith(RAPIDS_TEST + prefix))
+    assert(sparkCases.nonEmpty)
+    // Only the GPU replacements seed Spark's rand() expressions. Preserve duplicate names
+    // after removing the seeds so two replacements cannot cover a single Spark case.
+    val normalized = gpuCases.toSeq.map { name =>
+      name.stripPrefix(RAPIDS_TEST).replace("rand(7)", "rand()").replace("rand(11)", "rand()")
+    }
+    assert(normalized.sorted === sparkCases.toSeq.sorted)
+  }
 
   private def testRapidsPruning(sqlString: String, expectedColumns: String*): Unit = {
     testRapids(s"Columns output ${expectedColumns.mkString(",")}: $sqlString") {
@@ -103,9 +119,11 @@ class RapidsPrunedScanSuite
 
 object RapidsPrunedScanSuite
     extends SuiteTestSettings[RapidsPrunedScanSuite](strictGpuValidation = false) {
+  private val pruningPrefix = "Columns output "
+
   suite
     .excludeByPrefix(
-      "Columns output ",
+      pruningPrefix,
       ADJUST_UT(
         "Replaced by testRapids coverage that executes the full query plan, requires " +
           "GpuRowToColumnarExec and GpuProjectExec, and preserves the source-column and " +
