@@ -130,7 +130,8 @@ def test_delta_write_statistics_quoted_column_names(spark_tmp_path):
     with_cpu_session(lambda spark: assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path))
 
 
-@allow_non_gpu("AppendDataExecV1", "CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@allow_non_gpu_conditional(is_databricks173_or_later(), "AppendDataExecV1")
 @delta_lake
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -338,8 +339,17 @@ def test_delta_write_explicit_stats_columns_edge_cases(spark_tmp_path, edge_case
              "named_struct('low', id, 'high', id + 10L, 'flag', id % 2 = 0) AS nested")
          .coalesce(1).write.format("delta").mode("append").save(path))
 
+    def check_edge_case_plan(callback, plans):
+        assert len(plans) > 0, f"No execution plans captured for {edge_case}"
+        assert any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans), \
+            f"{edge_case} did not execute GpuRapidsDeltaWriteExec"
+        assert not any(callback.didFallBack(plan, "RapidsDeltaWriteExec") for plan in plans), \
+            f"{edge_case} fell back to CPU RapidsDeltaWriteExec"
+
     assert_gpu_and_cpu_writes_are_equal_collect(
-        write, read_delta_path, data_path, conf=conf)
+        write, read_delta_path, data_path, conf=conf,
+        required_gpu_classes=["GpuRapidsDeltaWriteExec"],
+        plan_assertion=check_edge_case_plan)
 
     def check(spark):
         assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path)
@@ -414,7 +424,10 @@ def test_delta_write_explicit_stats_columns_physical_name_collision(spark_tmp_pa
     with_cpu_session(lambda spark: append(spark, data_path + "/CPU", cpu_phys_a), conf=conf)
     assert_rapids_delta_write(
         lambda spark: append(spark, data_path + "/GPU", gpu_phys_a),
-        conf=conf, require_non_empty=True)
+        conf=conf,
+        require_non_empty=True,
+        required_gpu_classes=["GpuRapidsDeltaWriteExec"],
+        forbidden_cpu_fallback_classes=["RapidsDeltaWriteExec"])
 
     def check(spark):
         def read_logical_stats(path):
