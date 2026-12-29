@@ -220,7 +220,9 @@ object GpuVariantGet extends Logging {
         GpuVariantTimestamp.decode(extraction, timeZoneId, castStringToTimestamp)
       case ByteType | ShortType | IntegerType | LongType =>
         // The INT64 cast accepts every encoded integer width (NVIDIA/cudf#25770). A value outside
-        // the target's range still counts as covered, and narrowInteger turns it into NULL.
+        // the target's range still counts as covered, and narrowInteger turns it into NULL. A cast
+        // straight to a narrower type would need the cast's status to tell such a value from a
+        // type mismatch.
         withResource(VariantUtils.castVariantValue(extraction.getValue, DType.INT64)) { longs =>
           if (covered(longs)) Some(narrowInteger(longs, dt)) else None
         }

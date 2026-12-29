@@ -247,9 +247,16 @@ class GpuVariantGetSuite extends AnyFunSuite {
   }
 
   test("integer targets decode every width and read out-of-range values as null on the GPU") {
-    val numbers = Seq(-3000000000L -> 8, -40000L -> 4, -300L -> 2, -9L -> 1,
-      7L -> 1, 300L -> 2, 40000L -> 4, 3000000000L -> 8, 7L -> 8)
-    withVariant(numbers.map { case (n, width) => integerObject(n, width) }) { variant =>
+    val boundaries = Seq[(Long, Long)]((Byte.MinValue, Byte.MaxValue),
+      (Short.MinValue, Short.MaxValue), (Int.MinValue, Int.MaxValue)).flatMap {
+      case (min, max) => Seq(min - 1, min, max, max + 1)
+    } ++ Seq(Long.MinValue, Long.MaxValue) // No encoded integer lies outside these two.
+    val values = Seq(-3000000000L, -40000L, -300L, -9L, 0L, 7L, 300L, 40000L, 3000000000L)
+    // Each value is encoded in every width that can hold it, not only in the smallest one.
+    val encodings = (values ++ boundaries).flatMap { n =>
+      Seq(1, 2, 4, 8).filter(width => BigInt(n).bitLength < 8 * width).map(n -> _)
+    }
+    withVariant(encodings.map { case (n, width) => integerObject(n, width) }) { variant =>
       Seq[(DataType, Long, Long, (HostColumnVector, Int) => Long)](
         (ByteType, Byte.MinValue, Byte.MaxValue, _.getByte(_)),
         (ShortType, Short.MinValue, Short.MaxValue, _.getShort(_)),
@@ -258,9 +265,11 @@ class GpuVariantGetSuite extends AnyFunSuite {
         case (dt, min, max, get) =>
           withClue(dt) {
             assert(decodeOrFallback(variant, dt) { host =>
-              numbers.map(_._1).zipWithIndex.foreach { case (n, i) =>
+              assert(host.getType == GpuColumnVector.getNonNestedRapidsType(dt))
+              encodings.zipWithIndex.foreach { case ((n, width), i) =>
                 val expected = if (n >= min && n <= max) Some(n) else None
-                assert((if (host.isNull(i)) None else Some(get(host, i))) == expected)
+                assert((if (host.isNull(i)) None else Some(get(host, i))) == expected,
+                  s"for $n stored in $width bytes")
               }
             }.isDefined)
           }
