@@ -979,7 +979,7 @@ def test_iceberg_variant_write_fallback(spark_tmp_table_factory):
 
 @iceberg_fast_test
 @iceberg
-@allow_non_gpu("AppendDataExec", "ExecutedCommandExec", "DataWritingCommandExec", "WriteFilesExec")
+@allow_non_gpu("AppendDataExec")
 def test_iceberg_insert_into_empty_struct(spark_tmp_table_factory):
     exprs = [
         "if(id > 0, struct(), null)",
@@ -995,7 +995,7 @@ def test_iceberg_insert_into_empty_struct(spark_tmp_table_factory):
             lambda spark, tbl, e=expr: spark.sql(
                 f"INSERT INTO {tbl} SELECT id, {e} AS c FROM range(3)"),
             get_full_table_name(spark_tmp_table_factory),
-            ["AppendDataExec", "ExecutedCommandExec", "DataWritingCommandExec", "WriteFilesExec"],
+            ["AppendDataExec"],
             "Cannot write a schema with an empty group",
             conf=iceberg_write_enabled_conf,
             setup_func=setup_table)

@@ -111,7 +111,7 @@ def test_hive_parquet_ctas_empty_struct(spark_tmp_table_factory, convert_metasto
             lambda spark, tbl, e=expr: spark.sql(
                 f"CREATE TABLE {tbl} STORED AS PARQUET AS SELECT id, {e} AS s FROM range(3)"),
             spark_tmp_table_factory.get(),
-            ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+            "DataWritingCommandExec",
             "Cannot write a schema with an empty group",
             conf=conf)
 
@@ -130,7 +130,7 @@ def test_hive_parquet_insert_empty_struct(spark_tmp_table_factory, convert_metas
             lambda spark, tbl, e=expr: spark.sql(
                 f"INSERT INTO {tbl} SELECT id, {e} AS s FROM range(3)"),
             spark_tmp_table_factory.get(),
-            ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+            "DataWritingCommandExec",
             "Cannot write a schema with an empty group",
             conf=conf,
             setup_func=setup_table)
@@ -146,7 +146,7 @@ def test_hive_parquet_bucketed_write_empty_struct(spark_tmp_table_factory):
         lambda spark, tbl: spark.sql(
             f"INSERT INTO {tbl} SELECT id, if(id > 0, struct(), null) AS s FROM range(3)"),
         spark_tmp_table_factory.get(),
-        ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+        "DataWritingCommandExec",
         "Cannot write a schema with an empty group",
         conf=_write_to_hive_conf,
         setup_func=setup_table)

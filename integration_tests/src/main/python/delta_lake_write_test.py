@@ -97,21 +97,11 @@ _DELTA_EMPTY_STRUCT_EXPRS = [
     ("map_value", "map(id, if(id > 0, struct(), null))"),
 ]
 
-_DELTA_EMPTY_STRUCT_FALLBACK_CLASSES = [
-    "ExecutedCommandExec",
-    "DataWritingCommandExec",
-    "WriteFilesExec",
-    "AtomicCreateTableAsSelectExec",
-    "AppendDataExecV1",
-    "AppendDataExec",
-]
-
-
 _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR = "DELTA_CANNOT_WRITE_EMPTY_SCHEMA"
 _PARQUET_EMPTY_GROUP_ERROR = "Cannot write a schema with an empty group"
 
 
-def _assert_delta_empty_struct_write_error(write_func, base_target, setup_func=None):
+def _assert_delta_empty_struct_write_error(write_func, base_target, fallback_classes, setup_func=None):
     gpu_target = base_target + "_gpu"
     if setup_func is not None:
         try:
@@ -149,7 +139,7 @@ def _assert_delta_empty_struct_write_error(write_func, base_target, setup_func=N
     assert_gpu_write_error_with_capture(
         write_func,
         gpu_target,
-        _DELTA_EMPTY_STRUCT_FALLBACK_CLASSES,
+        fallback_classes,
         _PARQUET_EMPTY_GROUP_ERROR,
         conf=_delta_confs)
 
@@ -162,7 +152,8 @@ def test_delta_write_empty_struct(spark_tmp_path):
         def write(spark, path, e=expr):
             # A failed Delta write may leave a log directory. Give each attempt a fresh path.
             spark.range(3).selectExpr("id", f"{e} AS c").write.format("delta").save(f"{path}/{uuid4()}")
-        _assert_delta_empty_struct_write_error(write, f"{spark_tmp_path}/empty_struct_{name}")
+        _assert_delta_empty_struct_write_error(
+            write, f"{spark_tmp_path}/empty_struct_{name}", [delta_write_fallback_check])
 
 
 @delta_lake
@@ -174,7 +165,8 @@ def test_delta_sql_write_empty_struct(spark_tmp_table_factory):
         _assert_delta_empty_struct_write_error(
             lambda spark, tbl, e=expr: spark.sql(
                 f"CREATE TABLE {tbl} USING delta AS SELECT id, {e} AS c FROM range(3)"),
-            spark_tmp_table_factory.get())
+            spark_tmp_table_factory.get(),
+            ["AtomicCreateTableAsSelectExec"])
 
         def setup_insert(spark, tbl, e=expr):
             schema = spark.range(1).selectExpr("id", f"{e} AS c").schema
@@ -184,6 +176,7 @@ def test_delta_sql_write_empty_struct(spark_tmp_table_factory):
             lambda spark, tbl, e=expr: spark.sql(
                 f"INSERT INTO {tbl} SELECT id, {e} AS c FROM range(3)"),
             spark_tmp_table_factory.get(),
+            ["AppendDataExecV1", "AppendDataExec"],
             setup_func=setup_insert)
 
 

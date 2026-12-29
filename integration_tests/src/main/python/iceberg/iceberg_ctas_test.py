@@ -54,8 +54,7 @@ _BINARY_CTAS_GEN_LISTS = [
 
 @iceberg_fast_test
 @iceberg
-@allow_non_gpu("AtomicCreateTableAsSelectExec", "AppendDataExec", "ExecutedCommandExec",
-               "DataWritingCommandExec", "WriteFilesExec")
+@allow_non_gpu("AtomicCreateTableAsSelectExec", "AppendDataExec")
 def test_iceberg_ctas_empty_struct(spark_tmp_table_factory):
     exprs = [
         "if(id > 0, struct(), null)",
@@ -68,8 +67,7 @@ def test_iceberg_ctas_empty_struct(spark_tmp_table_factory):
                 f"CREATE TABLE {tbl} USING iceberg {_BASE_TBLPROPS_SQL} AS "
                 f"SELECT id, {e} AS c FROM range(3)"),
             get_full_table_name(spark_tmp_table_factory),
-            ["AtomicCreateTableAsSelectExec", "AppendDataExec", "ExecutedCommandExec",
-             "DataWritingCommandExec", "WriteFilesExec"],
+            ["AtomicCreateTableAsSelectExec"],
             "Cannot write a schema with an empty group",
             conf=iceberg_write_enabled_conf)
 
