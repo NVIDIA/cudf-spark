@@ -254,7 +254,7 @@ private[delta42x] case class GpuDeltaV2Scan(
       val options = cpu.getOptions.asCaseSensitiveMap.asScala.toMap
       val factory = if (rapidsConf.isParquetPerFileReadEnabled) {
         // The native reader removes deleted rows without adding internal output columns.
-        new SparkReaderFactory(format.buildReaderWithPartitionValuesAndMetrics(
+        new SparkReaderFactory(format.buildReaderWithConstantValuesAndMetrics(
           spark, cpu.getDataSchema, cpu.getPartitionSchema, cpu.getReadDataSchema,
           filters.toSeq, options, cpu.getConfiguration, metrics), true)
       } else {

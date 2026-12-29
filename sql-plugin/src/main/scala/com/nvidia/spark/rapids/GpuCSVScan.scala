@@ -428,7 +428,7 @@ case class GpuCSVPartitionReaderFactory(
     val conf = broadcastedConf.value.value
     val reader = new CSVPartitionReader(conf, partFile, dataSchema,
       readDataSchema, parsedOptions, maxReaderBatchSizeRows, maxReaderBatchSizeBytes, metrics)
-    ColumnarPartitionReaderWithPartitionValues.newReader(partFile, reader, partitionSchema,
+    ColumnarPartitionReaderWithConstantValues.newReader(partFile, reader, partitionSchema,
       maxGpuColumnSizeBytes)
   }
 }
