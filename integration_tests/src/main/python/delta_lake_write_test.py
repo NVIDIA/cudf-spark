@@ -112,6 +112,7 @@ _PARQUET_EMPTY_GROUP_ERROR = "Cannot write a schema with an empty group"
 
 
 def _assert_delta_empty_struct_write_error(write_func, base_target, setup_func=None):
+    gpu_target = base_target + "_gpu"
     if setup_func is not None:
         try:
             with_cpu_session(
@@ -121,7 +122,7 @@ def _assert_delta_empty_struct_write_error(write_func, base_target, setup_func=N
             check_exception(cpu_err, _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR)
             collect_data_or_exception(
                 lambda: with_gpu_session(
-                    lambda spark: setup_func(spark, base_target + "_gpu"), conf=_delta_confs),
+                    lambda spark: setup_func(spark, gpu_target), conf=_delta_confs),
                 _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR,
                 expect_exception=True)
             return
@@ -133,25 +134,24 @@ def _assert_delta_empty_struct_write_error(write_func, base_target, setup_func=N
         cpu_err = make_exception_info(ex).exconly()
     assert cpu_err is not None, "Expected empty-struct Delta write to fail on CPU"
 
+    if setup_func is not None:
+        with_cpu_session(lambda spark: setup_func(spark, gpu_target), conf=_delta_confs)
+
     if _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR in cpu_err:
-        if setup_func is not None:
-            with_cpu_session(
-                lambda spark: setup_func(spark, base_target + "_gpu"), conf=_delta_confs)
         collect_data_or_exception(
             lambda: with_gpu_session(
-                lambda spark: write_func(spark, base_target + "_gpu"), conf=_delta_confs),
+                lambda spark: write_func(spark, gpu_target), conf=_delta_confs),
             _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR,
             expect_exception=True)
         return
 
     check_exception(cpu_err, _PARQUET_EMPTY_GROUP_ERROR)
-    assert_gpu_fallback_write_error(
+    assert_gpu_write_error_with_capture(
         write_func,
-        base_target + "_fallback",
+        gpu_target,
         _DELTA_EMPTY_STRUCT_FALLBACK_CLASSES,
         _PARQUET_EMPTY_GROUP_ERROR,
-        conf=_delta_confs,
-        setup_func=setup_func)
+        conf=_delta_confs)
 
 
 @delta_lake

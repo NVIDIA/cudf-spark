@@ -1092,7 +1092,7 @@ def test_parquet_write_empty_struct_falls_back(spark_tmp_path):
         assert_gpu_fallback_write_error(
             write,
             f"{spark_tmp_path}/empty_struct_{name}",
-            ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+            "DataWritingCommandExec",
             "Cannot write a schema with an empty group")
 
 
@@ -1104,7 +1104,7 @@ def test_parquet_sql_write_empty_struct_falls_back(spark_tmp_table_factory):
             lambda spark, tbl, e=expr: spark.sql(
                 f"CREATE TABLE {tbl} USING parquet AS SELECT id, {e} AS c FROM range(3)"),
             base_ctas,
-            ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+            "DataWritingCommandExec",
             "Cannot write a schema with an empty group")
 
         base_insert = spark_tmp_table_factory.get()
@@ -1116,7 +1116,7 @@ def test_parquet_sql_write_empty_struct_falls_back(spark_tmp_table_factory):
             lambda spark, tbl, e=expr: spark.sql(
                 f"INSERT INTO {tbl} SELECT id, {e} AS c FROM range(3)"),
             base_insert,
-            ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+            "DataWritingCommandExec",
             "Cannot write a schema with an empty group",
             setup_func=setup_insert)
 
@@ -1133,12 +1133,12 @@ def test_parquet_write_empty_struct_and_zero_col_legacy_conf_falls_back(spark_tm
             lambda spark, path, e=expr: spark.range(3).selectExpr("id", f"{e} AS s")
                 .write.parquet(path),
             f"{spark_tmp_path}/legacy_{name}",
-            ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+            "DataWritingCommandExec",
             "Cannot write a schema with an empty group",
             conf=legacy_conf)
     assert_gpu_fallback_write_error(
         lambda spark, path: spark.createDataFrame([()], StructType([])).write.parquet(path),
         f"{spark_tmp_path}/legacy_zero_col",
-        ["DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec"],
+        "DataWritingCommandExec",
         "Cannot write a schema with an empty group",
         conf=legacy_conf)
