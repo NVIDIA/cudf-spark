@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable
 
-import ai.rapids.cudf.{CudfException, DType, Table}
+import ai.rapids.cudf.{CudfEvaluationException, DType, Table}
 import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression, JitOperation,
   JitOperator, Literal}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -157,23 +157,20 @@ object GpuAstJitExpression {
         child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
   }
 
-  // cuDF reports checked overflow as a generic CudfException. Let more specific failures
-  // (including retryable OOMs) propagate to their normal handlers.
-  private def tryJit[T](group: Seq[GpuAstJitExpression])(jit: => T): Either[CudfException, T] = {
+  private def catchOverflow[T](jit: => T): Either[CudfEvaluationException, T] = {
     try {
       Right(jit)
     } catch {
-      case e: CudfException if e.getClass == classOf[CudfException] && group.exists { root =>
-          GpuAnsi.needBasicOpOverflowCheck(root.dataType) && root.child.hasSideEffects
-        } => Left(e)
+      case e: CudfEvaluationException
+          if e.getErrorCode == CudfEvaluationException.ARITHMETIC_OVERFLOW => Left(e)
     }
   }
 
   private[rapids] def computeColumns(
       expressions: Seq[GpuAstJitExpression],
-      table: Table): Either[CudfException, ColumnarBatch] = {
+      table: Table): Either[CudfEvaluationException, ColumnarBatch] = {
     require(expressions.nonEmpty, "AST JIT requires at least one expression")
-    tryJit(expressions) {
+    catchOverflow {
       val owner = expressions.head
       val program = owner.getJitProgram(expressions, table)
       owner.withComputeMetrics(table.getRowCount) {
@@ -333,10 +330,12 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
   override def disableTieredProjectCombine: Boolean = true
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector =
-    GpuAstJitExpression.tryJit(Seq(this))(super.columnarEval(batch))
+    GpuAstJitExpression.catchOverflow(super.columnarEval(batch))
       .fold(replay(batch, _), identity)
 
-  private[rapids] def replay(batch: ColumnarBatch, cause: CudfException): GpuColumnVector = {
+  private[rapids] def replay(
+      batch: ColumnarBatch,
+      cause: CudfEvaluationException): GpuColumnVector = {
     try {
       child.columnarEval(batch)
     } catch {

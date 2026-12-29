@@ -174,7 +174,7 @@ object GpuProjectExec {
               RapidsConf.ENABLE_PROJECT_AST_JIT_MULTI_OUTPUT.get(SQLConf.get))
             if (jitGroups.nonEmpty) {
               withResource(ArrayBuffer.empty[ColumnarBatch]) { jitBatches =>
-                type JitColumn = Either[CudfException, GpuColumnVector]
+                type JitColumn = Either[CudfEvaluationException, GpuColumnVector]
                 val jitColumns = new IdentityHashMap[GpuAstJitExpression, ArrayDeque[JitColumn]]()
                 jitGroups.foreach { group =>
                   val batch = GpuAstJitExpression.computeColumns(group, table)
