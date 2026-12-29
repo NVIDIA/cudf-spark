@@ -985,13 +985,14 @@ class GpuDynamicPartitionDataConcurrentWriter(
           (tt.sortTime, tt.sortOpTime)
         }.getOrElse((NoopMetric, NoopMetric))
 
-      val sortIter = GpuOutOfCoreSortIterator(pendingCbsIter ++ iterator,
+      withResource(GpuOutOfCoreSortIterator(pendingCbsIter ++ iterator,
         new GpuSorter(spec.sortOrder, spec.output, Map.empty[String, GpuMetric]),
         GpuSortExec.targetSize(spec.batchSize),
-        sortOpTime, sortMetric, NoopMetric, NoopMetric)
-      while (sortIter.hasNext) {
-        // write with sort-based sequential writer
-        super.write(sortIter.next())
+        sortOpTime, sortMetric, NoopMetric, NoopMetric)) { sortIter =>
+        while (sortIter.hasNext) {
+          // write with sort-based sequential writer
+          super.write(sortIter.next())
+        }
       }
     }
   }
