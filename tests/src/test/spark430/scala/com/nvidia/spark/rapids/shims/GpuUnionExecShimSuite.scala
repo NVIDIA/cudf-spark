@@ -77,4 +77,20 @@ class GpuUnionExecShimSuite extends AnyFunSuite {
     check(UnknownPartitioning(2), HashPartitioning(Seq(b), 2))
     check(HashPartitioning(Seq(a), 2), HashPartitioning(Seq(b), 2), enabled = false)
   }
+
+  test("Spark 4.3 union falls back to UnknownPartitioning on duplicate child output ExprIds") {
+    val conf = new SQLConf()
+    conf.setConf(SQLConf.UNION_OUTPUT_PARTITIONING, true)
+    SQLConf.withExistingConf(conf) {
+      val left = spy(LocalTableScanExec(Seq(a, a), Nil, None))
+      doReturn(HashPartitioning(Seq(a), 4)).when(left).outputPartitioning
+      val b2 = AttributeReference("b2", IntegerType, nullable = true)()
+      val right = spy(LocalTableScanExec(Seq(b, b2), Nil, None))
+      doReturn(HashPartitioning(Seq(b), 4)).when(right).outputPartitioning
+      val children = Seq(left, right)
+      val unionOutput = UnionExec(children).output
+      assert(GpuUnionExecShim.getOutputPartitioning(children, unionOutput, conf) ==
+        UnknownPartitioning(0))
+    }
+  }
 }

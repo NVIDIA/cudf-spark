@@ -47,4 +47,22 @@ class InSubqueryNullabilitySuite extends AnyFunSuite {
       }
     }
   }
+
+  test("GpuInSubqueryExec toString includes child and withNewPlan resets result") {
+    val plan1 = mock[BaseSubqueryExec]
+    val plan2 = mock[BaseSubqueryExec]
+    when(plan1.name).thenReturn("subquery#1")
+    when(plan2.name).thenReturn("subquery#2")
+    val gpuChild = GpuBoundReference(0, IntegerType, nullable = false)(ExprId(1), "lhs")
+    val gpu = GpuInSubqueryExec(gpuChild, plan1, ExprId(0), false, null, Array[Any](1, 2))
+
+    assert(gpu.toString == s"$gpuChild IN subquery#1")
+
+    val updated = gpu.withNewPlan(plan2)
+    assert(updated.plan eq plan2)
+    val ex = intercept[IllegalArgumentException] {
+      updated.columnarEval(null)
+    }
+    assert(ex.getMessage.contains("has not finished"))
+  }
 }

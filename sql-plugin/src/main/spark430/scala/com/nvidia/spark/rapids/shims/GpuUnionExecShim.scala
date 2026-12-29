@@ -139,7 +139,12 @@ object GpuUnionExecShim {
 
   /**
    * Returns the output partitioning for GpuUnionExec.
-   * Mirrors Spark 4.3's UnionExec.outputPartitioning behavior.
+   * Mirrors Spark 4.3's UnionExec.outputPartitioning behavior, with two stricter guards:
+   * - Returns UnknownPartitioning(0) if any child repeats an ExprId in its output, since
+   *   AttributeMap(child.output.zip(unionOutput)) would otherwise map one ExprId ambiguously
+   *   to multiple union output positions.
+   * - Also compares KeyedPartitioning.keyDataTypes in comparePartitioning so KeyedPartitioning
+   *   concatenation only merges InternalRow partition keys with matching key types.
    */
   def getOutputPartitioning(
       children: Seq[SparkPlan],

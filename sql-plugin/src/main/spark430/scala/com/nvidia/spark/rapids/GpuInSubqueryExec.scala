@@ -54,8 +54,9 @@ case class GpuInSubqueryExec(
   override def nullable: Boolean = child.nullable ||
     (!SQLConf.get.getConf(SQLConf.LEGACY_IN_SUBQUERY_NULLABILITY) &&
       plan.output.exists(_.nullable))
-  override def toString: String = s"child IN ${plan.name}"
-  override def withNewPlan(plan: BaseSubqueryExec): GpuInSubqueryExec = copy(plan = plan)
+  override def toString: String = s"$child IN ${plan.name}"
+  override def withNewPlan(plan: BaseSubqueryExec): GpuInSubqueryExec =
+    copy(plan = plan, result = null)
 
   def updateResult(): Unit = {
     val rows = plan.executeCollect()
