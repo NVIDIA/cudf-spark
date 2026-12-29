@@ -802,9 +802,8 @@ class GpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   }
 
   override def cleanupConcatIsDone(): Unit = {
-    // A concat takes every batch, so any left here were gathered before the input failed.
-    batches.safeClose()
-    batches.clear()
+    // A concat takes every batch first, so any left here are from a call that failed before it.
+    try batches.safeClose() finally batches.clear()
   }
 
   private var onDeck: Option[SpillableColumnarBatch] = None
