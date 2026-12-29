@@ -52,7 +52,7 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
       thread.setContextClassLoader(new ClassLoader(null) {})
       val module = moduleClass.getField("MODULE$").get(null)
       Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
-          "isVariantTimestampCudfAvailable").foreach { probe =>
+          "isVariantTimestampCudfAvailable", "isVariantMultiFieldCudfAvailable").foreach { probe =>
         withClue(probe) {
           assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
         }
@@ -158,6 +158,22 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
         assert(fixtureApis(status = status, check = GpuVariantExtraction.hasRequiredApis))
       }
     }
+  }
+
+  test("only combining needs a static extraction that takes a path array and returns results") {
+    def multiField(utils: Class[_]): Boolean =
+      fixtureApis(utils = utils, check = GpuVariantExtraction.hasMultiFieldApis)
+    assert(multiField(classOf[MultiFieldUtils]))
+    assert(fixtureApis(utils = classOf[Utils]))
+    Seq(classOf[Utils], classOf[WrongMultiFieldReturnUtils],
+      classOf[WrongMultiFieldParametersUtils], classOf[NonStaticMultiFieldUtils],
+      classOf[MultiFieldWithoutPlainCastUtils]).foreach { utils =>
+      withClue(utils.getSimpleName)(assert(!multiField(utils)))
+    }
+    assert(!GpuVariantExtraction.hasMultiFieldApis(_ => throw new ClassNotFoundException))
+    assert(!GpuVariantExtraction.hasMultiFieldApis(_ => throw new NoClassDefFoundError))
+    // The cuDF on the test classpath provides it.
+    assert(GpuVariantExtraction.hasMultiFieldApis(loadClass))
   }
 
   test("status extraction capability rejects missing, legacy, and incomplete APIs") {

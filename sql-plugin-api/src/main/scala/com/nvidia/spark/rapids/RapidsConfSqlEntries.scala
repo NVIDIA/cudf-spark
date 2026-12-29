@@ -386,6 +386,20 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
     .booleanConf
     .createWithDefault(true)
 
+  val VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL =
+    conf("spark.cudf.sql.variant.multiField.maxExtraBytesPerCall")
+      .doc("When several try_variant_get expressions over one Variant column are combined, the " +
+        "estimated extra device memory that one cuDF call may use to extract more than one " +
+        "path. Paths that do not fit are extracted by further calls. The estimate is 14 bytes " +
+        "per row for each path after the first, plus the size of the Variant values for each " +
+        "path that contains, or is contained in, another path of the call. It does not include " +
+        "one copy of the Variant values, which is the most that a single path can need, or up " +
+        "to 96 MiB of scratch space. Zero extracts one path per call, unless a batch has no rows.")
+      .internal()
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "The maximum extra bytes per call must not be negative.")
+      .createWithDefault(256L * 1024 * 1024)
+
   val ENABLE_RLIKE_REGEX_REWRITE = conf("spark.cudf.sql.rLikeRegexRewrite.enabled")
       .doc("Enable the optimization to rewrite rlike regex to contains in some cases.")
       .internal()

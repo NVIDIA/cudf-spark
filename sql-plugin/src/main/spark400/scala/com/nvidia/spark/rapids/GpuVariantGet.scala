@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, Expression, Literal,
   NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
+import org.apache.spark.sql.rapids.catalyst.expressions.{GpuCombinable, GpuExpressionCombiner}
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DecimalType, DoubleType,
   FloatType, IntegerType, LongType, ShortType, StringType, TimestampType, VariantType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -106,11 +107,16 @@ case class GpuVariantGet(
     cpuFallback: VariantGet,
     castStringToTimestamp: Boolean = true)
   extends GpuUnaryExpression
+  with GpuCombinable
   with Retryable
   with GpuMetricsInjectable {
 
   override def nullable: Boolean = true
   override def hasSideEffects: Boolean = true
+
+  override def getCombiner(): GpuExpressionCombiner = new VariantGetCombiner(this)
+  // Malformed input raises Spark's error even from a try extraction.
+  override def combineOnlyIfUnconditional: Boolean = true
 
   private var bridgeMetrics: Map[String, GpuMetric] = Map.empty
 
@@ -119,23 +125,28 @@ case class GpuVariantGet(
   }
 
   @transient private lazy val fallbackBridge = {
-    val inputRef = GpuBoundReference(0, child.dataType, child.nullable)(
-      NamedExpression.newExprId, "_variant")
-    val bridge = GpuCpuBridgeExpression(Seq(inputRef), cpuFallback, dataType, nullable)
+    val bridge = GpuCpuBridgeExpression(Seq(GpuVariantGet.inputReference(child)), cpuFallback,
+      dataType, nullable)
     bridge.injectMetrics(bridgeMetrics)
     bridge
   }
 
+  /** See `GpuVariantGet.decodeVariantField`. */
+  private[rapids] def decode(
+      extraction: GpuVariantExtraction.Extraction): Option[ColumnVector] =
+    GpuVariantGet.decodeVariantField(extraction, dataType,
+      Option(cpuFallback).flatMap(_.timeZoneId), castStringToTimestamp)
+
+  private[rapids] def evaluateOnCpu(input: GpuColumnVector): ColumnVector =
+    GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
+
   override def doColumnar(input: GpuColumnVector): ColumnVector = {
     if (!GpuVariantExtraction.supportsLayout(input.getBase)) {
-      GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
+      evaluateOnCpu(input)
     } else {
-      GpuVariantExtraction.extractOrElse(input.getBase, path) { extraction =>
-        GpuVariantGet.decodeVariantField(extraction, dataType,
-          Option(cpuFallback).flatMap(_.timeZoneId), castStringToTimestamp)
-      } {
+      GpuVariantExtraction.extractOrElse(input.getBase, path)(decode) {
         // Extraction and decoding temporaries are released before CPU conversion starts.
-        GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
+        evaluateOnCpu(input)
       }
     }
   }
@@ -165,6 +176,7 @@ object GpuVariantGet extends Logging {
   @volatile private var variantCudfAvailable = false
   @volatile private var variantDecimalCudfAvailable = false
   @volatile private var variantTimestampCudfAvailable = false
+  @volatile private var variantMultiFieldCudfAvailable = false
 
   private def loadCudfClass(name: String): Class[_] =
     Class.forName(name, false, getClass.getClassLoader)
@@ -184,6 +196,17 @@ object GpuVariantGet extends Logging {
   def isVariantTimestampCudfAvailable: Boolean = variantTimestampCudfAvailable || {
     val available = GpuVariantExtraction.hasTimestampApis(loadCudfClass)
     variantTimestampCudfAvailable = available
+    available
+  }
+
+  /** Refers to the only column of an input that holds nothing but the values of `child`. */
+  private[rapids] def inputReference(child: Expression): GpuBoundReference =
+    GpuBoundReference(0, child.dataType, child.nullable)(NamedExpression.newExprId, "_variant")
+
+  /** Whether `try_variant_get`s of one Variant can be combined into one cuDF extraction. */
+  def isVariantMultiFieldCudfAvailable: Boolean = variantMultiFieldCudfAvailable || {
+    val available = GpuVariantExtraction.hasMultiFieldApis(loadCudfClass)
+    variantMultiFieldCudfAvailable = available
     available
   }
 

@@ -56,6 +56,39 @@ public final class VariantApiTestFixtures {
         ColumnView input, DType type, ColumnView prior) { return null; }
   }
 
+  // Multi-path extraction variants. Each adds one method to the accepted Utils, except the last,
+  // which adds a valid one to utils without the plain cast.
+
+  public static class MultiFieldUtils extends Utils {
+    public static Result[] getVariantFieldValuesWithStatus(ColumnView input, String[] paths) {
+      return null;
+    }
+  }
+
+  public static class WrongMultiFieldReturnUtils extends Utils {
+    public static Result getVariantFieldValuesWithStatus(ColumnView input, String[] paths) {
+      return null;
+    }
+  }
+
+  public static class WrongMultiFieldParametersUtils extends Utils {
+    public static Result[] getVariantFieldValuesWithStatus(ColumnView input, String path) {
+      return null;
+    }
+  }
+
+  public static class NonStaticMultiFieldUtils extends Utils {
+    public Result[] getVariantFieldValuesWithStatus(ColumnView input, String[] paths) {
+      return null;
+    }
+  }
+
+  public static class MultiFieldWithoutPlainCastUtils extends StatusCastOnlyUtils {
+    public static Result[] getVariantFieldValuesWithStatus(ColumnView input, String[] paths) {
+      return null;
+    }
+  }
+
   // Plain cast variants, each with a valid status cast.
 
   public static class StatusCastOnlyUtils extends ExtractionOnlyUtils {

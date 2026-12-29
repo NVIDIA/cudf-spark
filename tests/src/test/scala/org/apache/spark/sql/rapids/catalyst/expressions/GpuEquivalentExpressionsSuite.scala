@@ -21,7 +21,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, Expression}
-import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuDecimalMultiply, GpuGreaterThan, GpuLessThanOrEqual, GpuMultiply, GpuSqrt, GpuSubtract}
+import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuDecimalMultiply, GpuGreaterThan, GpuLessThanOrEqual, GpuMultiply, GpuOr, GpuSqrt, GpuSubtract}
 import org.apache.spark.sql.rapids.aggregate.GpuExtractChunk32
 import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringType}
 
@@ -583,6 +583,37 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
     equivalence2.addExprTree(coalesceExpr2)
 
     assert(equivalence2.getAllExprStates().count(_.useCount == 2) == 0)
+  }
+
+  test("Right operands of GpuAnd and GpuOr with side effects are skipped only on request") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    def compare(left: Expression, right: Expression, ansi: Boolean): (Expression, Expression) = {
+      val sum = GpuAdd(left, right, failOnError = ansi)()
+      (sum, GpuGreaterThan(sum, GpuLiteral(0)))
+    }
+    Seq[(Expression, Expression) => Expression](GpuAnd(_, _), GpuOr(_, _)).foreach { op =>
+      Seq(true, false).foreach { ansi =>
+        val (first, isFirst) = compare(a, GpuLiteral(1), ansi)
+        val (second, isSecond) = compare(b, GpuLiteral(2), ansi)
+        val (third, isThird) = compare(a, b, ansi)
+        // A chain nested to the left, one nested to the right, and one in a condition.
+        Seq(op(op(isFirst, isSecond), isThird), op(isFirst, op(isSecond, isThird)),
+          GpuIf(op(isFirst, op(isSecond, isThird)), a, b)).foreach { expr =>
+          withClue(s"ansi=$ansi $expr") {
+            val all = new GpuEquivalentExpressions
+            all.addExprTree(expr)
+            assert(Seq(first, second, third).forall(all.getExprState(_).isDefined))
+            val always = new GpuEquivalentExpressions(skipLazyOperands = true)
+            always.addExprTree(expr)
+            assert(always.getExprState(first).isDefined)
+            // Without side effects, both operands are evaluated for every row.
+            assert(always.getExprState(second).isDefined == !ansi)
+            assert(always.getExprState(third).isDefined == !ansi)
+          }
+        }
+      }
+    }
   }
 
   test("Get Expression Tiers: GpuCoalesce no side effects") {

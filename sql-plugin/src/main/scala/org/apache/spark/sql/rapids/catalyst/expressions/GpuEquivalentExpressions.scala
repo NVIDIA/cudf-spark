@@ -28,13 +28,18 @@ import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, LeafExpression, PlanExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.CudfBinaryPredicateWithSideEffect
 
 /**
  * This class is used to compute equality of (sub)expression trees. Expressions can be added
  * to this class and they subsequently query for expression equality. Expression trees are
  * considered equal if for the same input(s), the same result is produced.
+ *
+ * @param skipLazyOperands whether to skip the right operand of an AND or OR that is evaluated only
+ *                         for the rows that the left operand leaves open, so that what is added is
+ *                         evaluated for every row
  */
-class GpuEquivalentExpressions {
+class GpuEquivalentExpressions(skipLazyOperands: Boolean = false) {
   // For each expression, the set of equivalent expressions.
   private val equivalenceMap = mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
 
@@ -146,6 +151,8 @@ class GpuEquivalentExpressions {
       } else {
         c.children
       }
+    case p: CudfBinaryPredicateWithSideEffect if skipLazyOperands && hasSideEffects(p.right) =>
+      p.left :: Nil
     case other => other.children
   }
 
@@ -401,8 +408,17 @@ object GpuEquivalentExpressions {
         isEnabled
       })
     }
+    // The search above also finds expressions in the right operand of an AND or OR, which may not
+    // run for every row (https://github.com/NVIDIA/cudf-spark/issues/16989).
+    lazy val unconditional = {
+      val found = new GpuEquivalentExpressions(skipLazyOperands = true)
+      exprs.foreach(found.addExprTree(_))
+      found
+    }
+    def canCombine(e: GpuCombinable): Boolean =
+      !e.combineOnlyIfUnconditional || unconditional.getExprState(e).isDefined
     equivalentExpressions.equivalenceMap.values.map(_.expr).foreach {
-      case e: GpuCombinable if isEnabled(e.getClass) =>
+      case e: GpuCombinable if isEnabled(e.getClass) && canCombine(e) =>
         val key = e.getCombiner()
         combinableMap.get(key).map { c =>
           c.addExpression(e)
@@ -473,4 +489,10 @@ trait GpuCombinable extends GpuExpression {
    * Get a combiner that can be used to find candidates to combine
    */
   def getCombiner(): GpuExpressionCombiner
+
+  /**
+   * Whether to combine this only where it is evaluated for every row, because it can raise an
+   * error that a row skipped by an AND or OR must not raise.
+   */
+  def combineOnlyIfUnconditional: Boolean = false
 }
