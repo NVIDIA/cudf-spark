@@ -410,6 +410,8 @@ case class GpuFileSourceScanExec(
     OP_TIME_NEW -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_OP_TIME_NEW),
     NUM_OUTPUT_ROWS -> createMetric(ESSENTIAL_LEVEL, DESCRIPTION_NUM_OUTPUT_ROWS),
     NUM_OUTPUT_BATCHES -> createMetric(MODERATE_LEVEL, DESCRIPTION_NUM_OUTPUT_BATCHES),
+    NUM_COMBINED_FILES -> createMetric(MODERATE_LEVEL, DESCRIPTION_NUM_COMBINED_FILES),
+    NUM_COMBINED_READS -> createMetric(MODERATE_LEVEL, DESCRIPTION_NUM_COMBINED_READS),
     "numFiles" -> createMetric(ESSENTIAL_LEVEL, "number of files read"),
     "metadataTime" -> createTimingMetric(ESSENTIAL_LEVEL, "metadata time"),
     "filesSize" -> createSizeMetric(ESSENTIAL_LEVEL, "size of files read"),

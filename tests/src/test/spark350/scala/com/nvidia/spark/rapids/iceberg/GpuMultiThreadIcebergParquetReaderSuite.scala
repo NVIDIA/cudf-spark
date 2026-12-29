@@ -24,8 +24,8 @@ import java.nio.file.Files
 import java.util.{HashMap => JHashMap}
 import java.util.concurrent.CompletableFuture
 
-import com.nvidia.spark.rapids.{CombineConf, GpuColumnVector, GpuMetric, GpuSemaphore, NoopMetric,
-  PerfIO, PerfIOConf, RmmSparkRetrySuiteBase, ThreadPoolConfBuilder}
+import com.nvidia.spark.rapids.{CombineConf, GpuColumnVector, GpuMetric, GpuSemaphore,
+  LocalGpuMetric, NoopMetric, PerfIO, PerfIOConf, RmmSparkRetrySuiteBase, ThreadPoolConfBuilder}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergFileIO
 import com.nvidia.spark.rapids.iceberg.parquet._
@@ -305,6 +305,8 @@ class GpuMultiThreadIcebergParquetReaderSuite
               hasFilePathMetadata = false,
               hasRowPositionMetadata = false)
           }
+          val combinedFilesMetric = new LocalGpuMetric()
+          val combinedReadsMetric = new LocalGpuMetric()
           val conf = GpuIcebergParquetReaderConf(
             caseSensitive = true,
             hadoopConf,
@@ -317,7 +319,10 @@ class GpuMultiThreadIcebergParquetReaderSuite
             skipReadEstimate = true,
             parquetDebugDumpPrefix = None,
             parquetDebugDumpAlways = false,
-            metrics = Map.empty[String, GpuMetric].withDefaultValue(NoopMetric),
+            metrics = Map[String, GpuMetric](
+              GpuMetric.NUM_COMBINED_FILES -> combinedFilesMetric,
+              GpuMetric.NUM_COMBINED_READS -> combinedReadsMetric
+            ).withDefaultValue(NoopMetric),
             threadConf = threadConf,
             expectedSchema = expectedSchema,
             nameMapping = None,
@@ -359,6 +364,8 @@ class GpuMultiThreadIcebergParquetReaderSuite
                   }
                 }
                 assert(batches.map(_._1).toSeq == Seq(rowCounts.sum))
+                assert(combinedFilesMetric.value == files.size)
+                assert(combinedReadsMetric.value == 1L)
                 val expectedRows = rowCounts.zip(intPartValues).flatMap { case (n, partVal) =>
                   val pOpt = Option(partVal).map(_.longValue())
                   (0 until n).map(i => (pOpt, i.toLong))
