@@ -206,9 +206,8 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
    * What the MERGE discovery join found in one target file.
    *
    * @param fileId the file's index in the MERGE's CandidateFiles
-   * @param matchedPairs number of joined (source row, target row) pairs
-   * @param effectivePairs number of those pairs that take a WHEN MATCHED action
-   * @param matchedRows number of distinct target rows in any pair
+   * @param effectivePairs number of joined (source row, target row) pairs that take a WHEN
+   *                       MATCHED action
    * @param effectiveRows number of distinct target rows in an effective pair
    * @param modifiedRows number of target rows that the MERGE updates or deletes: the rows in an
    *                     effective pair and the rows without a source match that a WHEN NOT
@@ -219,49 +218,41 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
    */
   case class MergeFileMatches(
       fileId: Int,
-      matchedPairs: Long,
       effectivePairs: Long,
-      matchedRows: Long,
       effectiveRows: Long,
       modifiedRows: Long,
       modifiedRowsBitmap: Array[Byte])
 
   /**
-   * What one task saw of one file in the MERGE discovery join: the matched and the effective pair
-   * counts, and the serialized partial bitmaps of the target rows in an effective pair, in another
-   * pair, and without a source match that a WHEN NOT MATCHED BY SOURCE clause modifies (each null
-   * when there are none). It is a tuple, not a case class, because it is shuffled: Spark's Kryo
-   * setup registers the tuples, so Kryo neither writes a class name in every record nor fails
+   * What one task saw of one file in the MERGE discovery join: the effective pair count, and the
+   * serialized partial bitmaps of the target rows in an effective pair and without a source match
+   * that a WHEN NOT MATCHED BY SOURCE clause modifies (each null when there are none). It is a
+   * tuple, not a case class, because it is shuffled: Spark's Kryo setup registers the tuples, so
+   * Kryo does not write a class name in every record. This covers only the shuffle: the per-file
+   * MergeFileMatches that are persisted and collected are not registered, so the MERGE still fails
    * under spark.kryo.registrationRequired.
    */
-  private type PartialFileMatches = (Long, Long, Array[Byte], Array[Byte], Array[Byte])
+  private type PartialFileMatches = (Long, Array[Byte], Array[Byte])
 
   /** The rows of the discovery join that one task saw for one file. */
   private class FileMatchBuilder {
-    private var matchedPairs = 0L
     private var effectivePairs = 0L
     // Each bitmap is allocated with its first row.
     // Target rows in a pair that takes a WHEN MATCHED action.
     private var effectiveRows: PartialBitmap = _
-    // Target rows in a pair that takes no WHEN MATCHED action.
-    private var otherRows: PartialBitmap = _
     // Target rows without a source match that a WHEN NOT MATCHED BY SOURCE clause modifies.
     private var targetOnlyRows: PartialBitmap = _
 
     def add(rowIndex: Long, kind: Int): Unit = kind match {
       case MergeRowKind.PairWithAction =>
-        matchedPairs += 1
         effectivePairs += 1
         if (effectiveRows == null) {
           effectiveRows = new PartialBitmap()
         }
         effectiveRows.add(rowIndex)
       case MergeRowKind.PairWithoutAction =>
-        matchedPairs += 1
-        if (otherRows == null) {
-          otherRows = new PartialBitmap()
-        }
-        otherRows.add(rowIndex)
+        // Only puts the file in the result: with insert clauses the write reads it (see
+        // GpuMergeIntoCommand.joinToFindTouchedRows).
       case MergeRowKind.TargetOnlyWithAction =>
         if (targetOnlyRows == null) {
           targetOnlyRows = new PartialBitmap()
@@ -272,23 +263,21 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
     }
 
     def result: PartialFileMatches = (
-      matchedPairs,
       effectivePairs,
       if (effectiveRows != null) effectiveRows.toBytes else null,
-      if (otherRows != null) otherRows.toBytes else null,
       if (targetOnlyRows != null) targetOnlyRows.toBytes else null)
   }
 
   /**
-   * Builds, from the MERGE discovery join, the pair counts of every file with a joined row and the
-   * bitmap of its target rows that the MERGE updates or deletes.
+   * Builds, from the MERGE discovery join, the effective pair and row counts of every file with a
+   * joined row and the bitmap of its target rows that the MERGE updates or deletes.
    *
-   * `joinedRows` has one row per joined pair, and one per target row without a source match that
-   * a WHEN NOT MATCHED BY SOURCE clause modifies: the file ID (long), the target row's physical
-   * row index (long) and the row's kind (int, one of MergeRowKind). Each task builds small
-   * partial bitmaps per file; one shuffle combines them per file. The counts are exact sums over
-   * the pairs and the row counts are cardinalities of the combined bitmaps, so they do not depend
-   * on how the join distributed the rows over tasks.
+   * `joinedRows` has one row per joined pair that the join keeps, and one per target row without a
+   * source match that a WHEN NOT MATCHED BY SOURCE clause modifies: the file ID (long), the
+   * target row's physical row index (long) and the row's kind (int, one of MergeRowKind). Each
+   * task builds small partial bitmaps per file; one shuffle combines them per file. The counts are
+   * exact sums over the pairs and the row counts are cardinalities of the combined bitmaps, so they
+   * do not depend on how the join distributed the rows over tasks.
    */
   def buildMergeFileMatches(
       spark: SparkSession,
@@ -317,23 +306,14 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
       builders.iterator.map { case (fileId, builder) => fileId -> builder.result }
     }
     partials.groupByKey(bitmapPartitions(spark, fileCount)).map { case (fileId, parts) =>
-      var matchedPairs = 0L
       var effectivePairs = 0L
       val effective = new RoaringBitmapArray()
-      var other: RoaringBitmapArray = null
       var targetOnly: RoaringBitmapArray = null
       parts.foreach {
-        case (partPairs, partEffectivePairs, effectiveBits, otherBits, targetOnlyBits) =>
-          matchedPairs += partPairs
+        case (partEffectivePairs, effectiveBits, targetOnlyBits) =>
           effectivePairs += partEffectivePairs
           if (effectiveBits != null) {
             orInto(effective, effectiveBits)
-          }
-          if (otherBits != null) {
-            if (other == null) {
-              other = new RoaringBitmapArray()
-            }
-            orInto(other, otherBits)
           }
           if (targetOnlyBits != null) {
             if (targetOnly == null) {
@@ -343,12 +323,6 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
           }
       }
       val effectiveRows = effective.cardinality
-      val matchedRows = if (other == null) {
-        effectiveRows
-      } else {
-        other.or(effective)
-        other.cardinality
-      }
       val modified = if (targetOnly == null) {
         effective
       } else {
@@ -362,8 +336,7 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
       } else {
         null
       }
-      MergeFileMatches(fileId, matchedPairs, effectivePairs, matchedRows, effectiveRows,
-        modifiedRows, bitmap)
+      MergeFileMatches(fileId, effectivePairs, effectiveRows, modifiedRows, bitmap)
     }
   }
 

@@ -896,7 +896,7 @@ def test_delta_merge_not_matched_by_source_db173(spark_tmp_path, spark_tmp_table
 
 # MERGEs into grouped_merge_target ON t.id = s.id: the clauses, the source key ranges, the groups
 # with a changed row, and, where it differs, the groups whose files the GPU MERGE touches. The
-# clauses are shared with the low shuffle MERGE tests (delta_lake_merge_common.py).
+# clauses are in delta_lake_merge_common.py.
 _TOUCHED_FILES_MERGES = {
     "nmbs_update_insert": (
         "WHEN MATCHED THEN UPDATE SET t.v = s.v " + touched_files_insert + touched_files_expire,
@@ -933,8 +933,8 @@ _TOUCHED_FILES_MERGES = {
         "WHEN MATCHED THEN DELETE " + touched_files_expire,
         [(100, 2, 1), (100, 1, 1)], [0, 2], None),
     # Without a WHEN MATCHED clause the matched rows of group 0 take no action, but the write must
-    # still see them as matched, or it would insert their source rows, so without persistent DVs
-    # the GPU touches their file too.
+    # still see them as matched, or it would insert their source rows, so the GPU write reads
+    # their file too, and without persistent DVs rewrites it.
     "nmbs_insert_without_matched": (
         touched_files_insert + touched_files_expire,
         [(100, 5, 1), (9000, 5, 1)], [2], [0, 2]),
@@ -1059,8 +1059,13 @@ def _assert_touched_files_merge(spark_tmp_path, spark_tmp_table_factory, merge_c
         cpu_result = run_capturing_plans(
             lambda: with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf),
             captured_plans["CPU"])
+
+        def gpu_merge(spark):
+            with _assert_discovery_dvs_unpersisted(spark):
+                return do_merge(spark, data_path + "/GPU")
+
         gpu_result = assert_rapids_delta_write(
-            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            gpu_merge, conf=conf,
             required_gpu_classes=delta_write if expect_write else [],
             expected_command="GpuMergeIntoCommand", captured_plans_out=captured_plans["GPU"])
         assert_equal(cpu_result, gpu_result)
@@ -1100,6 +1105,10 @@ def _assert_touched_files_merge(spark_tmp_path, spark_tmp_table_factory, merge_c
         assert set(dv_groups[run]) <= (set(changed) if persistent_dv else set()), \
             f"{run} added DVs to the files of groups {dv_groups[run]}"
 
+    # Every MERGE here has WHEN MATCHED or NOT MATCHED BY SOURCE clauses, so with persistent DVs
+    # discovery builds them (and the GPU run above checked that they were released).
+    has_ids = _has_discovery_file_ids(captured_plans["GPU"])
+    assert has_ids == persistent_dv, f"Discovery deletion vectors built: {has_ids}"
     if not expect_write:
         assert not _has_gpu_merge_write(captured_plans["GPU"]), \
             "The GPU MERGE planned its write without touched files"
@@ -1244,6 +1253,9 @@ def test_delta_merge_without_changes_db173(spark_tmp_path, spark_tmp_table_facto
     callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
     assert not any(callback.contains(plan, "GpuRapidsProcessDeltaMergeJoinExec")
                    for plan in captured_plans), "The GPU MERGE ran its write"
+    # With persistent DVs discovery builds them, and gpu_merge checked that they were released.
+    has_ids = _has_discovery_file_ids(captured_plans)
+    assert has_ids == persistent_dv, f"Discovery deletion vectors built: {has_ids}"
     logs = with_cpu_session(
         lambda spark: read_delta_logs(spark, spark_tmp_path + "/DELTA_DATA/GPU/_delta_log/*.json"),
         conf=conf)
@@ -1363,6 +1375,24 @@ def test_delta_merge_matched_condition_ansi_cast_db173(
     """Under ANSI, the CPU MERGE does not evaluate the WHEN MATCHED condition, which casts `code`,
     for the target rows without a match, whose `code` is not a number, and succeeds. The GPU MERGE
     must succeed with the same result and table (ansi_cast_matched_merges)."""
+    _assert_classic_ansi_cast_merge(spark_tmp_path, spark_tmp_table_factory, merge_kind, dv_mode)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Row-level touched files require Databricks 17.3+")
+# With only insert clauses, writeDVs builds no DV, so the second-join mode takes the path of
+# discovery_dvs.
+@pytest.mark.parametrize("merge_kind", list(ansi_insert_condition_merges), ids=idfn)
+@pytest.mark.parametrize("dv_mode", ["no_dvs", "discovery_dvs"], ids=idfn)
+def test_delta_merge_not_matched_condition_ansi_db173(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, dv_mode):
+    """Under ANSI, the CPU MERGE with only insert clauses does not evaluate the WHEN NOT MATCHED
+    condition, which divides by zero for a matched source row, for the matched source rows, and
+    succeeds. The GPU MERGE, which joins the target for several insert clauses, must succeed with
+    the same result and table (ansi_insert_condition_merges)."""
     _assert_classic_ansi_cast_merge(spark_tmp_path, spark_tmp_table_factory, merge_kind, dv_mode)
 
 
@@ -1728,35 +1758,20 @@ def _assert_duplicate_match_outcomes(spark_tmp_path, spark_tmp_table_factory, sr
 
 # Source rows (k, v, apply) of which two match target row 1 with different WHEN MATCHED
 # conditions. OSS Delta 3.0+ counts only the pairs whose condition is not NULL as matches;
-# Databricks Runtime 16.0+ only the pairs whose condition is true. The GPU MERGE of OSS Delta 3.3
-# to 4.2 counts every pair. Seen on Delta 4.2.0 for all four NULL cases; not strict, as Delta
-# 3.3, 4.0 and 4.1 have not run them.
-def _null_condition_mismatch(cpu_outcome):
-    return pytest.mark.xfail(
-        is_oss_delta_lake_33_to_43() and not is_supported_oss_delta_lake_43(),
-        reason="The GPU MERGE of OSS Delta 3.3 to 4.2 counts the pairs whose WHEN MATCHED "
-               "condition is NULL as matches, so it raises the ambiguity error where the CPU " +
-               cpu_outcome,
-        raises=AssertionError, strict=False)
-
-
+# Databricks Runtime 16.0+ only the pairs whose condition is true.
 _DUPLICATE_MATCH_CONDITIONS = [
-    pytest.param([(1, "x", True), (1, "y", None)], id="true_and_null",
-                 marks=_null_condition_mismatch(
-                     "accepts the DELETE, and where the CPU's UPDATE writes target row 1 twice, "
-                     "updated and copied, which Delta 4.2's record count check rejects "
-                     "(DELTA_NUM_RECORDS_MISMATCH)")),
+    pytest.param([(1, "x", True), (1, "y", None)], id="true_and_null"),
     pytest.param([(1, "x", True), (1, "y", False)], id="true_and_false"),
-    pytest.param([(1, "x", False), (1, "y", None)], id="false_and_null",
-                 marks=_null_condition_mismatch("accepts the MERGE")),
+    pytest.param([(1, "x", False), (1, "y", None)], id="false_and_null"),
 ]
 
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(is_before_spark_320(),
-                    reason="Delta Lake writes are not supported before Spark 3.2.x")
+@pytest.mark.skipif(not (is_databricks173_or_later() or is_supported_oss_delta_lake_43()),
+                    reason="Only the GPU MERGE of Databricks 17.3+ and of OSS Delta 4.3 counts "
+                           "the matches with GpuDeltaRecordTouchedFilesStringBoolUDF")
 @pytest.mark.parametrize("merge_sql", [_dup_match_sql_conditional_update,
                                        _dup_match_sql_conditional_delete],
                          ids=["update", "delete"])
@@ -1780,7 +1795,7 @@ _UDF_ROW_PATH_CONF = copy_and_update(delta_merge_enabled_conf,
                                      {"spark.cudf.sql.expression.ScalaUDF": "false"})
 
 
-@allow_non_gpu(*delta_meta_allow)
+@allow_non_gpu("ColumnarToRowExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
 @pytest.mark.skipif(not is_supported_oss_delta_lake_43(),
@@ -2227,11 +2242,14 @@ def _assert_merge_capturing_plans(captured_plans, expected_command="GpuMergeInto
     def assert_func(do_merge, data_path, conf, expect_write=True):
         cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
         plans = []
-        gpu_result = assert_rapids_delta_write(
-            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
-            required_gpu_classes=delta_write if expect_write else [],
-            expected_command=expected_command, captured_plans_out=plans)
-        captured_plans.extend(plans)
+        try:
+            gpu_result = assert_rapids_delta_write(
+                lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+                required_gpu_classes=delta_write if expect_write else [],
+                expected_command=expected_command, captured_plans_out=plans)
+        finally:
+            # A caller that expects the GPU MERGE to fail still gets the plans captured before.
+            captured_plans.extend(plans)
         assert_equal(cpu_result, gpu_result)
         if not expect_write:
             assert not _has_gpu_merge_write(plans), "The GPU MERGE planned a write"
@@ -4076,7 +4094,7 @@ def test_delta_merge_dv_null_safe_unmatched_target(spark_tmp_path, spark_tmp_tab
     conf = copy_and_update(delta_merge_enabled_conf, {
         "spark.databricks.delta.merge.deletionVectors.persistent": "true",
         "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
-        "spark.cudf.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
         _DISCOVERY_DV_CONF: "true"})
     captured_plans = []
     assert_delta_sql_merge_collect(
@@ -4164,13 +4182,14 @@ def test_delta_merge_no_touched_files_skips_write_db173(
         spark_tmp_path, spark_tmp_table_factory, persistent_dv):
     """A MERGE without insert clauses whose source matches no target row has nothing to write.
     It must skip the write, whose second source scan can count fewer rows than the first once
-    AQE drops the join with the empty target, and the check that compares the two scans, which
+    AQE drops the join with no touched files, and the check that compares the two scans, which
     failIfSourceChanged turns into an error."""
     conf = copy_and_update(_persistent_dv_merge_conf, {
         "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent_dv).lower(),
         "spark.databricks.delta.merge.failIfSourceChanged": "true",
         "spark.sql.adaptive.enabled": "true",
-        # Persistent DVs then come from a second join, as without discovery DVs.
+        # With persistent DVs, discovery does not build them, so the MERGE would otherwise join
+        # again; without touched files writeDVs returns before any join.
         _DISCOVERY_DV_CONF: "false"})
     captured_plans = []
 
@@ -4557,6 +4576,12 @@ _DISCOVERY_DV_MERGES = {
         "WHEN MATCHED AND NOT s.dup AND t.v % 2 = 0 THEN DELETE "
         "WHEN MATCHED AND NOT s.dup THEN UPDATE SET t.v = s.v",
     "delete_with_duplicates": "WHEN MATCHED THEN DELETE",
+    # The first condition is NULL for odd keys, which then take the second clause or, when it is
+    # false too (k % 4 = 3), no action.
+    "matched_null_condition":
+        "WHEN MATCHED AND NOT s.dup AND IF(t.k % 2 = 1, NULL, t.k % 4 = 2) "
+        "THEN UPDATE SET t.v = s.v "
+        "WHEN MATCHED AND NOT s.dup AND t.k % 4 = 1 THEN DELETE",
     "no_effective_match":
         "WHEN MATCHED AND s.v < 0 THEN UPDATE SET t.v = s.v "
         "WHEN NOT MATCHED THEN INSERT (k, v, p) VALUES (s.k, s.v, s.p)",
@@ -4617,9 +4642,10 @@ _DISCOVERY_DV_SKIPPED_WRITES = {
         (1,), {"spark.databricks.delta.merge.failIfSourceChanged": "true"}),
 }
 
-# NOT MATCHED BY SOURCE kinds that test_delta_merge_discovery_deletion_vectors runs with only
-# two of the four combinations of AQE and of partitions with CDF.
-_DISCOVERY_DV_PAIRWISE_KINDS = ("nmbs_null_condition_no_insert", "nmbs_insert_without_matched",
+# Kinds that test_delta_merge_discovery_deletion_vectors runs with only two of the four
+# combinations of AQE and of partitions with CDF.
+_DISCOVERY_DV_PAIRWISE_KINDS = ("matched_null_condition", "nmbs_null_condition_no_insert",
+                                "nmbs_insert_without_matched",
                                 "nmbs_only_with_duplicates", "nmbs_empty_source",
                                 "nmbs_delete_empty_source", "no_action_no_insert")
 
@@ -4634,12 +4660,12 @@ _DISCOVERY_DV_CPU_EXECS = {
     "no_effective_match": ("EmptyRelationExec",),
 }
 
-# Merge metrics that depend on timing or on how the written files were laid out. The bytes that a
-# second MERGE removes include files that the first one wrote, whose sizes differ by a few bytes
-# between discovery and the join-again path. Both hand the write the same files, so the other
-# metrics must be equal.
-_DISCOVERY_DV_UNCOMPARED_METRICS = ("numTargetBytesAdded", "numOutputBytes",
-                                    "numTargetBytesRemoved")
+# Merge metrics that depend on timing or on how the written files were laid out.
+_DISCOVERY_DV_UNCOMPARED_METRICS = ("numTargetBytesAdded", "numOutputBytes")
+# The bytes that a second MERGE removes include files that the first one wrote, whose sizes differ
+# by a few bytes between discovery and the join-again path, so only whether it removed any is
+# compared. Both hand the write the same files, so the other metrics must be equal.
+_DISCOVERY_DV_SIZE_METRICS = ("numTargetBytesRemoved",)
 
 
 def _discovery_dv_partition(id_expr):
@@ -4677,17 +4703,20 @@ def _has_discovery_file_ids(plans):
 
 def _joins_again(plans):
     """Whether the plans join the source with the touched files again to find the rows that get
-    a DV. Its target scan carries the file path, as discovery's does, but looks up no file IDs."""
+    a DV. Its target scan carries the file path, as discovery's does, but looks up no file IDs.
+    The write's target scan never carries the file path, so it does not count."""
     return any(_has_output_column([plan], "__delta_internal_gpu_file_path") and
                not _has_discovery_file_ids([plan]) for plan in plans)
 
 
 def _merge_history_metrics(spark, path):
     """The metrics of each MERGE commit of the table at `path`, in version order, without the
-    times and _DISCOVERY_DV_UNCOMPARED_METRICS."""
+    times and _DISCOVERY_DV_UNCOMPARED_METRICS, and with _DISCOVERY_DV_SIZE_METRICS as whether
+    they are positive."""
     rows = spark.sql(f"DESCRIBE HISTORY delta.`{path}`") \
         .where("operation = 'MERGE'").orderBy("version").collect()
-    return [{key: value for key, value in row["operationMetrics"].items()
+    return [{key: (int(value) > 0 if key in _DISCOVERY_DV_SIZE_METRICS else value)
+             for key, value in row["operationMetrics"].items()
              if not key.endswith("TimeMs") and key not in _DISCOVERY_DV_UNCOMPARED_METRICS}
             for row in rows]
 
@@ -4989,6 +5018,33 @@ def test_delta_merge_discovery_deletion_vectors_write_error(
         discovery_dvs=True, error_message="DIVIDE_BY_ZERO")
 
 
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.parametrize("clauses", [
+    "WHEN MATCHED AND 10 / (t.k - 1) > 0 THEN UPDATE SET t.v = s.v",
+    "WHEN MATCHED THEN UPDATE SET t.v = s.v "
+    "WHEN NOT MATCHED BY SOURCE AND 10 / (t.k - 2) > 0 THEN DELETE"],
+    ids=["matched_condition", "not_matched_by_source_condition"])
+def test_delta_merge_discovery_deletion_vectors_discovery_error(
+        spark_tmp_path, spark_tmp_table_factory, clauses):
+    """A MERGE that fails in the discovery join, after it persisted the deletion vectors it builds
+    there, must release them: a clause condition divides by zero for a row it applies to (target
+    row 1 is matched, target row 2 is not). The query fails, so its plan, which would show the
+    discovery file IDs, may not be captured; the release is checked either way."""
+    _assert_merge_error(
+        spark_tmp_path, spark_tmp_table_factory, [(1, "x", True)],
+        "MERGE INTO {dest_table} t USING {src_table} s ON t.k = s.k " + clauses,
+        enable_deletion_vectors=True,
+        conf=copy_and_update(delta_merge_no_cpu_bridge_conf, {
+            "spark.sql.ansi.enabled": "true",
+            "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+            "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+            _DISCOVERY_DV_CONF: "true"}),
+        error_message="DIVIDE_BY_ZERO")
+
+
 # MERGEs into four files with the keys 0-29, 30-59, 60-89 and 90-119, from a source that matches
 # keys in every file and has new keys: the MERGE clauses, the number of files the write must read
 # and the number of files that get a DV. Only pairs in the first file take a WHEN MATCHED action
@@ -5007,6 +5063,15 @@ _DISCOVERY_DV_TOUCHED_FILE_MERGES = {
         "WHEN MATCHED AND s.k < 30 THEN UPDATE SET t.v = s.v "
         "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v) "
         "WHEN NOT MATCHED BY SOURCE AND t.k >= 90 AND t.k % 4 = 1 THEN DELETE", 4, 2),
+    # Only insert clauses: no row gets a DV, so discovery builds none, and the MERGE must not join
+    # the source with the files again.
+    "inserts_only": (
+        "WHEN NOT MATCHED AND s.k % 2 = 0 THEN INSERT (k, v) VALUES (s.k, s.v) "
+        "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, -s.v)", 4, 0),
+    # As inserts_only, with one insert clause and the insert-only write disabled.
+    "insert_only_write_disabled": (
+        "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)", 4, 0,
+        {"spark.databricks.delta.merge.optimizeInsertOnlyMerge.enabled": "false"}),
 }
 
 
@@ -5018,10 +5083,11 @@ _DISCOVERY_DV_TOUCHED_FILE_MERGES = {
 @pytest.mark.parametrize("merge_kind", list(_DISCOVERY_DV_TOUCHED_FILE_MERGES), ids=idfn)
 def test_delta_merge_discovery_deletion_vectors_touched_files(
         spark_tmp_path, spark_tmp_table_factory, merge_kind):
-    """Discovery tells the write which target files it has to read."""
-    clauses, files_read, files_with_dvs = _DISCOVERY_DV_TOUCHED_FILE_MERGES[merge_kind]
+    """Discovery tells the write which target files it has to read, and builds the DVs of a MERGE
+    that changes target rows."""
+    clauses, files_read, files_with_dvs, *extra_conf = _DISCOVERY_DV_TOUCHED_FILE_MERGES[merge_kind]
     captured_plans = []
-    conf = copy_and_update(_persistent_dv_merge_conf, {_DISCOVERY_DV_CONF: "true"})
+    conf = copy_and_update(_persistent_dv_merge_conf, {_DISCOVERY_DV_CONF: "true"}, *extra_conf)
     compare_and_capture = _assert_merge_capturing_plans(captured_plans)
 
     def assert_func(do_merge, data_path, conf, expect_write=True):
@@ -5039,7 +5105,7 @@ def test_delta_merge_discovery_deletion_vectors_touched_files(
             "CAST(id AS INT) AS k", "CAST(id AS INT) AS v"),
         merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.k = s.k " + clauses,
         compare_logs=False, conf=conf, assert_func=assert_func)
-    assert _has_discovery_file_ids(captured_plans)
+    assert _has_discovery_file_ids(captured_plans) == (files_with_dvs > 0)
     assert not _joins_again(captured_plans)
     read = set()
     for scan in _merge_join_scans(captured_plans, file_scans_only=True):
@@ -5054,4 +5120,4 @@ def test_delta_merge_discovery_deletion_vectors_touched_files(
                                 _merge_history_metrics(spark, data_path + "/" + run)[-1].items()
                                 if key in metric_keys}, conf=conf) for run in ["CPU", "GPU"]]
     assert cpu_metrics == gpu_metrics, f"CPU {cpu_metrics} vs GPU {gpu_metrics}"
-    assert gpu_metrics["numTargetDeletionVectorsAdded"] == files_with_dvs, gpu_metrics
+    assert gpu_metrics.get("numTargetDeletionVectorsAdded", 0) == files_with_dvs, gpu_metrics

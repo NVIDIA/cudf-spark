@@ -67,8 +67,9 @@ class GpuDeltaRecordTouchedFileNameUDF(accum: AccumulatorV2[String, java.util.Se
 /**
  * Records the file names of the rows whose `shouldRecord` is true. Returns 1 for every row,
  * recorded or not, so that callers can count the rows by summing the results. A NULL
- * `shouldRecord` records nothing, and Spark's null-input handling of the primitive argument makes
- * the result NULL for that row, on the CPU and the GPU.
+ * `shouldRecord` records nothing, and the result is NULL for that row on the CPU and the GPU:
+ * Spark's analyzer wraps a UDF with a primitive argument in a NULL check of that argument, which
+ * applies to both paths (`evaluateColumnar` itself returns 1 for a NULL flag).
  */
 class GpuDeltaRecordTouchedFilesStringBoolUDF(accum: AccumulatorV2[String, java.util.Set[String]])
   extends Function2[String, Boolean, Int] with RapidsUDF with Serializable {

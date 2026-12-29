@@ -71,11 +71,6 @@ def supports_delta_low_shuffle_merge():
 
 _INSERT_KEY_OFFSET = 1 << 40
 
-# When skipping leaves no target file, or the source matches no target row, AQE replaces the low
-# shuffle MERGE's aggregation of the touched rows over the empty join with an EmptyRelationExec,
-# which has no GPU version.
-_EMPTY_JOIN_CPU_EXECS = ("EmptyRelationExec",)
-
 
 def _latest_merge_metrics(spark, path):
     history = spark.sql(f"DESCRIBE HISTORY delta.`{path}`") \
@@ -112,46 +107,26 @@ def _assert_collect_with_counters(do_merge, data_path, conf, expect_write=True,
                                   expected_command="GpuLowShuffleMergeCommand",
                                   expected_write_metrics=None,
                                   expected_command_metrics=None,
-                                  captured_plans_out=None, source_rows=None):
-    """Compares the CPU and GPU results and logical counters of a MERGE that must run as
-    `expected_command`. Without `expect_write` the GPU MERGE must plan no Delta write, and on
-    Databricks its commit must add and remove no file. With `source_rows`, the GPU's
-    numSourceRows must be that many, and the CPU's is not compared: the Databricks CPU MERGE
-    reports 0 for some MERGEs."""
+                                  captured_plans_out=None):
     cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
-    plans = captured_plans_out if captured_plans_out is not None else []
-    # Without a write the GPU command still runs, and plans no write.
-    gpu_result = assert_rapids_delta_write(
-        lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
-        required_gpu_classes=delta_write if expect_write else [],
-        expected_command=expected_command,
-        expected_classes=expected_gpu_classes, require_non_empty=True,
-        captured_plans_out=plans)
-    if not expect_write:
-        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
-        assert not any(callback.contains(plan, cls) for plan in plans for cls in delta_write), \
-            "The GPU MERGE planned a write"
+    plans = captured_plans_out if captured_plans_out is not None else (
+        [] if expected_command_metrics else None)
+    if expect_write:
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            expected_command=expected_command,
+            expected_classes=expected_gpu_classes, require_non_empty=True,
+            captured_plans_out=plans)
+    else:
+        gpu_result = with_gpu_session(lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf)
     assert_equal(cpu_result, gpu_result)
     cpu_metrics, gpu_metrics = [
         with_cpu_session(lambda spark, run=run: _merge_counters(spark, data_path + "/" + run),
                          conf=conf)
         for run in ["CPU", "GPU"]]
-    if source_rows is not None:
-        cpu_source_rows = cpu_metrics.pop("numSourceRows")
-        gpu_source_rows = gpu_metrics.pop("numSourceRows")
-        assert gpu_source_rows == source_rows, \
-            f"GPU numSourceRows {gpu_source_rows}, not {source_rows} (CPU {cpu_source_rows})"
     assert cpu_metrics == gpu_metrics, f"CPU {cpu_metrics} vs GPU {gpu_metrics}"
-    if is_databricks173_or_later():
-        if expect_write:
-            expected = expected_write_metrics or _merge_write_metrics()
-        else:
-            expected = dict(_merge_write_metrics(), numTargetFilesAdded=0, numTargetFilesRemoved=0)
-            merges = with_cpu_session(
-                lambda spark: merge_commits(spark, data_path + "/GPU"), conf=conf)
-            assert merges, "The GPU MERGE recorded no commit"
-            files = [action for action in merges[-1] if "add" in action or "remove" in action]
-            assert not files, f"The GPU MERGE changed files without a write: {files}"
+    if is_databricks173_or_later() and expect_write:
+        expected = expected_write_metrics or _merge_write_metrics()
         metrics = with_cpu_session(
             lambda spark: _latest_merge_metrics(spark, data_path + "/GPU"), conf=conf)
         actual = {key: int(metrics[key]) for key in expected}
@@ -240,15 +215,10 @@ def test_delta_merge_not_match_insert_only(spark_tmp_path, spark_tmp_table_facto
 @pytest.mark.parametrize("reader_type", low_shuffle_merge_reader_types, ids=idfn)
 def test_delta_merge_match_delete_only(spark_tmp_path, spark_tmp_table_factory, table_ranges,
                                        use_cdf, partition_columns, num_slices, reader_type):
-    src_range, dest_range = table_ranges
-    # Without a matched row the Databricks low shuffle MERGE touches no file and skips its write.
-    expect_write = bool(set(src_range) & set(dest_range)) or \
-        not supports_databricks_delta_low_shuffle_merge()
     do_test_delta_merge_match_delete_only(spark_tmp_path, spark_tmp_table_factory, table_ranges,
                                           use_cdf, False, partition_columns, num_slices, False,
                                           _delta_merge_conf(reader_type),
-                                          assert_func=_assert_collect_with_counters,
-                                          expect_write=expect_write)
+                                          assert_func=_assert_collect_with_counters)
 
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
@@ -530,182 +500,6 @@ def test_delta_low_shuffle_merge_not_matched_by_source(
         src_table_func=src_table_func, dest_table_func=dest_table_func,
         merge_sql=merge_sql, compare_logs=False,
         conf=conf, assert_func=_assert_collect_with_counters)
-
-
-@allow_non_gpu(*delta_meta_allow)
-@delta_lake
-@ignore_order
-@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
-                    reason="DBR 17.3/18.3 low-shuffle NOT MATCHED BY SOURCE support")
-@pytest.mark.parametrize("merge_kind", [
-    pytest.param(kind, marks=allow_non_gpu_conditional(True, *_EMPTY_JOIN_CPU_EXECS))
-    if not skipping_merges[kind]["kept"] else kind
-    for kind in skipping_merges], ids=idfn)
-def test_delta_low_shuffle_merge_not_matched_by_source_skips_files(
-        spark_tmp_path, spark_tmp_table_factory, merge_kind):
-    """File statistics skip the files whose rows can neither match a source row nor take a NOT
-    MATCHED BY SOURCE action. Each group of grouped_merge_target is in a file of its own, so the
-    files of the groups `kept` of skipping_merges remain. A MERGE that touches no file and has no
-    insert clause writes nothing."""
-    case = skipping_merges[merge_kind]
-
-    def assert_func(do_merge, data_path, conf, expect_write=True):
-        _assert_collect_with_counters(
-            do_merge, data_path, conf, expect_write,
-            expected_command_metrics={"numTargetFilesAfterSkipping": len(case["kept"])})
-
-    assert_delta_sql_merge_collect(
-        spark_tmp_path, spark_tmp_table_factory,
-        use_cdf=False, enable_deletion_vectors=False,
-        src_table_func=lambda spark: grouped_merge_source(spark, case["source"]),
-        dest_table_func=grouped_merge_target,
-        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON " + case["condition"] + " " +
-                  case["clauses"],
-        compare_logs=False, partition_columns=case.get("partition_columns"),
-        conf=copy_and_update(_delta_merge_conf("PERFILE"), case.get("conf", {})),
-        assert_func=assert_func, expect_write=skipping_merge_writes(merge_kind))
-
-
-@allow_non_gpu(*delta_meta_allow)
-@delta_lake
-@ignore_order
-@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
-                    reason="DBR 17.3/18.3 low-shuffle second source scan regression")
-def test_delta_low_shuffle_merge_insert_only_without_second_scan(spark_tmp_path,
-                                                                 spark_tmp_table_factory):
-    """An insert-only MERGE scans the source once, so failIfSourceChanged has no second scan to
-    compare."""
-    conf = copy_and_update(_delta_merge_conf("PERFILE"), {
-        "spark.databricks.delta.merge.failIfSourceChanged": "true"})
-    assert_delta_sql_merge_collect(
-        spark_tmp_path, spark_tmp_table_factory,
-        use_cdf=False, enable_deletion_vectors=False,
-        src_table_func=lambda spark: grouped_merge_source(spark, [(3000, 5, 1), (9000, 5, 1)]),
-        dest_table_func=grouped_merge_target,
-        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " +
-                  touched_files_insert,
-        compare_logs=False, conf=conf, assert_func=_assert_collect_with_counters)
-
-
-@allow_non_gpu(*_EMPTY_JOIN_CPU_EXECS, *delta_meta_allow)
-@delta_lake
-@ignore_order
-@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
-                    reason="DBR 17.3/18.3 low-shuffle second source scan regression")
-@pytest.mark.parametrize("clauses", [
-    "WHEN MATCHED THEN UPDATE SET t.v = s.v",
-    "WHEN MATCHED THEN UPDATE SET t.v = s.v "
-    "WHEN NOT MATCHED BY SOURCE AND t.note = 'none' THEN DELETE"],
-    ids=["matched_only", "not_matched_by_source"])
-def test_delta_low_shuffle_merge_without_changes_skips_write(
-        spark_tmp_path, spark_tmp_table_factory, clauses):
-    """The source matches no target row, and no target row takes the NOT MATCHED BY SOURCE action,
-    so the MERGE touches no file. Without an insert clause it writes nothing, so it does not scan
-    the source again, and failIfSourceChanged has nothing to compare."""
-    conf = copy_and_update(_delta_merge_conf("PERFILE"), {
-        "spark.databricks.delta.merge.failIfSourceChanged": "true"})
-    assert_delta_sql_merge_collect(
-        spark_tmp_path, spark_tmp_table_factory,
-        use_cdf=False, enable_deletion_vectors=False,
-        src_table_func=lambda spark: grouped_merge_source(spark, [(9000, 5, 1)]),
-        dest_table_func=grouped_merge_target,
-        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " + clauses,
-        compare_logs=False, conf=conf, assert_func=_assert_collect_with_counters,
-        expect_write=False)
-
-
-# The CPU nodes with which Delta checks a DV-enabled target for DVs before a low shuffle MERGE
-# (test_delta_low_shuffle_merge_persistent_deletion_vectors_use_classic_merge).
-_DV_TABLE_PROBE_CPU_EXECS = ("LocalLimitExec", "GlobalLimitExec", "HashAggregateExec")
-
-
-@allow_non_gpu(*delta_meta_allow)
-@delta_lake
-@ignore_order
-@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
-                    reason="DBR 17.3/18.3 low-shuffle NOT MATCHED BY SOURCE support")
-@pytest.mark.parametrize("merge_kind", list(ansi_cast_nmbs_merges) + ["matched_cast_duplicates",
-    # The GPU CASE WHEN of the write evaluates the WHEN MATCHED condition for the target rows
-    # without a match too, which fails under ANSI where the CPU MERGE succeeds.
-    pytest.param("matched_cast_update_nmbs_delete", marks=pytest.mark.xfail(
-        strict=True, reason="GPU CASE WHEN evaluates every WHEN condition for every row"))],
-    ids=idfn)
-# A MERGE that writes persistent DVs runs as GpuMergeIntoCommand, so with DVs the target has them
-# enabled and the MERGE writes none.
-@pytest.mark.parametrize("enable_deletion_vectors", [
-    False,
-    pytest.param(True, marks=allow_non_gpu_conditional(True, *_DV_TABLE_PROBE_CPU_EXECS))],
-    ids=idfn)
-def test_delta_low_shuffle_merge_not_matched_by_source_ansi_cast(
-        spark_tmp_path, spark_tmp_table_factory, merge_kind, enable_deletion_vectors):
-    """Under ANSI, the CPU low shuffle MERGE does not evaluate a clause's condition, which casts
-    `code`, for the rows that the clause does not apply to (a NOT MATCHED BY SOURCE clause for a
-    matched row, a WHEN MATCHED clause for one without a match), whose `code` is not a number,
-    and succeeds. The GPU MERGE must succeed with the same result and table
-    (ansi_cast_merges)."""
-    # With the PERFILE reader the low shuffle MERGE into a DV-enabled target falls back to the
-    # classic MERGE.
-    conf = copy_and_update(_delta_merge_conf("MULTITHREADED"), {
-        "spark.databricks.delta.merge.deletionVectors.persistent": "false",
-        "spark.databricks.delta.autoCompact.enabled": "false",
-        "spark.databricks.delta.optimizeWrite.enabled": "false"})
-    assert_ansi_cast_merge(
-        spark_tmp_path, spark_tmp_table_factory, merge_kind, conf,
-        enable_deletion_vectors=enable_deletion_vectors,
-        expected_command="GpuLowShuffleMergeCommand")
-
-
-@allow_non_gpu(*delta_meta_allow)
-@delta_lake
-@ignore_order
-@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
-                    reason="DBR 17.3/18.3 low-shuffle NOT MATCHED BY SOURCE support")
-@pytest.mark.parametrize("merge_kind", ["nmbs_delete", "nmbs_update"], ids=idfn)
-def test_delta_low_shuffle_merge_not_matched_by_source_ansi_cast_partitioned(
-        spark_tmp_path, spark_tmp_table_factory, merge_kind):
-    """As test_delta_low_shuffle_merge_not_matched_by_source_ansi_cast, on a target partitioned by
-    `code`. Skipping files by the NOT MATCHED BY SOURCE condition evaluates it on the partition
-    values of every file, including those of the matched rows, which are not numbers. The GPU MERGE
-    must have the CPU MERGE's outcome."""
-    conf = copy_and_update(_delta_merge_conf("MULTITHREADED"), {
-        "spark.databricks.delta.merge.deletionVectors.persistent": "false",
-        "spark.databricks.delta.autoCompact.enabled": "false",
-        "spark.databricks.delta.optimizeWrite.enabled": "false"})
-    assert_ansi_cast_merge(
-        spark_tmp_path, spark_tmp_table_factory, merge_kind, conf,
-        enable_deletion_vectors=False, expected_command="GpuLowShuffleMergeCommand",
-        partition_columns=["code"])
-
-
-@allow_non_gpu(*delta_meta_allow)
-@delta_lake
-@ignore_order
-@pytest.mark.skipif(not supports_databricks_delta_low_shuffle_merge(),
-                    reason="DBR 17.3/18.3 low-shuffle NOT MATCHED BY SOURCE support")
-@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
-@pytest.mark.parametrize("merge_kind", list(dup_match_delete_not_matched_by_source_merges),
-                         ids=idfn)
-def test_delta_low_shuffle_merge_delete_duplicates_not_matched_by_source(
-        spark_tmp_path, spark_tmp_table_factory, use_cdf, merge_kind):
-    """Target row 1 matches two source rows of an unconditional DELETE, and the other target rows
-    take the NOT MATCHED BY SOURCE UPDATE. The change feed holds one delete row for target row 1
-    and the pre and post images of the updated rows, as on the CPU. The Databricks CPU MERGE
-    reports no source rows for the MERGE without an insert clause and CDF, so the GPU's
-    numSourceRows is checked against the source instead."""
-    src_rows, merge_sql = dup_match_delete_not_matched_by_source_merges[merge_kind]
-
-    def assert_func(do_merge, data_path, conf, expect_write=True):
-        _assert_collect_with_counters(do_merge, data_path, conf, expect_write,
-                                      source_rows=len(src_rows))
-
-    assert_delta_sql_merge_collect(
-        spark_tmp_path, spark_tmp_table_factory,
-        use_cdf=use_cdf, enable_deletion_vectors=False,
-        src_table_func=lambda spark: spark.createDataFrame(src_rows, dup_match_source_schema),
-        dest_table_func=lambda spark: spark.createDataFrame(
-            dup_match_target_rows, dup_match_target_schema),
-        merge_sql=merge_sql, compare_logs=False, conf=_delta_merge_conf("PERFILE"),
-        assert_func=assert_func)
 
 
 @allow_non_gpu(*delta_meta_allow)

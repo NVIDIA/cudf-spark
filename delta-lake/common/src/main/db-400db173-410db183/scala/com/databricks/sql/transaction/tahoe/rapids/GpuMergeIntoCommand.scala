@@ -48,7 +48,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.encoders.{ExpressionEncoder, RowEncoder}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BasePredicate, Coalesce, CreateNamedStruct, EqualNullSafe, Expression, If, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, PredicateHelper, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BasePredicate, CaseWhen, CreateNamedStruct, EqualNullSafe, Expression, If, IsNull, Literal, NamedExpression, Not, Or, PredicateHelper, UnsafeProjection}
 import org.apache.spark.sql.catalyst.expressions.codegen.GeneratePredicate
 import org.apache.spark.sql.catalyst.plans.logical.{DeltaMergeIntoClause, DeltaMergeIntoMatchedClause, DeltaMergeIntoMatchedDeleteClause, DeltaMergeIntoMatchedUpdateClause, DeltaMergeIntoNotMatchedBySourceClause, DeltaMergeIntoNotMatchedBySourceDeleteClause, DeltaMergeIntoNotMatchedBySourceUpdateClause, DeltaMergeIntoNotMatchedClause, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
@@ -150,7 +150,8 @@ object GpuMergeStats {
   /**
    * @param performedSecondSourceScan whether the write scanned the source a second time, so that
    *                                  `numSourceRowsInSecondScan` holds that scan's row count. The
-   *                                  insert-only write and a skipped write do not.
+   *                                  insert-only write and a skipped write do not. The low shuffle
+   *                                  MERGE passes true whatever its write did, as before.
    */
   def fromMergeSQLMetrics(
       metrics: Map[String, SQLMetric],
@@ -649,9 +650,9 @@ case class GpuMergeIntoCommand(
 
     // A pair is an effective match when it takes a WHEN MATCHED action; only effective matches can
     // make a target row ambiguous (Databricks Runtime 16.0+ semantics, see
-    // effectiveMatchPredicate).
-    val isEffectiveMatch = isMatchedPair &&
-        DFUDFShims.exprToColumn(EqualNullSafe(effectiveMatchPredicate, Literal.TrueLiteral))
+    // effectiveMatchPredicate). The WHEN MATCHED conditions are evaluated only for the pairs.
+    val isEffectiveMatch = onlyWhere(isMatchedPair,
+      DFUDFShims.exprToColumn(EqualNullSafe(effectiveMatchPredicate, Literal.TrueLiteral)))
     // Records the touched file names in the accumulator. Its UDF returns 1 for every row, recorded
     // or not, so the multiple-match checks below count every joined pair. Without WHEN NOT MATCHED
     // clauses only the rows that take an action are recorded: the effective matches and the
@@ -700,7 +701,7 @@ case class GpuMergeIntoCommand(
 
     // Get the AddFiles using the touched file names.
     val touchedFileNames = touchedFilesAccum.value.iterator().asScala.toSeq
-    logTrace(s"findTouchedFiles: matched files:\n\t${touchedFileNames.mkString("\n\t")}")
+    logTrace(s"findTouchedFiles: files to read:\n\t${touchedFileNames.mkString("\n\t")}")
 
     val nameToAddFileMap = generateCandidateFileMap(targetDeltaLog.dataPath, dataSkippedFiles)
     val touchedAddFiles = touchedFileNames.map(f =>
@@ -768,10 +769,11 @@ case class GpuMergeIntoCommand(
    * Each kept row yields (file ID, row index, kind), the kind being one of `MergeRowKind`: a pair
    * that takes a WHEN MATCHED action (`PairWithAction`), a pair that takes none
    * (`PairWithoutAction`), or a target row without a source match that a WHEN NOT MATCHED BY
-   * SOURCE clause modifies (`TargetOnlyWithAction`). Per file, the pair counts and the bitmaps of
-   * the matched and the effectively matched rows give the multiple-match checks (duplicates are
-   * pairs minus distinct rows, as in the low shuffle merge); the target rows without a match are
-   * not pairs and stay out of them.
+   * SOURCE clause modifies (`TargetOnlyWithAction`). Per file, the count of effective pairs and
+   * the bitmap of the effectively matched rows give the multiple-match check (duplicates are
+   * effective pairs minus distinct effectively matched rows, as in the low shuffle merge); the
+   * target rows without a match are not pairs and stay out of it. A pair without an action only
+   * puts its file in the result.
    * The file's new deletion vector marks the effectively matched rows and the kept target rows
    * without a match. A pair satisfies the merge condition, so these are exactly the rows `writeDVs`
    * would mark. The bitmaps stay on the executors until `writeDVs` persists them.
@@ -848,12 +850,11 @@ case class GpuMergeIntoCommand(
       }
     }
 
-    val matchedPairs = fileMatches.map(_.matchedPairs).sum
+    // The write of DVs keeps every pair (the merge processor drops those without an action), so
+    // unlike joinToFindTouchedFiles this needs no count of the pairs that take no action.
     val effectivePairs = fileMatches.map(_.effectivePairs).sum
-    val matchedRows = fileMatches.map(_.matchedRows).sum
     val effectiveRows = fileMatches.map(_.effectiveRows).sum
     val effectiveDuplicates = effectivePairs - effectiveRows
-    hasNonEffectiveDuplicateMatches = matchedPairs - matchedRows > effectiveDuplicates
     checkMultipleMatches(spark, effectiveDuplicates)
 
     // Every file in fileMatches has a pair or a modified row (see the scaladoc for why those are
@@ -975,6 +976,11 @@ case class GpuMergeIntoCommand(
             metrics("numSourceRows").set(discoveredSourceRows)
             releaseDiscoveryDeletionVectors()
           }
+        case None if matchedClauses.isEmpty && notMatchedBySourceClauses.isEmpty =>
+          // Only insert clauses (several, or the insert-only write disabled): the files are read
+          // only for the source rows to insert, and no row gets a DV, so joining again would only
+          // scan the source a third time.
+          Nil
         case None =>
           findTouchedFilesByJoiningAgain(spark, deltaTxn, filesToRewrite)
       }
@@ -1048,59 +1054,52 @@ case class GpuMergeIntoCommand(
    * A NOT MATCHED BY SOURCE condition references only the target, and a WHEN MATCHED condition
    * may too. Neither must be evaluated for the rows of the other kind, where it can fail (an
    * invalid cast under ANSI, say): a WHEN MATCHED condition for a target row without a match, a
-   * NOT MATCHED BY SOURCE condition for a matched row. With both kinds, their disjunction keeps
-   * every condition above the join. With only NOT MATCHED BY SOURCE clauses, Spark would push
-   * their conditions below the (right outer) join into the target scan; in a disjunction with
-   * the source row marker they stay above it. The marker is read through coalesce, so that no
-   * rule can merge the disjunction with its null check back into a conjunct with the conditions
-   * alone. With only WHEN MATCHED clauses, a write with insert clauses puts this filter in a
-   * disjunction with the filter for the new rows, which keeps it above its (left outer) join;
-   * for an inner join, see `innerJoin`.
+   * NOT MATCHED BY SOURCE condition for a matched row. Each kind's conditions are therefore
+   * evaluated only where its row check holds (see `onlyWhere`), which also keeps them above the
+   * join: the check references the source, so Spark cannot push the conditions into the target
+   * scan. For an inner join, see `innerJoin`.
    *
    * @param sourceRowPresentCol a column of the source that is true for every source row
    * @param targetRowPresentCol a column of the target that is true for every target row, when
    *                            the join can leave the target side null
-   * @param innerJoin whether the join is an inner join, which Spark merges the filter into: the
-   *                  WHEN MATCHED conditions are then put in a disjunction with an
-   *                  `opaquePredicate`, which keeps them out of the join's condition
+   * @param innerJoin whether the join is an inner join, which Spark merges a deterministic filter
+   *                  into: the WHEN MATCHED conditions are then guarded by an `opaquePredicate`,
+   *                  which keeps them out of the join's condition
    */
   private def generateFilterForModifiedRows(
       sourceRowPresentCol: String,
       targetRowPresentCol: Option[String],
       innerJoin: Boolean): Expression = {
-    val sourceRowPresent = UnresolvedAttribute(sourceRowPresentCol)
-    val isMatchedRow = Coalesce(Seq(sourceRowPresent, Literal.FalseLiteral))
+    val sourceRowPresent = col(sourceRowPresentCol)
     val matchedExpression = if (matchedClauses.nonEmpty) {
       // An outer join can leave either side null. A null-safe ON condition can then match the
       // null-filled side when re-evaluated here, so check row presence before clause conditions.
-      val targetRowPresent: Expression = targetRowPresentCol.map { name =>
-        IsNotNull(UnresolvedAttribute(name))
-      }.getOrElse(Literal.TrueLiteral)
-      val conditions = And(condition, clauseDisjunction(matchedClauses))
-      And(
-        And(targetRowPresent, IsNotNull(sourceRowPresent)),
-        if (innerJoin) {
-          Or(DFUDFShims.columnToExpr(opaquePredicate(DFUDFShims.exprToColumn(Not(isMatchedRow)))),
-            conditions)
-        } else {
-          conditions
-        })
+      val isPair = targetRowPresentCol.map(col(_).isNotNull).getOrElse(lit(true)) &&
+          sourceRowPresent.isNotNull
+      val conditions = DFUDFShims.exprToColumn(And(condition, clauseDisjunction(matchedClauses)))
+      DFUDFShims.columnToExpr(
+        onlyWhere(if (innerJoin) opaquePredicate(isPair) else isPair, conditions))
     } else {
       Literal.FalseLiteral
     }
     val notMatchedBySourceExpression = if (notMatchedBySourceClauses.nonEmpty) {
-      And(IsNull(sourceRowPresent), Or(isMatchedRow, clauseDisjunction(notMatchedBySourceClauses)))
+      DFUDFShims.columnToExpr(onlyWhere(sourceRowPresent.isNull,
+        DFUDFShims.exprToColumn(clauseDisjunction(notMatchedBySourceClauses))))
     } else {
       Literal.FalseLiteral
     }
     Or(matchedExpression, notMatchedBySourceExpression)
   }
 
+  /**
+   * The source rows without a match that a WHEN NOT MATCHED clause inserts. The WHEN NOT MATCHED
+   * conditions are evaluated only for those rows (see `onlyWhere`), as they can fail for the
+   * matched rows; as part of an AND, Spark could push them below the join into the source scan.
+   */
   private def generateFilterForNewRows(targetRowPresentCol: String): Expression = {
     if (notMatchedClauses.nonEmpty) {
-      And(
-        IsNull(UnresolvedAttribute(targetRowPresentCol)),
-        clauseDisjunction(notMatchedClauses))
+      DFUDFShims.columnToExpr(onlyWhere(col(targetRowPresentCol).isNull,
+        DFUDFShims.exprToColumn(clauseDisjunction(notMatchedClauses))))
     } else {
       Literal.FalseLiteral
     }
@@ -1231,9 +1230,9 @@ case class GpuMergeIntoCommand(
     var sourceDF = sourcePlanDF
         .withColumn(sourceRowPresentCol, makeMetricUpdateUDF("numSourceRowsInSecondScan"))
     var targetDF = targetPlanDF.withColumn(targetRowPresentCol, lit(true))
-    // Without the unmodified rows (deletion vectors) the write keeps only the pairs that take a
-    // WHEN MATCHED action, at most one per target row here, so only a copy-on-write write keeps
-    // one pair per target row explicitly.
+    // Without the unmodified rows (deletion vectors) the write emits only the pairs that take a
+    // WHEN MATCHED action, at most one per target row here (the merge processor drops the
+    // others), so only a copy-on-write write keeps one pair per target row explicitly.
     val keepOnePairPerTargetRow = hasNonEffectiveDuplicateMatches && writeUnmodifiedRows
     if (isDeleteWithDuplicateMatchesAndCdc) {
       targetDF = targetDF.withColumn(dedupTargetRowIdCol, monotonically_increasing_id())
@@ -1265,11 +1264,9 @@ case class GpuMergeIntoCommand(
       // joined pair per target row, preferring the pair that takes an action: the dropped pairs
       // hold source rows that are matched (so they must not be inserted) and take no action, and
       // when no pair takes an action the surviving one copies the target row unchanged. Source-only
-      // and target-only rows form partitions of their own and pass through. The WHEN MATCHED
-      // conditions are evaluated only for the pairs, as they can fail for the other rows.
-      val effective = when(col(targetRowPresentCol).isNotNull &&
-          col(sourceRowPresentCol).isNotNull &&
-          DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
+      // and target-only rows form partitions of their own and pass through.
+      val effective =
+        effectivePairRank(targetRowPresentCol, sourceRowPresentCol, effectiveMatchPredicate)
       val rankCol = uniqueColumnName(DUPLICATE_MATCH_RANK_COL, rawJoinedDF.columns.toSeq)
       val onePairPerTargetRow = Window
           .partitionBy(col(dedupTargetRowIdCol),
@@ -1314,13 +1311,6 @@ case class GpuMergeIntoCommand(
         materializedValues += alias
         alias.toAttribute
       case (e, _) => e
-    }
-
-    // The rows a clause acts on: the row kind, none of the earlier clauses of that kind taken,
-    // and its own condition true. A NULL condition counts as false, as in the processor.
-    def clauseRouting(rowKind: Expression, conditions: Seq[Expression], index: Int): Expression = {
-      val taken = conditions.take(index).map(c => Not(EqualNullSafe(c, TrueLiteral)))
-      (rowKind +: taken :+ EqualNullSafe(conditions(index), TrueLiteral)).reduce(And)
     }
 
     // ==== Generate the expressions to process full-outer join output and generate target rows ====
@@ -1897,7 +1887,7 @@ object GpuMergeIntoCommand {
    * rows that match on ON alone take no action and do not make the target row ambiguous. The
    * predicate is NULL where no condition is true and one is NULL, which also takes no action.
    */
-  private[rapids] def effectiveMatchPredicate(
+  private def effectiveMatchPredicate(
       matchedClauses: Seq[DeltaMergeIntoMatchedClause]): Expression = {
     if (matchedClauses.isEmpty) {
       Literal.FalseLiteral
@@ -1910,7 +1900,7 @@ object GpuMergeIntoCommand {
    * The disjunction of the conditions of `clauses`, which must not be empty; an undefined
    * condition is implicitly true.
    */
-  private[rapids] def clauseDisjunction(clauses: Seq[DeltaMergeIntoClause]): Expression =
+  private def clauseDisjunction(clauses: Seq[DeltaMergeIntoClause]): Expression =
     clauses.map(_.condition.getOrElse(Literal.TrueLiteral)).reduce[Expression](Or(_, _))
 
   /**
@@ -1918,7 +1908,7 @@ object GpuMergeIntoCommand {
    * one such clause is true. An undefined condition is implicitly true; a NULL condition takes no
    * action, as in the merge processor. Never NULL.
    */
-  private[rapids] def effectiveNotMatchedBySourcePredicate(
+  private def effectiveNotMatchedBySourcePredicate(
       notMatchedBySourceClauses: Seq[DeltaMergeIntoNotMatchedBySourceClause]): Expression = {
     if (notMatchedBySourceClauses.isEmpty) {
       Literal.FalseLiteral
@@ -1931,21 +1921,86 @@ object GpuMergeIntoCommand {
   }
 
   /**
-   * `predicate` behind a nondeterministic identity UDF. Spark merges only deterministic predicates
-   * of a filter above an inner join into the join's condition, so a disjunction of this with
-   * clause conditions stays in the filter. In the join's condition, the GPU join would evaluate
-   * the parts that it cannot compile for every row of a side before joining, so a WHEN MATCHED
-   * condition for target rows without a match too, where it can fail (an invalid cast under ANSI,
-   * say). In the filter, GpuOr evaluates a condition that can fail only for the rows for which
-   * `predicate` is false.
+   * `value` for the rows where `guard` is true, and false for the others (also where `guard` is
+   * NULL), evaluating `value` only for the rows where `guard` is true. Use it where `value` can
+   * fail for the rows that `guard` excludes (an invalid cast under ANSI, say).
    *
-   * A nondeterministic filter is not retried on a GPU out-of-memory error, and the UDF makes
-   * GpuAnd and GpuOr above it evaluate their right side on a copy of the rows that need it, so
-   * this is used only for the inner join that builds the deletion vectors when discovery does
-   * not (spark.cudf.sql.delta.merge.discoveryDeletionVectors.enabled=false). With
+   * `guard && value` does not ensure that, as a subexpression that `value` uses twice can be
+   * computed for every row first:
+   *  - Spark 4.0 rewrites `x BETWEEN a AND b` to use `x` once (RewriteWithExpression), and under
+   *    AND or OR it computes `x` in a projection below, for every row: the cast of
+   *    `CAST(c AS INT) BETWEEN 1 AND 10`, say. In a branch of a CASE WHEN it keeps `x` inline.
+   *  - The GPU's common subexpression elimination treats GpuAnd and GpuOr as any other
+   *    expression, so it can compute the cast of `CAST(c AS INT) > 0 AND CAST(c AS INT) < 10`
+   *    once for every row. For a CASE WHEN with a value that has side effects (a cast that can
+   *    fail under ANSI has), it considers only the first predicate.
+   * The GPU CASE WHEN evaluates a value with side effects only for the rows that take its branch.
+   * Spark's SimplifyConditionals turns a CASE WHEN into AND or OR only when its values are
+   * literals, which `value` is not where it can fail.
+   */
+  private def onlyWhere(guard: Column, value: Column): Column =
+    when(guard, value).otherwise(lit(false))
+
+  /**
+   * The rows that clause `index` of a kind acts on: the row kind, none of the earlier clauses of
+   * that kind taken, and its own condition true. A NULL condition counts as false, as in the
+   * merge processor. Each check is evaluated only for the rows that pass the ones before it (see
+   * `onlyWhere`), as the processor does, since a condition can fail for the rows of another kind.
+   *
+   * @param rowKind true for the rows of the clauses' kind (matched, not matched, or not matched
+   *                by source); never NULL
+   * @param conditions the resolved conditions of the clauses of that kind, in order
+   */
+  private def clauseRouting(
+      rowKind: Expression,
+      conditions: Seq[Expression],
+      index: Int): Expression = {
+    val notTaken = conditions.take(index).map(c => Not(EqualNullSafe(c, Literal.TrueLiteral)))
+    (rowKind +: notTaken :+ EqualNullSafe(conditions(index), Literal.TrueLiteral)).reduceRight {
+      (guard, rest) => CaseWhen(Seq((guard, rest)), Some(Literal.FalseLiteral))
+    }
+  }
+
+  /**
+   * True for the joined rows with a source row (where `sourceRowPresent` is not NULL), and for
+   * the target-only rows `notMatchedBySourcePredicate`, evaluated only for them (see `onlyWhere`).
+   */
+  private def pairOrNotMatchedBySource(
+      sourceRowPresent: Column,
+      notMatchedBySourcePredicate: Expression): Column =
+    sourceRowPresent.isNotNull || onlyWhere(sourceRowPresent.isNull,
+      DFUDFShims.exprToColumn(notMatchedBySourcePredicate))
+
+  /**
+   * 1 for a joined pair that takes a WHEN MATCHED action, 0 for the other rows, by which the
+   * windows that keep one pair per target row order its rows. The WHEN MATCHED conditions are
+   * evaluated only for the pairs (see `onlyWhere`), as they can fail for the other rows.
+   *
+   * @param targetRowPresentCol a column of the target that is true for every target row
+   * @param sourceRowPresentCol a column of the source that is true for every source row
+   * @param effectiveMatchPredicate true for a pair that takes a WHEN MATCHED action
+   */
+  private def effectivePairRank(
+      targetRowPresentCol: String,
+      sourceRowPresentCol: String,
+      effectiveMatchPredicate: Expression): Column =
+    when(onlyWhere(col(targetRowPresentCol).isNotNull && col(sourceRowPresentCol).isNotNull,
+      DFUDFShims.exprToColumn(effectiveMatchPredicate)), lit(1)).otherwise(lit(0))
+
+  /**
+   * `predicate` behind a nondeterministic identity UDF. Spark merges only deterministic predicates
+   * of a filter above an inner join into the join's condition, so a filter that guards clause
+   * conditions with this (see `onlyWhere`) stays a filter. In the join's condition, the GPU join
+   * would evaluate the parts that it cannot compile for every row of a side before joining, so a
+   * WHEN MATCHED condition for target rows without a match too, where it can fail (an invalid cast
+   * under ANSI, say).
+   *
+   * A nondeterministic filter is not retried on a GPU out-of-memory error, so this is used only
+   * for the inner join that builds the deletion vectors when discovery does not
+   * (spark.cudf.sql.delta.merge.discoveryDeletionVectors.enabled=false). With
    * spark.cudf.sql.expression.ScalaUDF=false the UDF, and so the filter, runs on the CPU.
    */
-  private[rapids] def opaquePredicate(predicate: Column): Column =
+  private def opaquePredicate(predicate: Column): Column =
     udf(new GpuDeltaNoopUDF()).asNondeterministic()(predicate)
 
   /**
@@ -1962,7 +2017,7 @@ object GpuMergeIntoCommand {
    *                  target-only rows; requires a WHEN NOT MATCHED BY SOURCE clause
    * @return the joined rows, and whether a joined row is a matched pair
    */
-  private[rapids] def discoveryJoin(
+  private def discoveryJoin(
       sourceDF: DataFrame,
       targetDF: DataFrame,
       condition: Expression,
@@ -1975,18 +2030,16 @@ object GpuMergeIntoCommand {
       (sourceDF.join(targetDF, DFUDFShims.exprToColumn(condition), "inner"), lit(true))
     } else {
       val isMatchedPair = col(markerCol).isNotNull
-      val takesAction = DFUDFShims.exprToColumn(
-        effectiveNotMatchedBySourcePredicate(notMatchedBySourceClauses))
       // The WHEN NOT MATCHED BY SOURCE conditions reference only the target. In a conjunct of
       // their own, Spark would push them below the join into the target scan, where they would
       // be evaluated for the matched rows too, and could fail there (an invalid cast under ANSI,
-      // say) although the MERGE never evaluates them for a matched row. In a disjunction with the
-      // marker they stay above the join, where GpuOr evaluates conditions that can fail only for
-      // the target-only rows. The marker is read through coalesce, so that no rule can merge the
-      // disjunction with the `isNull` filter below back into a conjunct with the conditions alone.
+      // say) although the MERGE never evaluates them for a matched row. Guarded by the marker
+      // (see pairOrNotMatchedBySource), they stay above the join and are evaluated only for the
+      // target-only rows.
       val joined = sourceDF.withColumn(markerCol, lit(true))
           .join(targetDF, DFUDFShims.exprToColumn(condition), "right_outer")
-          .filter(coalesce(col(markerCol), lit(false)) || takesAction)
+          .filter(pairOrNotMatchedBySource(col(markerCol),
+            effectiveNotMatchedBySourcePredicate(notMatchedBySourceClauses)))
       (if (keepPairs) joined else joined.filter(col(markerCol).isNull), isMatchedPair)
     }
   }
@@ -2001,7 +2054,7 @@ object GpuMergeIntoCommand {
    * Without WHEN MATCHED and WHEN NOT MATCHED clauses a matched target row is not changed and its
    * source row is not inserted, so then only the latter counts.
    */
-  private[rapids] def dataSkippingFilters(
+  private def dataSkippingFilters(
       targetOnlyPredicates: Seq[Expression],
       matchedClauses: Seq[DeltaMergeIntoMatchedClause],
       notMatchedClauses: Seq[DeltaMergeIntoNotMatchedClause],
@@ -2012,11 +2065,11 @@ object GpuMergeIntoCommand {
       val notMatchedBySourcePredicate = clauseDisjunction(notMatchedBySourceClauses)
       if (matchedClauses.isEmpty && notMatchedClauses.isEmpty) {
         Seq(notMatchedBySourcePredicate)
+      } else if (targetOnlyPredicates.isEmpty) {
+        // Any file can have a row that matches a source row, so none is skipped.
+        Nil
       } else {
-        val matchPredicate = targetOnlyPredicates
-            .reduceOption[Expression]((a, b) => And(a, b))
-            .getOrElse(Literal.TrueLiteral)
-        Seq(Or(matchPredicate, notMatchedBySourcePredicate))
+        Seq(Or(targetOnlyPredicates.reduce[Expression](And(_, _)), notMatchedBySourcePredicate))
       }
     }
   }

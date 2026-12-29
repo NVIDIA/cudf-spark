@@ -134,13 +134,6 @@ skipping_merges = {
 }
 
 
-def skipping_merge_writes(merge_kind):
-    """Whether the MERGE of `skipping_merges[merge_kind]` writes: it changes a row or has an
-    insert clause."""
-    case = skipping_merges[merge_kind]
-    return bool(case["changed"]) or touched_files_insert in case["clauses"]
-
-
 def merge_commits(spark, path):
     """The actions of each MERGE commit of the Delta table at `path`, in version order."""
     logs = read_delta_logs(spark, path + "/_delta_log/*.json")
@@ -188,6 +181,8 @@ def merge_outcome(run):
 # the source matches. A matched row takes no NOT MATCHED BY SOURCE action, so its condition need
 # not be evaluated.
 _ansi_cast_nmbs_condition = "WHEN NOT MATCHED BY SOURCE AND CAST(t.code AS INT) > 0 THEN "
+_ansi_cast_nmbs_between_condition = \
+    "WHEN NOT MATCHED BY SOURCE AND CAST(t.code AS INT) BETWEEN 1 AND 10 THEN "
 _ansi_cast_nmbs_target = [(1, "x1", 10), (3, "5", 30), (4, "0", 40),
                           (2, "x2", 20), (5, "7", 50), (6, "-1", 60)]
 ansi_cast_nmbs_merges = {
@@ -199,6 +194,19 @@ ansi_cast_nmbs_merges = {
     "matched_update_nmbs_delete": (
         _ansi_cast_nmbs_target, [(1, 100), (2, 200)],
         "WHEN MATCHED THEN UPDATE SET t.v = s.v " + _ansi_cast_nmbs_condition + "DELETE"),
+    # Spark computes the input of BETWEEN once; under AND or OR it does so for every row, ahead
+    # of the check that the row has no match.
+    "nmbs_between_delete": (_ansi_cast_nmbs_target, [(1, 100), (2, 200)],
+                            _ansi_cast_nmbs_between_condition + "DELETE"),
+    # The GPU's common subexpression elimination can compute a cast written twice once for every
+    # row under AND or OR.
+    "nmbs_repeated_cast_delete": (
+        _ansi_cast_nmbs_target, [(1, 100), (2, 200)],
+        "WHEN NOT MATCHED BY SOURCE AND CAST(t.code AS INT) > 0 AND CAST(t.code AS INT) < 10 "
+        "THEN DELETE"),
+    "matched_update_nmbs_between_delete": (
+        _ansi_cast_nmbs_target, [(1, 100), (2, 200)],
+        "WHEN MATCHED THEN UPDATE SET t.v = s.v " + _ansi_cast_nmbs_between_condition + "DELETE"),
 }
 # The WHEN MATCHED condition casts `code`, which is a number in the target rows that the source
 # matches and not one in the others. A row without a match takes no WHEN MATCHED action, so its
@@ -225,8 +233,38 @@ ansi_cast_matched_merges = {
     "matched_cast_duplicates": (
         _ansi_cast_matched_target, [(1, 1), (1, 9), (2, 100)],
         "WHEN MATCHED AND CAST(t.code AS INT) > s.v THEN UPDATE SET t.v = s.v"),
+    # As matched_cast_update_nmbs_delete and matched_cast_duplicates, with a condition that uses
+    # the cast twice (see nmbs_between_delete and nmbs_repeated_cast_delete).
+    "matched_between_update_nmbs_delete": (
+        _ansi_cast_matched_target, [(1, 100), (2, 200)],
+        "WHEN MATCHED AND CAST(t.code AS INT) BETWEEN -5 AND 10 THEN UPDATE SET t.v = s.v "
+        "WHEN NOT MATCHED BY SOURCE AND t.v > 45 THEN DELETE"),
+    "matched_between_duplicates": (
+        _ansi_cast_matched_target, [(1, 1), (1, 9), (2, 100)],
+        "WHEN MATCHED AND CAST(t.code AS INT) BETWEEN s.v AND 10 THEN UPDATE SET t.v = s.v"),
+    "matched_repeated_cast_duplicates": (
+        _ansi_cast_matched_target, [(1, 1), (1, 9), (2, 100)],
+        "WHEN MATCHED AND CAST(t.code AS INT) > s.v AND CAST(t.code AS INT) < 10 "
+        "THEN UPDATE SET t.v = s.v"),
+    # A nondeterministic action value is computed before the merge processor, for the rows that
+    # take the clause, which the condition decides.
+    "matched_between_nondeterministic_update": (
+        _ansi_cast_matched_target, [(1, 100), (2, 200)],
+        "WHEN MATCHED AND CAST(t.code AS INT) BETWEEN -5 AND 10 "
+        "THEN UPDATE SET t.v = s.v + CAST(rand() * 0 AS INT)"),
 }
-ansi_cast_merges = dict(ansi_cast_nmbs_merges, **ansi_cast_matched_merges)
+# The WHEN NOT MATCHED condition divides by zero for source row 1, which matches target row 1,
+# and takes no WHEN NOT MATCHED action. Source rows 7 and 8 match nothing. With a WHEN MATCHED
+# clause too, the Databricks CPU MERGE evaluates the condition for the matched source rows and
+# fails, so there is no such kind here.
+ansi_insert_condition_merges = {
+    "inserts_divide": (
+        _ansi_cast_matched_target, [(1, 100), (7, 700), (8, 800)],
+        "WHEN NOT MATCHED AND 10 / (s.k - 1) > 0 THEN INSERT (k, code, v) VALUES (s.k, 'a', s.v) "
+        "WHEN NOT MATCHED AND s.v > 750 THEN INSERT (k, code, v) VALUES (s.k, 'b', s.v)"),
+}
+ansi_cast_merges = dict(ansi_cast_nmbs_merges, **ansi_cast_matched_merges,
+                        **ansi_insert_condition_merges)
 
 
 def assert_ansi_cast_merge(spark_tmp_path, spark_tmp_table_factory, merge_kind, conf,

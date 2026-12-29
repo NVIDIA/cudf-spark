@@ -71,7 +71,8 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.encoders.{ExpressionEncoder, RowEncoder}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference,
-  CaseWhen, EqualNullSafe, Expression, If, IsNull, Literal, NamedExpression, Not, PredicateHelper}
+  CaseWhen, EqualNullSafe, Expression, If, IsNull, Literal, NamedExpression, Not, Or,
+  PredicateHelper}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{DeltaMergeAction, DeltaMergeIntoClause,
   DeltaMergeIntoMatchedClause, DeltaMergeIntoMatchedDeleteClause,
@@ -341,10 +342,8 @@ case class GpuLowShuffleMergeCommand(
     metrics("executionTimeMs").set((System.nanoTime() - startTime) / 1000 / 1000)
     deltaTxn.registerSQLMetrics(spark, metrics - "numTargetRowsInRetentionScan")
 
-    val performedSecondSourceScan = mergeExecutor.performedSecondSourceScan
     // This is a best-effort sanity check.
-    if (performedSecondSourceScan &&
-      metrics("numSourceRowsInSecondScan").value >= 0 &&
+    if (metrics("numSourceRowsInSecondScan").value >= 0 &&
       metrics("numSourceRows").value != metrics("numSourceRowsInSecondScan").value) {
       log.warn(s"Merge source has ${metrics("numSourceRows").value} rows in initial scan but " +
         s"${metrics("numSourceRowsInSecondScan").value} rows in second scan")
@@ -373,7 +372,7 @@ case class GpuLowShuffleMergeCommand(
       notMatchedClauses,
       notMatchedBySourceClauses,
       deltaTxn.metadata.partitionColumns.nonEmpty,
-      performedSecondSourceScan)
+      performedSecondSourceScan = true)
     recordDeltaEvent(targetDeltaLog, "delta.dml.merge.stats", data = stats)
 
 
@@ -433,11 +432,6 @@ trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging wit
 
   val context: MergeExecutorContext
 
-  /**
-   * Whether `execute` scanned the source a second time, after discovery, so that the MERGE can
-   * compare that scan's row count with the first one's.
-   */
-  def performedSecondSourceScan: Boolean = true
 
   /**
    * Map to get target output attributes by name.
@@ -568,9 +562,6 @@ trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging wit
  * This will currently only optimize for the case when there is a _single_ notMatchedClause.
  */
 class InsertOnlyMergeExecutor(override val context: MergeExecutorContext) extends MergeExecutor {
-  // It scans the source once.
-  override def performedSecondSourceScan: Boolean = false
-
   override def execute(): Seq[FileAction] = {
     context.cmd.recordMergeOperation(sqlMetricName = "rewriteTimeMs") {
 
@@ -709,13 +700,27 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
   // this is the amount of the overcount, so we can subtract it to get a correct final metric.
   private var multipleMatchDeleteOnlyOvercount: Option[Long] = None
 
-  /** See [[GpuMergeIntoCommand.effectiveMatchPredicate]]. */
+  /** Whether a joined pair takes at least one WHEN MATCHED action. */
   private lazy val effectiveMatchPredicate: Expression =
-    GpuMergeIntoCommand.effectiveMatchPredicate(context.cmd.matchedClauses)
+    if (context.cmd.matchedClauses.isEmpty) {
+      Literal.FalseLiteral
+    } else {
+      context.cmd.matchedClauses
+          .map(_.condition.getOrElse(Literal.TrueLiteral))
+          .reduce((a, b) => Or(a, b))
+    }
 
-  /** See [[GpuMergeIntoCommand.effectiveNotMatchedBySourcePredicate]]. */
+  /** Whether a target-only row takes at least one WHEN NOT MATCHED BY SOURCE action. */
   private lazy val effectiveNotMatchedBySourcePredicate: Expression =
-    GpuMergeIntoCommand.effectiveNotMatchedBySourcePredicate(context.cmd.notMatchedBySourceClauses)
+    if (context.cmd.notMatchedBySourceClauses.isEmpty) {
+      Literal.FalseLiteral
+    } else {
+      context.cmd.notMatchedBySourceClauses
+          .map { clause =>
+            EqualNullSafe(clause.condition.getOrElse(TrueLiteral), TrueLiteral): Expression
+          }
+          .reduce((a, b) => Or(a, b))
+    }
 
   // Set when several source rows match one target row on the ON condition but at most one of
   // those joined pairs takes a WHEN MATCHED action. The write pass must retain one pair.
@@ -857,22 +862,7 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
     checkPlanMeta(overridePlan)
   }
 
-  private var wroteChanges = false
-
-  // Without touched files or insert clauses no row changes, and execute skips the write, which
-  // would scan the source only to join it with no target rows.
-  override def performedSecondSourceScan: Boolean = wroteChanges
-
   override def execute(): Seq[FileAction] = {
-    if (touchedFiles.isEmpty && hasNoInserts) {
-      Nil
-    } else {
-      wroteChanges = true
-      writeChanges()
-    }
-  }
-
-  private def writeChanges(): Seq[FileAction] = {
     val newFiles = context.cmd.withStatusCode("DELTA",
       s"Rewriting ${touchedFiles.size} files and saving modified data") {
       val df = planForMergeExecution(touchedFilesWithTemporaryDVs)
@@ -919,12 +909,15 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
   }
 
   private lazy val dataSkippedFiles: Seq[AddFile] = {
-    // Skip the files whose rows can neither match a source row nor take an NMBS action.
-    val targetOnlyPredicates = splitConjunctivePredicates(context.cmd.condition)
-      .filter(_.references.subsetOf(context.cmd.target.outputSet))
-    context.deltaTxn.filterFiles(GpuMergeIntoCommand.dataSkippingFilters(
-      targetOnlyPredicates, context.cmd.matchedClauses, context.cmd.notMatchedClauses,
-      context.cmd.notMatchedBySourceClauses))
+    if (context.cmd.notMatchedBySourceClauses.isEmpty) {
+      // Skip data based on the merge condition when target-only rows cannot be modified.
+      val targetOnlyPredicates = splitConjunctivePredicates(context.cmd.condition)
+        .filter(_.references.subsetOf(context.cmd.target.outputSet))
+      context.deltaTxn.filterFiles(targetOnlyPredicates)
+    } else {
+      // A target-only row can take an NMBS action even when it is outside target predicates in ON.
+      context.deltaTxn.filterFiles(Seq(TrueLiteral))
+    }
   }
 
   private lazy val discoverySourceDF = sourceDF
@@ -1323,11 +1316,8 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
           DFUDFShims.exprToColumn(effectiveNotMatchedBySourcePredicate))
     }
     val joinedDF = if (hasNonEffectiveDuplicateMatches && !isDeleteWithDuplicateMatches) {
-      // The WHEN MATCHED conditions are evaluated only for the pairs, as they can fail for the
-      // other rows (an invalid cast under ANSI, say).
-      val effective = when(col(targetRowPresentCol).isNotNull &&
-          col(sourceRowPresentCol).isNotNull &&
-          DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
+      val effective =
+        when(DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
       val rankCol = uniqueColumnName(
         GpuMergeIntoCommand.DUPLICATE_MATCH_RANK_COL, rawJoinedDF.columns.toSeq)
       val onePairPerTargetRow = Window
@@ -1369,20 +1359,15 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
       (schema, attr) =>
         schema.add(StructField(attr.name, attr.dataType, nullable = true, attr.metadata))
     }
-    // The row ID columns that every output of a target row carries after the target columns: the
-    // copied and deleted rows and, with NOT MATCHED BY SOURCE UPDATE, the updated rows.
-    val targetRowIdOutputCols: Seq[Expression] = if (isDeleteWithDuplicateMatches) {
+    if (isDeleteWithDuplicateMatches) {
+      cdfTargetOutputCols = cdfTargetOutputCols :+ UnresolvedAttribute(targetRowIdCol)
       outputRowSchema = outputRowSchema.add(targetRowIdCol, LongType)
       if (context.cmd.notMatchedClauses.nonEmpty) {
+        cdfTargetOutputCols = cdfTargetOutputCols :+
+            Alias(Literal(null, LongType), sourceRowIdCol)()
         outputRowSchema = outputRowSchema.add(sourceRowIdCol, LongType)
-        Seq(UnresolvedAttribute(targetRowIdCol), Alias(Literal(null, LongType), sourceRowIdCol)())
-      } else {
-        Seq(UnresolvedAttribute(targetRowIdCol))
       }
-    } else {
-      Nil
     }
-    cdfTargetOutputCols = cdfTargetOutputCols ++ targetRowIdOutputCols
     val rowDroppedColumnIndex = cdfTargetOutputCols.size
     outputRowSchema = outputRowSchema
         .add(ROW_DROPPED_COL, BooleanType)
@@ -1415,10 +1400,8 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
     def updateOutput(
         updateExprs: Seq[Expression],
         incrMetricExpr: Expression): Seq[Seq[Expression]] = {
-      // The updated row keeps its row IDs, so that its pre and post images line up with the other
-      // outputs' columns.
-      val mainDataOutput = (updateExprs ++ targetRowIdOutputCols) :+ FalseLiteral :+
-          incrMetricExpr :+ CDC_TYPE_NOT_CDC_LITERAL
+      val mainDataOutput = updateExprs :+ FalseLiteral :+ incrMetricExpr :+
+          CDC_TYPE_NOT_CDC_LITERAL
       val preImageOutput = cdfTargetOutputCols :+ FalseLiteral :+ TrueLiteral :+
           Literal(CDC_TYPE_UPDATE_PREIMAGE)
       val postImageOutput = mainDataOutput.dropRight(2) :+ TrueLiteral :+
@@ -1524,13 +1507,10 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
       rowDroppedColumnIndex)
 
     if (isDeleteWithDuplicateMatches) {
-      // One delete change row per target row, while a NOT MATCHED BY SOURCE UPDATE writes the row
-      // and its pre and post images; with an insert clause the source row ID keeps duplicate
-      // inserted rows apart.
       val columnsToDedupeBy = if (context.cmd.notMatchedClauses.nonEmpty) {
         Seq(targetRowIdCol, sourceRowIdCol, CDC_TYPE_COLUMN_NAME)
       } else {
-        Seq(targetRowIdCol, CDC_TYPE_COLUMN_NAME)
+        Seq(targetRowIdCol)
       }
       outputDF = outputDF.dropDuplicates(columnsToDedupeBy)
     }
@@ -1628,11 +1608,9 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
     }
     val joinedDF = if (hasNonEffectiveDuplicateMatches) {
       // Keep one joined pair per target row, preferring the pair that takes an action. Source-only
-      // rows partition by source id so distinct rows remain distinct. The WHEN MATCHED conditions
-      // are evaluated only for the pairs, as they can fail for the other rows.
-      val effective = when(col(targetRowPresentCol).isNotNull &&
-          col(sourceRowPresentCol).isNotNull &&
-          DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
+      // rows partition by source id so distinct rows remain distinct.
+      val effective =
+        when(DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
       val rankCol = uniqueColumnName(
         GpuMergeIntoCommand.DUPLICATE_MATCH_RANK_COL, rawJoinedDF.columns.toSeq)
       val onePairPerTargetRow = Window
