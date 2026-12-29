@@ -429,6 +429,8 @@ class AggregateFilterSuite extends SparkQueryCompareTestSuite {
   // Deterministic counterpart: a single input partition processed as several
   // tiny batches. id=15 (null, true) precedes id=25 (20, true) in scan order,
   // so first must be null and last 20 on both engines.
+  // The id filters force first to skip unset leading batches and last to skip
+  // unset trailing batches. Taking the outer buffer values would yield two nulls.
   private val tinyBatchConf = new SparkConf()
     .set("spark.sql.shuffle.partitions", "4")
     .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "64")
@@ -444,7 +446,9 @@ class AggregateFilterSuite extends SparkQueryCompareTestSuite {
   compareSql("1f first/last FILTER single partition multi-batch",
     setupMergeNullsSingle,
     """SELECT first(v) FILTER (WHERE acc),
-       |  last(v) FILTER (WHERE acc) FROM tmerges""".stripMargin,
+       |  last(v) FILTER (WHERE acc),
+       |  first(id) FILTER (WHERE id = 25),
+       |  last(id) FILTER (WHERE id = 15) FROM tmerges""".stripMargin,
     conf = tinyBatchConf)
 
   compareSql("1f first/last ignoreNulls FILTER skips genuine null",
