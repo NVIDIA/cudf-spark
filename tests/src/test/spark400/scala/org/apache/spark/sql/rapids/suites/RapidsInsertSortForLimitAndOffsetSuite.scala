@@ -86,9 +86,9 @@ class RapidsInsertSortForLimitAndOffsetSuite
   private def verifyMiddleQueries(limitOrOffset: DataFrame => DataFrame): Unit = {
     val df = 1.to(10).map(v => v -> v).toDF("c1", "c2").orderBy(col("c1") % 8)
     verifySortAddedGpu(limitOrOffset(df))
-    verifySortAddedGpu(limitOrOffset(df.filter(col("c2") > rand())))
+    verifySortAddedGpu(limitOrOffset(df.filter(col("c2") > rand(0L))))
     verifySortAddedGpu(limitOrOffset(df.select(col("c2"))))
-    verifySortAddedGpu(limitOrOffset(df.filter(col("c2") > rand()).select(col("c2"))))
+    verifySortAddedGpu(limitOrOffset(df.filter(col("c2") > rand(0L)).select(col("c2"))))
 
     // Spark's Python availability probe itself requires a Spark home. Keep the four
     // non-Python checks active in Maven builds that provide only the Spark test JARs.
@@ -99,7 +99,7 @@ class RapidsInsertSortForLimitAndOffsetSuite
       val key = "spark.rapids.sql.test.allowedNonGpu"
       withSQLConf(key -> s"${spark.conf.get(key)},BatchEvalPythonExec") {
         val pythonTestUDF = TestPythonUDF(name = "pyUDF", Some(IntegerType))
-        verifySortAddedGpu(limitOrOffset(df.filter(pythonTestUDF(col("c2")) > rand())))
+        verifySortAddedGpu(limitOrOffset(df.filter(pythonTestUDF(col("c2")) > rand(0L))))
         verifySortAddedGpu(limitOrOffset(df.select(pythonTestUDF(col("c2")))))
       }
     }
