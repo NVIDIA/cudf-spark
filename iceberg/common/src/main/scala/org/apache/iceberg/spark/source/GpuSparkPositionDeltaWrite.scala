@@ -332,7 +332,9 @@ trait GpuIcebergDeltaWriter extends GpuDeltaWriter {
     context: GpuWriteContext): GpuBasePositionDeltaWriter = {
 
     val dataWriter = newDataWriter(table, writerFactory, dataFileFactory, context)
-    val deleteWriter = newDeleteWriter(table, writerFactory, deleteFileFactory, context)
+    val deleteWriter = closeOnExcept(dataWriter) { _ =>
+      newDeleteWriter(table, writerFactory, deleteFileFactory, context)
+    }
     new GpuBasePositionDeltaWriter(dataWriter, deleteWriter)
   }
 
@@ -358,13 +360,14 @@ trait GpuIcebergDeltaWriter extends GpuDeltaWriter {
       .dataType()
       .asInstanceOf[StructType]
 
-    val innerCols = batch.column(ordinal)
-      .asInstanceOf[GpuColumnVector]
-      .getBase
-      .getChildColumnViews
-      .zip(structType.fields)
-      .safeMap(p => GpuColumnVector.from(p._1.copyToColumnVector(), p._2.dataType))
-      .map(_.asInstanceOf[ColumnVector])
+    val innerCols = withResource(
+      batch.column(ordinal).asInstanceOf[GpuColumnVector].getBase.getChildColumnViews) {
+      childViews =>
+        childViews
+          .zip(structType.fields)
+          .safeMap(p => GpuColumnVector.from(p._1.copyToColumnVector(), p._2.dataType))
+          .map(_.asInstanceOf[ColumnVector])
+    }
 
     new ColumnarBatch(innerCols, batch.numRows())
   }
@@ -382,14 +385,18 @@ trait GpuIcebergDeltaWriter extends GpuDeltaWriter {
   protected def newDeleteWriteContext(metadata: ColumnarBatch, rowId: ColumnarBatch)
   : DeleteWriteContext = {
     withResource(Seq(metadata, rowId)) { _ =>
-      var ret = DeleteWriteContext(spillPartValues = SpillableColumnarBatch(
-        extractToStruct(metadata, context.partitionOrdinal()),
-        ACTIVE_ON_DECK_PRIORITY))
+      val partValues = extractToStruct(metadata, context.partitionOrdinal())
+      var ret = DeleteWriteContext(spillPartValues = closeOnExcept(partValues) { _ =>
+        SpillableColumnarBatch(partValues, ACTIVE_ON_DECK_PRIORITY)
+      })
 
       ret = closeOnExcept(ret) { _ =>
-        ret.copy(spillPosDeletes = SpillableColumnarBatch(
-          extractPositionDeletes(rowId, context.fileOrdinal(), context.positionOrdinal()),
-          ACTIVE_ON_DECK_PRIORITY))
+        val posDeletes = extractPositionDeletes(
+          rowId, context.fileOrdinal(), context.positionOrdinal())
+        val spillPosDeletes = closeOnExcept(posDeletes) { _ =>
+          SpillableColumnarBatch(posDeletes, ACTIVE_ON_DECK_PRIORITY)
+        }
+        ret.copy(spillPosDeletes = spillPosDeletes)
       }
 
       ret = closeOnExcept(ret) { _ =>
@@ -582,7 +589,9 @@ trait GpuDeleteAndDataDeltaWriter extends GpuIcebergDeltaWriter {
   }
 
   override def delete(metadata: ColumnarBatch, rowId: ColumnarBatch): Unit = {
-    require(metadata != null, "Metadata batch must be non null")
+    closeOnExcept(rowId) { _ =>
+      require(metadata != null, "Metadata batch must be non null")
+    }
 
     withRetryNoSplit(newDeleteWriteContext(metadata, rowId)) { deleteWriteContext =>
       val specIdCol = deleteWriteContext.uniqueSpecIdCol
@@ -688,7 +697,9 @@ class GpuDeleteOnlyDeltaWriter(
   private var closed: Boolean = false
 
   override def delete(metadata: ColumnarBatch, rowId: ColumnarBatch): Unit = {
-    require(metadata != null, "Metadata batch must be non null for delete-only writer")
+    closeOnExcept(rowId) { _ =>
+      require(metadata != null, "Metadata batch must be non null for delete-only writer")
+    }
 
     withRetryNoSplit(newDeleteWriteContext(metadata, rowId)) { deleteWriteContext =>
       val uniqueSpecIdCol = deleteWriteContext.uniqueSpecIdCol

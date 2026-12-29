@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import glob
 import json
+import os
+import re
+
+import pyarrow.parquet as pq
 import pytest
 
 from asserts import assert_gpu_and_cpu_writes_are_equal_collect, assert_gpu_fallback_write, \
@@ -21,9 +26,6 @@ from asserts import assert_gpu_and_cpu_writes_are_equal_collect, assert_gpu_fall
 from data_gen import *
 from delta_lake_utils import *
 from marks import *
-import os
-import glob
-import pyarrow.parquet as pq
 from spark_session import is_before_spark_320, is_databricks_runtime, supports_delta_lake_deletion_vectors, \
     with_cpu_session, with_gpu_session, is_before_spark_353, is_spark_353_or_later, \
     is_databricks173_or_later, supports_delta_lake_row_tracking
@@ -554,6 +556,14 @@ def test_delta_deletion_vector_read(spark_tmp_path, reader_type, condition):
               # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
               "spark.sql.adaptive.enabled": "false"})
 
+# Delta names DV files `<prefix>deletion_vector_<id>.bin`, as in its own
+# DeletionVectorDescriptor. The prefix is Delta's testOnly.dvFileNamePrefix conf, whose default is
+# "test%dv%prefix-" under Spark testing mode on Delta 3.3.x (as in the nightly,
+# SPARK_TESTING_ENABLED=1) and under the DELTA_TESTING env var on Delta 4.0+, and empty otherwise.
+# The recorder's markers, DvWriterThreadRecordingFileSystem.MARKER_PREFIX plus a DV file name, are
+# not DV files. Keep in sync with DvWriterThreadRecordingFileSystem.DV_FILE_NAME.
+DV_FILE_NAME = re.compile(r"(?!_dv_writer_).*deletion_vector_[^.]+\.bin")
+
 @allow_non_gpu("ExecutedCommandExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
@@ -640,7 +650,7 @@ def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes
             return found
         return with_cpu_session(names, conf=conf)
     def dv_file_count(path):
-        return len([n for n in dv_file_names(path) if n.startswith("deletion_vector_")])
+        return len([n for n in dv_file_names(path) if DV_FILE_NAME.fullmatch(n)])
     def read_table(path):
         return with_cpu_session(lambda spark: spark.sql(
             "SELECT * FROM delta.`{}`".format(path)).sort("a").collect(), conf=conf)

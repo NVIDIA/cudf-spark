@@ -31,31 +31,6 @@ import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-private[rapids] trait GpuDataSourceCustomMetrics extends Serializable {
-  def readerOpened(reader: PartitionReader[ColumnarBatch]): Unit
-
-  def readerProgress(reader: PartitionReader[ColumnarBatch]): Unit
-
-  def readerFinished(reader: PartitionReader[ColumnarBatch]): Unit
-}
-
-private[rapids] abstract class GpuDataSourceCustomMetricsFactory extends Serializable {
-  def create(): GpuDataSourceCustomMetrics
-}
-
-private object NoopGpuDataSourceCustomMetrics extends GpuDataSourceCustomMetrics {
-  override def readerOpened(reader: PartitionReader[ColumnarBatch]): Unit = { /* No-op */ }
-
-  override def readerProgress(reader: PartitionReader[ColumnarBatch]): Unit = { /* No-op */ }
-
-  override def readerFinished(reader: PartitionReader[ColumnarBatch]): Unit = { /* No-op */ }
-}
-
-private object NoopGpuDataSourceCustomMetricsFactory
-    extends GpuDataSourceCustomMetricsFactory {
-  override def create(): GpuDataSourceCustomMetrics = NoopGpuDataSourceCustomMetrics
-}
-
 /**
  * A replacement for DataSourceRDD that combines task-thread filesystem bytes with explicit
  * bytes reported by multithreaded GPU readers. Unlike Spark's DataSourceRDD, task-thread bytes
@@ -67,7 +42,8 @@ class GpuDataSourceRDD(
     partitionReaderFactory: PartitionReaderFactory,
     includeRefreshHint: Boolean,
     customMetricsFactory: GpuDataSourceCustomMetricsFactory =
-      NoopGpuDataSourceCustomMetricsFactory
+      NoopGpuDataSourceCustomMetricsFactory,
+    prefetch: Option[InputPartition => Boolean] = None
 ) extends RDD[InternalRow](sc, Nil) {
   import GpuDataSourceRDD.GpuDataSourceRDDPartition
 
@@ -99,12 +75,15 @@ class GpuDataSourceRDD(
       private var currentIndex: Int = 0
       private var currentInputPartition: InputPartition = _
 
-      override def hasNext: Boolean = try {
-        val result = currentIter.exists(_.hasNext) || advanceToNextIter()
-        if (!result) {
-          bytesReadTracker.update()
-        }
-        result
+      // Opening the reader starts asynchronous host I/O. Calling hasNext here would
+      // also decode a GPU batch before the driverless join acquires its build.
+      if (prefetch.exists(canStart => inputPartitions.headOption.exists(canStart)) &&
+          !context.isInterrupted()) {
+        withMissingFileHandling(openNextReader())
+      }
+
+      private def withMissingFileHandling[T](body: => T): T = try {
+        body
       } catch {
         case e: FileNotFoundException =>
           throw GpuDataSourceRDD.missingFileError(
@@ -118,39 +97,31 @@ class GpuDataSourceRDD(
           }
       }
 
-      override def next(): Object = {
-        try {
-          if (!hasNext) {
-            throw new NoSuchElementException("No more elements")
-          }
-          currentIter.get.next()
-        } catch {
-          case e: FileNotFoundException =>
-            throw GpuDataSourceRDD.missingFileError(
-              e, includeRefreshHint, currentInputPartition)
-          case e: ExecutionException =>
-            e.getCause match {
-              case cause: FileNotFoundException =>
-                throw GpuDataSourceRDD.missingFileError(
-                  cause, includeRefreshHint, currentInputPartition)
-              case _ => throw e
-            }
+      override def hasNext: Boolean = withMissingFileHandling {
+        var result = currentIter.exists(_.hasNext)
+        while (!result && currentIndex < inputPartitions.length) {
+          openNextReader()
+          result = currentIter.get.hasNext
         }
+        if (!result) {
+          bytesReadTracker.update()
+        }
+        result
       }
 
-      private def advanceToNextIter(): Boolean = {
-        if (currentIndex >= inputPartitions.length) {
-          false
-        } else {
-          val inputPartition = inputPartitions(currentIndex)
-          currentInputPartition = inputPartition
-          currentIndex += 1
-
-          // TODO: SPARK-25083 remove the type erasure hack in data source scan
-          val reader = partitionReaderFactory.createColumnarReader(inputPartition)
-          currentIter = Some(new ReaderIterator(reader, context, bytesReadTracker, customMetrics))
-          hasNext
+      override def next(): Object = {
+        if (!hasNext) {
+          throw new NoSuchElementException("No more elements")
         }
+        withMissingFileHandling(currentIter.get.next())
+      }
+
+      private def openNextReader(): Unit = {
+        currentInputPartition = inputPartitions(currentIndex)
+        currentIndex += 1
+        // TODO: SPARK-25083 remove the type erasure hack in data source scan
+        val reader = partitionReaderFactory.createColumnarReader(currentInputPartition)
+        currentIter = Some(new ReaderIterator(reader, context, bytesReadTracker, customMetrics))
       }
     }
 
@@ -292,8 +263,10 @@ object GpuDataSourceRDD {
       sc: SparkContext,
       inputPartitions: Seq[InputPartition],
       partitionReaderFactory: PartitionReaderFactory,
-      includeRefreshHint: Boolean): GpuDataSourceRDD = {
+      includeRefreshHint: Boolean,
+      prefetch: Option[InputPartition => Boolean] = None): GpuDataSourceRDD = {
     new GpuDataSourceRDD(
-      sc, inputPartitions.map(Seq(_)), partitionReaderFactory, includeRefreshHint)
+      sc, inputPartitions.map(Seq(_)), partitionReaderFactory, includeRefreshHint,
+      prefetch = prefetch)
   }
 }

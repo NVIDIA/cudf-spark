@@ -49,12 +49,14 @@ object TryModeShim {
     toGpuEvalMode(evalMode)
   }
 
+  def getEvalMode(sum: Sum): GpuEvalMode.Value = toGpuEvalMode(sum.evalContext.evalMode)
+
   def isTryMode(expr: Expression): Boolean = expr match {
     case arith: BinaryArithmetic => getEvalMode(arith) == GpuEvalMode.TRY
     // Average still uses evalMode directly as a parameter
     case avg: Average => avg.evalMode == EvalMode.TRY
     // Sum uses evalContext.evalMode
-    case sum: Sum => sum.evalContext.evalMode == EvalMode.TRY
+    case sum: Sum => getEvalMode(sum) == GpuEvalMode.TRY
     case _ => throw new RuntimeException(s"Unsupported expression $expr in TRY mode")
   }
 }

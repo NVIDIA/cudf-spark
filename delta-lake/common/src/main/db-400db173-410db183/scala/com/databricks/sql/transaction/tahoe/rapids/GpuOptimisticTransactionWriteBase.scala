@@ -205,7 +205,8 @@ abstract class GpuOptimisticTransactionWriteBase(
       isOptimizeOverride: Option[Boolean],
       keepPartitionIdTag: Boolean,
       forcePreserveInputOrder: Boolean,
-      context: Option[String]): (Seq[FileAction], QueryExecution) = {
+      context: Option[String],
+      onExecutedPlan: SparkPlan => Unit = _ => ()): (Seq[FileAction], QueryExecution) = {
     hasWritten = true
 
     val spark = inputData.sparkSession
@@ -333,6 +334,7 @@ abstract class GpuOptimisticTransactionWriteBase(
           partitionColumns = partitioningColumns,
           statsTrackers = optionalStatsTracker.toSeq ++ identityTracker.toSeq ++ statsTrackers,
           options = options)
+        onExecutedPlan(physicalPlan)
       } catch {
         case s: SparkException =>
           // Pull an InvariantViolationException up to the top level if it was the root cause.
@@ -374,6 +376,13 @@ abstract class GpuOptimisticTransactionWriteBase(
       additionalConstraints: Seq[Constraint]): Seq[FileAction] = {
     val (fileActions, _) =
       gpuWriteFiles(inputData, writeOptions, additionalConstraints, None, false, false, None)
+    fileActions
+  }
+
+  private[rapids] def writeFilesWithPlanHook(
+      inputData: Dataset[_])(onExecutedPlan: SparkPlan => Unit): Seq[FileAction] = {
+    val (fileActions, _) =
+      gpuWriteFiles(inputData, None, Seq.empty, None, false, false, None, onExecutedPlan)
     fileActions
   }
 }

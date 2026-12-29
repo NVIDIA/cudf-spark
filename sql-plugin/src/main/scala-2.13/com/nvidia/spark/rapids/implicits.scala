@@ -73,7 +73,7 @@ object RapidsPluginImplicits {
    * The close failures of one AutoCloseableSeq.safeClose call. It is created on the first
    * failure, so a call in which every close succeeds allocates nothing for it.
    */
-  private final class CloseFailures(error: Throwable) {
+  private[rapids] final class CloseFailures(error: Throwable) {
     private var first: Throwable = error
     private var interrupted = false
 

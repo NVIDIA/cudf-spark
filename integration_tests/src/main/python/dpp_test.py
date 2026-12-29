@@ -358,8 +358,7 @@ def test_dpp_from_swizzled_hash_keys(spark_tmp_table_factory, aqe_enabled):
                                  " from {}) tmp".format(dim_table) +
                                  " ON f.hr = tmp.hr AND f.dt = tmp.dt WHERE tmp.ts < CURRENT_TIMESTAMP"),
         conf=dict(_dpp_conf + [('spark.sql.adaptive.enabled', aqe_enabled),
-                               ("spark.rapids.sql.castStringToTimestamp.enabled", "true"),
-                               ("spark.rapids.sql.hasExtendedYearValues", "false")]))
+                               ("spark.rapids.sql.castStringToTimestamp.enabled", "true")]))
 
 
 @allow_non_gpu("EmptyRelationExec")  # 'EmptyRelationExec' is introduced from Spark 400

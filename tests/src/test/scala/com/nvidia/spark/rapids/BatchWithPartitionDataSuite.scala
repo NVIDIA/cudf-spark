@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -118,6 +118,38 @@ class BatchWithPartitionDataSuite extends RmmSparkRetrySuiteBase {
     )
     val partRowNums = Array(2L, 1L, 3L, 2L, 2L)
     (partCols, partValues.map(toInternalRow), partRowNums, schema)
+  }
+
+  test("GpuColumnarBatchWithPartitionValuesIterator handles zero-row chunks") {
+    val partSchema = StructType(Array(StructField("p", StringType)))
+    val partValues = Array(toInternalRow(Array("p0")), toInternalRow(Array("p1")))
+    val partRowNums = Array(2L, 2L)
+    val batches = Seq(
+      buildBatch(Array(Array.empty[String])),
+      buildBatch(Array(Array("a", "b"))),
+      buildBatch(Array(Array.empty[String])),
+      buildBatch(Array(Array("c", "d"))),
+      buildBatch(Array(Array.empty[String]))
+    )
+    val iter = new GpuColumnarBatchWithPartitionValuesIterator(
+      batches.iterator, partValues, partRowNums, partSchema, 1000L)
+    val collected = iter.map { batch =>
+      withResource(batch) { b =>
+        assert(b.numCols() == 2)
+        val n = b.numRows()
+        if (n == 0) {
+          Seq.empty[(String, String)]
+        } else {
+          withResource(b.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { vCol =>
+            withResource(b.column(1).asInstanceOf[GpuColumnVector].copyToHost()) { pCol =>
+              (0 until n).map(i => (vCol.getUTF8String(i).toString, pCol.getUTF8String(i).toString))
+            }
+          }
+        }
+      }
+    }.toSeq
+    assert(collected.map(_.length) == Seq(0, 2, 0, 2, 0))
+    assert(collected.flatten == Seq(("a", "p0"), ("b", "p0"), ("c", "p1"), ("d", "p1")))
   }
 
   private def getSampleValueData: Array[Array[String]] = {

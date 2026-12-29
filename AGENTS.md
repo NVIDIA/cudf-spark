@@ -76,6 +76,7 @@ CI tooling work.
 - **Sign-off required** — all commits must use `git commit -s` for DCO compliance
 - **No rebase during review** — if a PR is under review, do not rebase; merge the base branch instead to preserve reviewer comment context
 - **Scala 2.13 sync** — after modifying any `pom.xml`, run `./build/make-scala-version-build-files.sh 2.13`
+- **Package, coordinate, and test-harness renames (GHA CI)** — when renaming Java/Scala package names, Maven coordinates/properties, or shaded JAR/class names, also audit and update GHA CI scripts and configs before merging: [`.github/actions/maven-cache/AGENTS.md`](.github/actions/maven-cache/AGENTS.md) (`dependency-key.py` `groupId`/property/artifact tracking), [`.github/workflows/gpu-ci/AGENTS.md`](.github/workflows/gpu-ci/AGENTS.md) (`impact-rules.json` suite bases/mixins/full-only suites, `ut_impact.py` `RapidsTestSettings`/`RAPIDS_SUITES_PACKAGE`), [`.github/workflows/databricks-ci/AGENTS.md`](.github/workflows/databricks-ci/AGENTS.md) (`jenkins/databricks/` class names and JAR patterns), and `.github/workflows/markdown-links-check/lychee.toml`; sync `scala2.13/pom.xml`, run `check-shim-compatibility`, and include `[databricks]` if the diff does not touch a Databricks-matched path
 - **PR title tags** — `[databricks]` triggers Databricks pre-merge CI; `[skip ci]` for doc-only changes; `[serial ut]` or `[serial-ut]` runs Scala unit tests serially instead of the parallel default; `[reduced-it]` reduces pre-commit integration-test parameter combinations and should not be used where parameter interactions matter. Put CI tags at the end of the PR title; see `CONTRIBUTING.md#blossom-ci` for full guidance. Databricks CI auto-runs only when the diff touches a `sql-plugin/src/main/…db/` shim dir or a path containing `databricks`; otherwise it does **not** run. Add `[databricks]` manually when a change could behave differently on Databricks without touching those paths — e.g. integration tests that depend on filesystem/path semantics (local vs DBFS/`abfss`, `file://` scheme, `os.walk`/`os.path`), or optimizer/plan-string assertions (alias names and plan rendering differ on DBR) — since the Linux pre-merge will not catch DBR-only failures
 - **Performance checklist** — report `Performance: Not required` as a high-severity finding unless the PR is documentation-only or test-only, or its description gives a verifiable reason the change cannot affect runtime performance. A bug-fix label, small diff, or rarely used path is not by itself an exemption. When uncertain, flag
 
@@ -91,10 +92,6 @@ spark-rapids/
 │   ├── src/main/scala/            # Main Scala sources
 │   │   └── com/nvidia/spark/rapids/
 │   │       ├── GpuOverrides.scala       # GPU operator registry & fallback rules
-│   │       ├── RapidsConf.scala         # Configuration registry, enums, and accessors
-│   │       ├── RapidsConfEntries.scala  # General, test, and debug configuration entries
-│   │       ├── RapidsConfResourceEntries.scala # Resource and memory configuration entries
-│   │       ├── RapidsConfSqlEntries.scala # SQL and file-format configuration entries
 │   │       ├── Arm.scala                # Resource management (withResource/closeOnExcept)
 │   │       ├── RmmRapidsRetryIterator.scala  # OOM retry framework
 │   │       ├── SpillableColumnarBatch.scala  # Spillable GPU batch wrapper
@@ -102,7 +99,12 @@ spark-rapids/
 │   │       └── spill/SpillFramework.scala    # Spill-to-host/disk framework
 │   └── src/main/spark{VERSION}/   # Spark version-specific shims
 │       └── scala/                 #   e.g., spark330/, spark341/, spark400/
-├── sql-plugin-api/                # Plugin API definitions
+├── sql-plugin-api/                # Plugin API definitions and root-safe helpers
+│   └── src/main/scala/com/nvidia/spark/rapids/
+│       ├── RapidsConf.scala         # Configuration registry, enums, and accessors
+│       ├── RapidsConfEntries.scala  # General, test, and debug configuration entries
+│       ├── RapidsConfResourceEntries.scala # Resource and memory configuration entries
+│       └── RapidsConfSqlEntries.scala # SQL and file-format configuration entries
 ├── shuffle-plugin/                # GPU shuffle optimization
 ├── tests/                         # Scala unit tests
 │   ├── src/test/scala/            #   Main test sources
@@ -131,8 +133,10 @@ new declarations according to category:
 - Add test, debug, and remaining general entries to `RapidsConfEntries.scala`.
 
 Keep the configuration registry and enumerations owned by `RapidsConf` in `RapidsConf.scala`
-to preserve their initialization order. Define independent enumerations and sealed value types
-in a module shared by their consumers, such as `sql-plugin-api` when the type is root-safe. See
+to preserve their initialization order. These files are in the root-safe `sql-plugin-api`
+module, so configuration declarations can use only types available there. Define independent
+enumerations and sealed value types in a module shared by their consumers, such as
+`sql-plugin-api` when the type is root-safe. See
 [`Adding Configuration Properties`](docs/dev/README.md#adding-configuration-properties) for
 the complete contributor guidance.
 

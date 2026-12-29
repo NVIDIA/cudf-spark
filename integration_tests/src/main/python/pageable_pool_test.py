@@ -15,15 +15,15 @@
 import pytest
 
 from asserts import assert_gpu_and_cpu_are_equal_collect
-from spark_session import with_cpu_session
+from spark_session import _get_plugin_conf, with_cpu_session
 
 
 def test_pageable_pool_parquet_query(spark_tmp_path):
     # The pool is initialized at executor startup, so this test needs the setting
     # in the Spark application config (for example, PYSP_TEST_spark_rapids_memory_pageablePool_size=64m).
     pool_size = with_cpu_session(
-        lambda spark: spark.sparkContext.getConf().get(
-            "spark.rapids.memory.pageablePool.size", "0"))
+        lambda spark: _get_plugin_conf(spark.sparkContext.getConf(),
+            "spark.cudf.memory.pageablePool.size", "0"))
     if pool_size == "0":
         pytest.skip("requires a pageable pool configured at Spark application startup")
 
