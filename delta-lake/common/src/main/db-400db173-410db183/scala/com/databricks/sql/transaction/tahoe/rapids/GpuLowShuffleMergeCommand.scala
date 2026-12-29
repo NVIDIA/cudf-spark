@@ -1358,15 +1358,20 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
       (schema, attr) =>
         schema.add(StructField(attr.name, attr.dataType, nullable = true, attr.metadata))
     }
-    if (isDeleteWithDuplicateMatches) {
-      cdfTargetOutputCols = cdfTargetOutputCols :+ UnresolvedAttribute(targetRowIdCol)
+    // The row ID columns that every output of a target row carries after the target columns: the
+    // copied and deleted rows and, with NOT MATCHED BY SOURCE UPDATE, the updated rows.
+    val targetRowIdOutputCols: Seq[Expression] = if (isDeleteWithDuplicateMatches) {
       outputRowSchema = outputRowSchema.add(targetRowIdCol, LongType)
       if (context.cmd.notMatchedClauses.nonEmpty) {
-        cdfTargetOutputCols = cdfTargetOutputCols :+
-            Alias(Literal(null, LongType), sourceRowIdCol)()
         outputRowSchema = outputRowSchema.add(sourceRowIdCol, LongType)
+        Seq(UnresolvedAttribute(targetRowIdCol), Alias(Literal(null, LongType), sourceRowIdCol)())
+      } else {
+        Seq(UnresolvedAttribute(targetRowIdCol))
       }
+    } else {
+      Nil
     }
+    cdfTargetOutputCols = cdfTargetOutputCols ++ targetRowIdOutputCols
     val rowDroppedColumnIndex = cdfTargetOutputCols.size
     outputRowSchema = outputRowSchema
         .add(ROW_DROPPED_COL, BooleanType)
@@ -1399,8 +1404,10 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
     def updateOutput(
         updateExprs: Seq[Expression],
         incrMetricExpr: Expression): Seq[Seq[Expression]] = {
-      val mainDataOutput = updateExprs :+ FalseLiteral :+ incrMetricExpr :+
-          CDC_TYPE_NOT_CDC_LITERAL
+      // The updated row keeps its row IDs, so that its pre and post images line up with the other
+      // outputs' columns.
+      val mainDataOutput = (updateExprs ++ targetRowIdOutputCols) :+ FalseLiteral :+
+          incrMetricExpr :+ CDC_TYPE_NOT_CDC_LITERAL
       val preImageOutput = cdfTargetOutputCols :+ FalseLiteral :+ TrueLiteral :+
           Literal(CDC_TYPE_UPDATE_PREIMAGE)
       val postImageOutput = mainDataOutput.dropRight(2) :+ TrueLiteral :+
@@ -1506,10 +1513,13 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
       rowDroppedColumnIndex)
 
     if (isDeleteWithDuplicateMatches) {
+      // One delete change row per target row, while a NOT MATCHED BY SOURCE UPDATE writes the row
+      // and its pre and post images; with an insert clause the source row ID keeps duplicate
+      // inserted rows apart.
       val columnsToDedupeBy = if (context.cmd.notMatchedClauses.nonEmpty) {
         Seq(targetRowIdCol, sourceRowIdCol, CDC_TYPE_COLUMN_NAME)
       } else {
-        Seq(targetRowIdCol)
+        Seq(targetRowIdCol, CDC_TYPE_COLUMN_NAME)
       }
       outputDF = outputDF.dropDuplicates(columnsToDedupeBy)
     }

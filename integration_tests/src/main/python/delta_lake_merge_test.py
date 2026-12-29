@@ -959,6 +959,18 @@ _dup_match_sql_target_condition = (
 _dup_match_sql_conditional_delete = (
     "MERGE INTO {dest_table} t USING {src_table} s ON t.k = s.k "
     "WHEN MATCHED AND s.apply THEN DELETE")
+# Duplicate matches of an unconditional DELETE are allowed. With CDF the GPU MERGE removes their
+# duplicate change rows by target row ID, which must keep the pre and post images of the
+# NOT MATCHED BY SOURCE UPDATE.
+_dup_match_sql_delete_not_matched_by_source = (
+    "MERGE INTO {dest_table} t USING {src_table} s ON t.k = s.k "
+    "WHEN MATCHED THEN DELETE "
+    "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET t.cur = false")
+_dup_match_sql_delete_insert_not_matched_by_source = (
+    "MERGE INTO {dest_table} t USING {src_table} s ON t.k = s.k "
+    "WHEN MATCHED THEN DELETE "
+    "WHEN NOT MATCHED THEN INSERT (k, v, cur) VALUES (s.k, s.v, true) "
+    "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET t.cur = false")
 
 _dup_match_accepted_cases = [
     pytest.param([(1, "x", True), (1, "y", False), (4, "d", True)], _dup_match_sql_full,
@@ -973,6 +985,12 @@ _dup_match_accepted_cases = [
                  id="conditional_delete_one_effective"),
     pytest.param([(1, "x", False), (1, "y", True), (1, "z", False), (2, "q", False)],
                  _dup_match_sql_full, id="three_matches_one_effective"),
+    pytest.param([(1, "x", True), (1, "y", False), (4, "d", True)],
+                 _dup_match_sql_delete_not_matched_by_source,
+                 id="unconditional_delete_with_not_matched_by_source_update"),
+    pytest.param([(1, "x", True), (1, "y", False), (4, "d", True), (4, "e", True)],
+                 _dup_match_sql_delete_insert_not_matched_by_source,
+                 id="unconditional_delete_insert_with_not_matched_by_source_update"),
 ]
 _dup_match_rejected_cases = [
     pytest.param([(1, "x", True), (1, "y", True), (4, "d", True)], _dup_match_sql_full,
