@@ -91,6 +91,9 @@ private[rapids] object GpuScalarCache extends Logging {
   private val pending = new AtomicInteger()
   private val reaper: ExecutorService =
     TrampolineUtil.newDaemonSingleThreadExecutor("GpuScalarCache")
+  private val defaultDrainTimeoutMs = 30000L
+  private var drainTimeoutMs = defaultDrainTimeoutMs
+  private var pendingDrain: CountDownLatch = _
   private var caches = List.empty[Lru]
   private var selectDevice: Int => Unit = defaultSelect
   private var maxOwners = 64
@@ -99,11 +102,16 @@ private[rapids] object GpuScalarCache extends Logging {
   def initialize(
       maxEntries: Int,
       select: Int => Unit = defaultSelect,
-      owners: Int = 64): Unit = synchronized {
-    if (capacity > 0 || caches.nonEmpty || pending.get() > 0) shutdown()
+      owners: Int = 64,
+      timeoutMs: Long = -1L): Unit = synchronized {
+    val nextTimeoutMs = if (timeoutMs < 0) defaultDrainTimeoutMs else timeoutMs
+    if (capacity > 0 || caches.nonEmpty || pending.get() > 0 || pendingDrain != null) {
+      shutdown(timeoutMs = if (timeoutMs < 0) drainTimeoutMs else timeoutMs)
+    }
     generation += 1
     selectDevice = select
     maxOwners = owners
+    drainTimeoutMs = nextTimeoutMs
     capacity = maxEntries
   }
 
@@ -120,29 +128,51 @@ private[rapids] object GpuScalarCache extends Logging {
     }
   }
 
-  private def awaitReaper(): Unit = {
-    val done = new CountDownLatch(1)
-    reaper.execute(() => done.countDown())
-    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+  private def awaitReaper(timeoutMs: Long): Unit = {
+    val done = if (pendingDrain != null) pendingDrain else {
+      val latch = new CountDownLatch(1)
+      reaper.execute(() => latch.countDown())
+      pendingDrain = latch
+      latch
+    }
+    val waitMs = math.max(0L, timeoutMs)
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
     var interrupted = false
-    var finished = false
+    var finished = done.getCount == 0
     try {
       while (!finished && System.nanoTime() - deadline < 0) {
-        try finished = done.await(math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
-        catch { case _: InterruptedException => interrupted = true }
+        try {
+          finished = done.await(math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
+        } catch {
+          case _: InterruptedException =>
+            interrupted = true
+            finished = done.getCount == 0
+        }
       }
-      if (!finished) logWarning("Timed out waiting for GpuScalarCache reaper to drain")
+      if (!finished) finished = done.getCount == 0
+      if (finished) {
+        pendingDrain = null
+      } else {
+        drainTimeoutMs = waitMs
+        throw new IllegalStateException(
+          s"Timed out after ${waitMs}ms waiting for GpuScalarCache reaper to drain")
+      }
     } finally if (interrupted) Thread.currentThread().interrupt()
   }
 
-  def shutdown(select: Int => Unit = defaultSelect): Unit = synchronized {
+  def shutdown(
+      select: Int => Unit = defaultSelect,
+      timeoutMs: Long = drainTimeoutMs): Unit = synchronized {
     capacity = 0
     generation += 1
     val retained = caches
     caches = Nil
     release(retained, select)
     // Registration enqueues under this monitor. Await the FIFO tail even if interrupted.
-    if (pending.get() > 0) awaitReaper()
+    if (pending.get() > 0 || pendingDrain != null) awaitReaper(timeoutMs)
+    selectDevice = defaultSelect
+    maxOwners = 64
+    drainTimeoutMs = defaultDrainTimeoutMs
   }
 
   private def register(): Lru = synchronized {
@@ -150,6 +180,7 @@ private[rapids] object GpuScalarCache extends Logging {
     val (dead, live) = caches.partition(_.isDead)
     if (dead.nonEmpty) {
       val select = selectDevice
+      pendingDrain = null
       pending.addAndGet(dead.size)
       reaper.execute(() => {
         try release(dead, select) finally {

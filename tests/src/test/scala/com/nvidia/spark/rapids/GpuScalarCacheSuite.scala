@@ -123,14 +123,15 @@ class GpuScalarCacheSuite extends AnyFunSuite {
     }
   }
 
-  private def pauseNextReap(): (CountDownLatch, CountDownLatch) = {
+  private def pauseNextReap(
+      timeoutMs: Long = 30000L): (CountDownLatch, CountDownLatch) = {
     val paused, resume = new CountDownLatch(1)
     GpuScalarCache.shutdown()
     GpuScalarCache.initialize(1, id => {
       paused.countDown()
       assert(resume.await(30, TimeUnit.SECONDS))
       if (Cuda.getDevice != id) Cuda.setDevice(id)
-    }, owners = 2)
+    }, owners = 2, timeoutMs = timeoutMs)
     (paused, resume)
   }
 
@@ -203,7 +204,7 @@ class GpuScalarCacheSuite extends AnyFunSuite {
 
   cacheTest(1, "shutdown waits for detached scalars while registration proceeds") {
     val (paused, resume) = pauseNextReap()
-    val stopping = new CountDownLatch(1)
+    val stopping, shutdownReturned = new CountDownLatch(1)
     var dead: Scalar = null
     withWorker(get(7))(t => dead = t.get(30, TimeUnit.SECONDS))
     assert(get(7) ne dead)
@@ -214,15 +215,44 @@ class GpuScalarCacheSuite extends AnyFunSuite {
         if (Cuda.getDevice != id) Cuda.setDevice(id)
         stopping.countDown()
       }
-      assert(Thread.interrupted())
+      val interrupted = Thread.interrupted()
+      val closedBeforeReturn = dead.getScalarHandle == 0
+      shutdownReturned.countDown()
+      assert(interrupted && closedBeforeReturn)
     } { task =>
       try {
         assert(stopping.await(30, TimeUnit.SECONDS) && dead.getScalarHandle != 0)
-        intercept[java.util.concurrent.TimeoutException](task.get(200, TimeUnit.MILLISECONDS))
+        assert(!shutdownReturned.await(200, TimeUnit.MILLISECONDS))
       } finally resume.countDown()
+      assert(shutdownReturned.await(30, TimeUnit.SECONDS))
       task.get(30, TimeUnit.SECONDS)
-      assert(dead.getScalarHandle == 0)
     }
+  }
+
+  test("timed-out reaper drain aborts RMM teardown and blocks reinitialization until drained") {
+    val conf = new SparkConf().set(RapidsConf.SCALAR_CACHE_MAX_ENTRIES.key, "1")
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      val (paused, resume) = pauseNextReap(timeoutMs = 50)
+      var dead: Scalar = null
+      withWorker(get(7))(t => dead = t.get(30, TimeUnit.SECONDS))
+      assert(get(7) ne dead)
+      assert(paused.await(30, TimeUnit.SECONDS))
+      try {
+        val err = intercept[IllegalStateException](GpuDeviceManager.shutdown())
+        assert(err.getMessage.contains("Timed out"))
+        assert(Rmm.isInitialized && dead.getScalarHandle != 0)
+        intercept[IllegalStateException](GpuScalarCache.initialize(1))
+        intercept[IllegalStateException](GpuDeviceManager.initializeMemory(None))
+        assert(get(1).getScalarHandle == 0)
+      } finally {
+        resume.countDown()
+        drainWorker()
+      }
+      assert(dead.getScalarHandle == 0 && Rmm.isInitialized)
+      GpuScalarCache.initialize(1)
+      assert(get(1) eq get(1))
+    }
+    assert(!Rmm.isInitialized)
   }
 
   cacheTest(1, "concurrent misses and same-stream eviction after an async read") {
