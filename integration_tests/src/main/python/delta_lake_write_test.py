@@ -466,7 +466,7 @@ def test_delta_write_explicit_stats_columns_physical_name_collision(spark_tmp_pa
     with_cpu_session(check, conf=conf)
 
 
-@allow_non_gpu("AppendDataExecV1", "CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -532,8 +532,39 @@ def test_delta_dml_explicit_stats_columns(spark_tmp_path, dml_op):
         else:
             spark.sql(f"OPTIMIZE delta.`{path}`").collect()
 
+    if dml_op == "update":
+        expected_command = "GpuUpdateCommand"
+    elif dml_op == "delete":
+        expected_command = "GpuDeleteCommand"
+    elif dml_op == "merge":
+        if is_supported_oss_delta_lake_43():
+            expected_command = "GpuMergeIntoCommand43x"
+        elif is_oss_delta_lake_42():
+            expected_command = "GpuMergeIntoCommand42x"
+        else:
+            expected_command = "GpuMergeIntoCommand"
+    else:
+        expected_command = "GpuOptimizeTableCommandEdge" \
+            if is_databricks173_or_later() else "GpuOptimizeTableCommand"
+
+    def check_dml_plan(callback, plans):
+        assert len(plans) > 0, f"No execution plans captured for {dml_op}"
+        assert any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans), \
+            f"{dml_op} did not execute GpuRapidsDeltaWriteExec"
+        assert not any(callback.didFallBack(plan, "RapidsDeltaWriteExec") for plan in plans), \
+            f"{dml_op} fell back to CPU RapidsDeltaWriteExec"
+        if dml_op == "optimize":
+            assert not any(
+                callback.contains(plan, "GpuDataWritingCommandExec") or
+                callback.didFallBack(plan, "DataWritingCommandExec")
+                for plan in plans), \
+                "OPTIMIZE used native DataWritingCommandExec instead of GPU transaction writer"
+
     assert_gpu_and_cpu_writes_are_equal_collect(
-        run_dml, read_delta_path, data_path, conf=conf)
+        run_dml, read_delta_path, data_path, conf=conf,
+        expected_command=expected_command,
+        required_gpu_classes=["GpuRapidsDeltaWriteExec"],
+        plan_assertion=check_dml_plan)
 
     def check(spark):
         def summarize_latest_adds(path):
