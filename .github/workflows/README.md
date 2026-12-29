@@ -38,3 +38,96 @@ applies, the GPU run does not request a Databricks batch.
 archives on relevant pushes to `main` and release branches. Release warm-ups
 publish from `main` so copied GPU CI branches can restore them. A daily check on
 `main` also picks up upstream SNAPSHOTs. Databricks builds and tests use the workspace cache.
+
+## Pre-merge issue Roadmap check
+
+[Pre-merge issue Roadmap check](issue-roadmap-check.yml) verifies that every eligible
+closing issue linked to an open pull request in `NVIDIA/cudf-spark` has a `Roadmap`
+field set. Because release `CHANGELOG` generation relies on the `Roadmap` field of closed
+issues, this workflow provides an early pre-merge reminder so missing Roadmaps or invalid
+links can be fixed before a PR merges. For action inputs and technical details, see
+[NVIDIA/spark-rapids-common/issue-roadmap-check](https://github.com/NVIDIA/spark-rapids-common/tree/main/issue-roadmap-check).
+
+- **Advisory (non-blocking):** This check does not block merging PRs.
+- **Read-only on issues:** It never sets or modifies an issue's `Roadmap`;
+  it only maintains one sticky PR comment and the `needs-issue-roadmap` PR label.
+- **Silent when passing:** If all linked issues are valid and have a `Roadmap` (or the PR
+  links no eligible closing issues), no comment is posted and no label is added.
+
+### When it runs
+
+- **Automatic triggers:** Runs on `pull_request_target` for `opened`, `edited`, `reopened`,
+  and `ready_for_review` in `NVIDIA/cudf-spark`. PRs with `[bot]` in the title are skipped.
+  `synchronize` (pushing new commits) is intentionally omitted because code pushes do not
+  change linked issues or Roadmaps.
+- **Manual trigger:** Maintainers with repository write access can run the workflow via
+  **Actions -> Pre-merge issue Roadmap check -> Run workflow** (`workflow_dispatch`) from
+  `main` by providing `pr_number`.
+
+### What it checks
+
+The workflow checks **same-repository** closing issues in `NVIDIA/cudf-spark` only
+(cross-repository issues, including transferred issues, are skipped):
+
+- **Default branch (`main`):** Uses GitHub's native linked closing issues (from closing
+  keywords such as `Fixes #123`, `Closes #123`, `Resolves #123`, or the PR's
+  **Development** sidebar).
+- **Non-default base branches (e.g., `release/*`, `gh-pages`):** Combines native links
+  with same-repository closing keywords parsed from the PR description (ignoring fenced
+  code blocks, inline code, HTML comments, and blockquotes; more than 20 distinct
+  same-repository references in the PR body fails the check).
+
+| Condition | Check status | Sticky comment | `needs-issue-roadmap` label |
+| --- | --- | --- | --- |
+| Valid linked issue has no `Roadmap` set (including `? - Needs Triage` or `COMPLETED` backports) | 🔴 Failed (`missing`) | Created or updated with issue table (`Not set`) and optional `Current target branch version` reference | Added |
+| Linked issue is closed as `duplicate` or `not planned`, or has label `wontfix`, `invalid`, `duplicate`, or `question` | 🔴 Failed (`invalid_issue`) | Created or updated with `Invalid link (...)` reason and remediation guidance | Not added (removed if present, unless another valid issue is also missing a Roadmap) |
+| All valid linked issues have a `Roadmap`, or the PR has no eligible closing issues | 🟢 Passed (`passed` / `no_issues`) | Silent if none existed; otherwise updated to 🟢 | Removed if present |
+
+### How to resolve a failed check
+
+#### Missing Roadmap (`Not set`)
+
+1. Open the linked issue and set its **`Roadmap`** field (the **`Current target branch
+   version`** column shows the target branch's `YY.MM` version as a reference).
+2. Click the **Pre-merge issue Roadmap check** link in the sticky comment and click
+   **Re-run all jobs** (or **Re-run failed jobs**).
+3. Once the workflow completes, refresh the PR page if the sticky comment does not
+   update automatically.
+
+> **Note:** Setting the `Roadmap` field and rerunning the workflow (**Re-run** or
+> `workflow_dispatch`) require maintainer access. Contributors without access should ask
+> a maintainer to update the `Roadmap` and rerun the workflow.
+
+#### Invalid link (`Invalid link (...)`)
+
+- Edit the PR description to link the canonical issue or remove the closing keyword;
+  saving the PR description automatically re-triggers the workflow. If the issue was linked
+  via the PR's **Development** sidebar, update or remove the link there and rerun the
+  workflow manually.
+- Alternatively, re-triage the issue (for example, remove `wontfix`, `invalid`,
+  `duplicate`, or `question`, or reopen the issue if closed in error) and rerun the
+  workflow.
+
+### FAQ
+
+- **What happens if a PR is not linked to an existing issue?**
+  The check passes silently (`no_issues`). No comment is posted and no
+  `needs-issue-roadmap` label is added. If the PR previously had a reminder comment or
+  label (for example, after removing a closing keyword), the comment updates to 🟢 and
+  the label is removed.
+- **Does a failing check block merging my PR?**
+  No. The check is advisory and non-blocking. Maintainers can filter open PRs with the
+  `needs-issue-roadmap` label to follow up on missing Roadmaps.
+- **Why did the check disappear from the PR's Checks list after I pushed a new commit?**
+  Because the workflow intentionally omits `synchronize`. The sticky comment and
+  `needs-issue-roadmap` label remain the persistent status indicators, and the sticky
+  comment links directly to the workflow run for rerunning.
+- **Does the workflow require `Roadmap` to match `Current target branch version`?**
+  No. It only verifies that `Roadmap` is non-empty. `Current target branch version`
+  (parsed from the target branch's `pom.xml`, or `docs/download.md` on `gh-pages`) is
+  shown only as a reference, since an issue may be backported across multiple branches.
+- **I updated linked issues in the PR's "Development" sidebar and the check did not rerun. What should I do?**
+  GitHub does not emit a `pull_request_target` event for **Development** sidebar edits.
+  Click **Re-run** on the workflow, or trigger **Pre-merge issue Roadmap check** manually
+  via `workflow_dispatch` from `main` with `pr_number` (this also works after GitHub's
+  30-day rerun window).
