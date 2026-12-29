@@ -131,7 +131,6 @@ def test_delta_write_statistics_quoted_column_names(spark_tmp_path):
 
 
 @allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
-@allow_non_gpu_conditional(is_databricks173_or_later(), "AppendDataExecV1")
 @delta_lake
 @ignore_order(local=True)
 @pytest.mark.skipif(
@@ -171,8 +170,18 @@ def test_delta_write_explicit_stats_columns(
             "'high', id + 3000L, 'ignored', id + 4000L, 'flag', id % 2 = 0) AS nested "
             "FROM range(60)").collect()
 
+    def check_plan(callback, plans):
+        assert len(plans) > 0, "No execution plans captured for explicit stats write"
+        assert any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans), \
+            "Explicit stats write did not execute GpuRapidsDeltaWriteExec"
+        assert not any(callback.didFallBack(plan, "RapidsDeltaWriteExec") for plan in plans), \
+            "Explicit stats write fell back to CPU RapidsDeltaWriteExec"
+
     assert_gpu_and_cpu_writes_are_equal_collect(
-        write, read_delta_path, data_path, conf=conf)
+        write, read_delta_path, data_path, conf=conf,
+        expected_command="GpuAppendDataExecV1",
+        required_gpu_classes=["GpuRapidsDeltaWriteExec"],
+        plan_assertion=check_plan)
 
     def check(spark):
         def normalize_values(values, schema):
@@ -273,8 +282,17 @@ def test_delta_write_missing_struct_stats_column(spark_tmp_path, stats_property,
         (spark.range(5).selectExpr("id + 100L AS first", "id AS a").coalesce(1)
          .write.format("delta").mode("append").save(path))
 
+    def check_missing_struct_plan(callback, plans):
+        assert len(plans) > 0, "No execution plans captured for missing struct stats write"
+        assert any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans), \
+            "Missing struct stats write did not execute GpuRapidsDeltaWriteExec"
+        assert not any(callback.didFallBack(plan, "RapidsDeltaWriteExec") for plan in plans), \
+            "Missing struct stats write fell back to CPU RapidsDeltaWriteExec"
+
     assert_gpu_and_cpu_writes_are_equal_collect(
-        write, read_delta_path, data_path, conf=conf)
+        write, read_delta_path, data_path, conf=conf,
+        required_gpu_classes=["GpuRapidsDeltaWriteExec"],
+        plan_assertion=check_missing_struct_plan)
 
     def check(spark):
         assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path)
