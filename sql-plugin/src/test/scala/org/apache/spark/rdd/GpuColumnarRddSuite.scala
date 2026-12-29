@@ -25,6 +25,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, NamedExpression,
   SortOrder}
 import org.apache.spark.sql.execution.{SparkPlan, SubqueryExec}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuGreaterThan, GpuScalarSubquery, GpuWriteJobStatsTracker}
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.util.SerializableConfiguration
@@ -42,6 +43,8 @@ class GpuColumnarRddSuite extends AnyFunSuite {
         override protected def replaceObject(obj: AnyRef): AnyRef = obj match {
           case plan: SparkPlan if !allowed.exists(_.exists(_ eq plan)) =>
             fail(s"Task closure captured ${plan.nodeName}")
+          case _: SQLConf =>
+            fail("Task closure captured SQLConf")
           case other => other
         }
       }
