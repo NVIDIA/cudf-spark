@@ -20,8 +20,4 @@ object GpuSparkSQLProperties {
   // Controls whether reading/writing timestamps without timezones is allowed
   val HANDLE_TIMESTAMP_WITHOUT_TIMEZONE = "spark.sql.iceberg.handle-timestamp-without-timezone"
   val HANDLE_TIMESTAMP_WITHOUT_TIMEZONE_DEFAULT = false
-
-  // Iceberg versions before 1.11 do not expose this session key in SparkSQLProperties.
-  val READ_ADAPTIVE_SPLIT_SIZE_ENABLED = "spark.sql.iceberg.read.adaptive-split-size.enabled"
-  val READ_ADAPTIVE_SPLIT_SIZE_ENABLED_DEFAULT = true
 }

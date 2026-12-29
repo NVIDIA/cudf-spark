@@ -82,6 +82,19 @@ class RapidsConfSuite extends AnyFunSuite {
     assertResult(ConfVersionInfo.UNKNOWN_VERSION)(entry.versionInfo.sinceVersion)
   }
 
+  test("Iceberg adaptive split sizing accepts both plugin session keys") {
+    val entry = RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED
+    assertResult("spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled")(entry.key)
+    assertResult("spark.rapids.sql.format.iceberg.read.adaptiveSplitSize.enabled")(entry.legacyKey)
+
+    val conf = new SQLConf()
+    assert(new RapidsConf(conf).isIcebergAdaptiveSplitSizeEnabled)
+    conf.setConfString(entry.legacyKey, "false")
+    assert(!new RapidsConf(conf).isIcebergAdaptiveSplitSizeEnabled)
+    conf.setConfString(entry.key, "true")
+    assert(new RapidsConf(conf).isIcebergAdaptiveSplitSizeEnabled)
+  }
+
   test("native expressions opt-in config supports canonical and legacy keys") {
     assertResult("spark.cudf.sql.expression.native.enabled")(
       RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key)

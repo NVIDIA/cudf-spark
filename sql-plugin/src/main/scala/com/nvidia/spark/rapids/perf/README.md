@@ -94,9 +94,9 @@ When `spark.cudf.sql.history.scanSplit.enabled` is off or no usable history entr
 the planner falls back to [Spark's file scan sizing and packing](../../../../../../../../../docs/additional-functionality/iceberg-per-table-scan-options.md#adaptive-gpu-split-sizing)
 for eligible Parquet scans with adaptive sizing and no preferred locations. Otherwise it
 keeps Iceberg's original groups. The session setting
-`spark.sql.iceberg.read.adaptive-split-size.enabled` controls adaptive GPU grouping for all
-tables and defaults to `true`. Disabling it leaves history lookup and recording enabled
-when configured.
+`spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled` controls adaptive GPU grouping
+for all tables and defaults to `true`. Disabling it leaves history lookup and recording
+enabled when configured.
 
 Driver log lines, kept stable for tooling:
 

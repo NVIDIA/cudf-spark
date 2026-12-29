@@ -93,7 +93,8 @@ public final class TaskGroupPlanner {
       }
     }
 
-    if (GpuSparkScanAccess.usesAdaptiveSplitSize(scan)) {
+    if (gpuScan.rapidsConf().isIcebergAdaptiveSplitSizeEnabled()
+        && GpuSparkScanAccess.supportsAdaptiveSplitSize(scan)) {
       return adaptivePolicy();
     }
     return ICEBERG;

@@ -49,7 +49,7 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
   private val kb = 1024L
-  private val adaptiveSizing = "spark.sql.iceberg.read.adaptive-split-size.enabled"
+  private val adaptiveSizing = RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED.key
   private lazy val template = partitionsOf(scanOf(spark.table("local.db.t"))).head
 
   override protected def padColumn: String = "md5(cast(id as string))"
@@ -109,8 +109,10 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     }
   }
 
-  private def gpuScan(scan: Scan) =
-    new GpuSparkBatchQueryScan(scan, new RapidsConf(Map.empty[String, String]), false)
+  private def gpuScan(scan: Scan) = {
+    val conf = new RapidsConf(GpuSparkScanAccess.sparkSession(scan).sessionState.conf)
+    new GpuSparkBatchQueryScan(scan, conf, false)
+  }
 
   private def gpuPartitions(scan: GpuSparkBatchQueryScan): Array[InputPartition] =
     scan.toBatch.planInputPartitions().map(_.asInstanceOf[GpuSparkInputPartition].cpuPartition)
@@ -280,7 +282,6 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
   test("explicit split sizes and disabled adaptive sizing retain the original partitions") {
     def check(scan: Scan): Unit = {
-      assert(!GpuSparkScanAccess.usesAdaptiveSplitSize(scan))
       assert(groupsOf(gpuPartitions(gpuScan(scan))).map(_.sizeBytes()) ==
         groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
     }
@@ -314,10 +315,13 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
       session.conf.set("spark.sql.files.minPartitionNum", "1")
       session.conf.set("spark.sql.files.openCostInBytes", "4096")
     }
+    val icebergSizing = "spark.sql.iceberg.read.adaptive-split-size.enabled"
+    first.conf.set(icebergSizing, "false")
+    second.conf.set(icebergSizing, "true")
     val prop = "read.split.adaptive-size.enabled"
     spark.sql(s"ALTER TABLE local.db.t SET TBLPROPERTIES ('$prop'='false')")
     try {
-      checkGrouping(first, enabled = true) // Session default overrides the table property.
+      checkGrouping(first, enabled = true) // Plugin default is independent of Iceberg settings.
       first.conf.set(adaptiveSizing, "true")
       checkGrouping(first, enabled = true)
 

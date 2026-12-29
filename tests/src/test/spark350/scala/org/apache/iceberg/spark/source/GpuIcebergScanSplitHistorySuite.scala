@@ -93,19 +93,29 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
   test("a learned split overrides adaptive packing but respects an explicit split size") {
     // Keep nine files so a split bounded by two-way parallelism can fit multiple files.
     val sql = "SELECT id, p FROM local.db.t WHERE p < 3"
+    val adaptive = RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED.legacyKey
+    val previousAdaptive = spark.conf.getOption(adaptive)
     val conf = "spark.sql.files.maxPartitionBytes"
     val previous = spark.conf.getOption(conf)
     spark.conf.set(conf, "32768")
     try {
       assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
+      val nativeParts = onCpu(partitions(sql))
+      spark.conf.set(adaptive, "false")
+      assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
+      assert(partitions(sql) == nativeParts)
+      spark.conf.set(adaptive, "true")
       val adaptiveParts = partitions(sql)
-      assert(adaptiveParts > onCpu(partitions(sql)))
+      assert(adaptiveParts > nativeParts)
       val expected = onCpu(rows(sql))
       assert(rows(sql) == expected)
       // Keep the same Spark cap. Only a history hit can group these small files together.
       eventually(timeout(10.seconds), interval(100.millis)) {
         assert(partitions(sql) < adaptiveParts)
       }
+      val learnedParts = partitions(sql)
+      spark.conf.set(adaptive, "false")
+      assert(partitions(sql) == learnedParts)
       assert(rows(sql) == expected)
 
       // Read the same projection and filters with a smaller, explicit split.
@@ -115,6 +125,7 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
       assert(pinned > partitions(sql))
       assert(pinnedParts == pinned)
     } finally {
+      previousAdaptive.fold(spark.conf.unset(adaptive))(value => spark.conf.set(adaptive, value))
       previous.fold(spark.conf.unset(conf))(value => spark.conf.set(conf, value))
     }
   }
