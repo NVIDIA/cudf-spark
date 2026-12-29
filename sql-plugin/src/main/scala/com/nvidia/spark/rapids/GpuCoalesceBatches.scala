@@ -104,12 +104,12 @@ object ConcatAndConsumeAll {
     if (!batches.hasNext) {
       GpuColumnVector.emptyBatch(format.asJava)
     } else {
-      val batch = batches.next()
-      if (batches.hasNext) {
-        batch.close()
-        throw new IllegalStateException("Expected to only receive a single batch")
+      closeOnExcept(batches.next()) { batch =>
+        if (batches.hasNext) {
+          throw new IllegalStateException("Expected to only receive a single batch")
+        }
+        batch
       }
-      batch
     }
   }
 }
