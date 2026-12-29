@@ -44,30 +44,22 @@ finish() {
 trap finish EXIT
 # Run one test phase and verify that it produced fresh JUnit results.
 run_phase() {
-  local phase=$1 report_status=0
+  local phase=$1
   shift
   find "$target" -maxdepth 2 -type f -name 'TEST-pytest-*.xml' > "$before"
   active=$phase
   "$@"
   active=
-  python3 "$it" reports "$target" "$out" "$phase" "$before" || report_status=$?
-  if [[ $phase == targeted && $report_status == 42 ]]; then
-    needs_full_shard=true
-  else
-    return "$report_status"
-  fi
+  python3 "$it" reports "$target" "$out" "$phase" "$before"
 }
 
 unset TEST TESTS TEST_TAGS RUN_DIR
 launcher=./integration_tests/run_pyspark_from_build.sh
 if [[ -n ${TARGETS_JSON+x} ]]; then
   # Honor [reduced-it] on explicit targets while keeping RANDOM_SELECT disabled.
-  # On non-reduced runs, a runtime-specific skip falls back to this shard.
-  needs_full_shard=false
+  # Never fall back to the full shard when requested targets are collected and skipped.
   run_phase targeted env REDUCED_IT="${REDUCED_IT:-false}" RANDOM_SELECT='' TESTS="$files" TEST_TAGS='' "$launcher"
-  if [[ $needs_full_shard == false ]]; then exit 0; fi
-  unset TARGETS_JSON
-  files=$(python3 "$it" files "$IT_SHARD")
+  exit 0
 fi
 tags=''
 if [[ $SCALA_BINARY_VER == 2.13 ]]; then tags='not premerge_ci_1'; fi
