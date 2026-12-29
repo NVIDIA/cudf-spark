@@ -22,9 +22,12 @@ import java.util.Collections
 
 import scala.collection.JavaConverters._
 
-import com.nvidia.spark.rapids.GpuMetric
-import com.nvidia.spark.rapids.jni.fileio.RapidsFileIO
+import ai.rapids.cudf.HostMemoryBuffer
+import com.nvidia.spark.rapids.{GpuMetric, HostMemoryOutputStream}
+import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile, RapidsOutputFile, SeekableInputStream}
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 import org.apache.parquet.bytes.BytesUtils
 import org.apache.parquet.column.Encoding
 import org.apache.parquet.column.statistics.Statistics
@@ -35,6 +38,7 @@ import org.apache.parquet.schema.Type.Repetition
 import org.mockito.Mockito.{mock, when}
 import org.scalatest.funsuite.AnyFunSuite
 
+import org.apache.spark.sql.execution.QueryExecutionException
 import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StructField, StructType}
 
 class GpuParquetUtilsSuite extends AnyFunSuite {
@@ -50,12 +54,13 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
   }
 
   private def column(name: String, data: Long, dictionary: Long,
-      bytes: Long): ColumnChunkMetaData = {
+      bytes: Long, uncompressedBytes: Long = -1L): ColumnChunkMetaData = {
     val primitive = new PrimitiveType(Repetition.REQUIRED, PrimitiveTypeName.INT64, name)
     val encoding = if (dictionary > 0) Encoding.RLE_DICTIONARY else Encoding.PLAIN
+    val uncompressed = if (uncompressedBytes == -1L) bytes * 2 else uncompressedBytes
     ColumnChunkMetaData.get(ColumnPath.get(name), primitive, CompressionCodecName.UNCOMPRESSED,
       null, Collections.singleton(encoding), Statistics.createStats(primitive),
-      data, dictionary, 7L, bytes, bytes * 2)
+      data, dictionary, 7L, bytes, uncompressed)
   }
 
   private def block(columns: ColumnChunkMetaData*): BlockMetaData = {
@@ -161,6 +166,79 @@ class GpuParquetUtilsSuite extends AnyFunSuite {
       assert(clipped.head.getRowCount == 2L)
       assert(clipped.head.getTotalByteSize == 32L)
       assert(block.getColumns.asScala.toSeq == columns)
+    }
+  }
+
+  test("computeOutputSize and copyBlocksData reject negative sizes and buffer shortfall") {
+    val negCompressedCol = column(
+      "bad_comp", data = 104L, dictionary = 0L, bytes = -64L, uncompressedBytes = 128L)
+    val negUncompressedCol = column(
+      "bad_uncomp", data = 104L, dictionary = 0L, bytes = 64L, uncompressedBytes = -128L)
+    val okCol = column("ok", data = 4L, dictionary = 0L, bytes = 100L, uncompressedBytes = 200L)
+
+    val negCompressedBlock = new BlockMetaData()
+    negCompressedBlock.addColumn(okCol)
+    negCompressedBlock.addColumn(negCompressedCol)
+    intercept[IllegalArgumentException] {
+      ParquetPartitionReader.computeOutputSize(
+        negCompressedBlock, CpuCompressionConfig.disabled())
+    }
+
+    val negUncompressedBlock = new BlockMetaData()
+    negUncompressedBlock.addColumn(okCol)
+    negUncompressedBlock.addColumn(negUncompressedCol)
+    intercept[IllegalArgumentException] {
+      ParquetPartitionReader.computeOutputSize(
+        negUncompressedBlock, CpuCompressionConfig.disabled())
+    }
+
+    var vectoredCalls = 0
+    val trackingFileIO = new RapidsFileIO {
+      override def newInputFile(path: String): RapidsInputFile = new RapidsInputFile {
+        override def path(): String = "memory:///malformed.parquet"
+        override def getLength: Long = 256L
+        override def open(): SeekableInputStream = throw new UnsupportedOperationException
+        override def readVectored(
+            output: HostMemoryBuffer,
+            ranges: java.util.List[RapidsInputFile.CopyRange]): Unit = {
+          vectoredCalls += 1
+        }
+      }
+      override def newOutputFile(path: String): RapidsOutputFile =
+        throw new UnsupportedOperationException
+    }
+
+    class TestReader extends ParquetPartitionReaderBase {
+      override def fileIO: RapidsFileIO = trackingFileIO
+      override def conf: Configuration = new Configuration(false)
+      override def execMetrics: Map[String, GpuMetric] = Map.empty
+      override def isSchemaCaseSensitive: Boolean = true
+      override def compressCfg: CpuCompressionConfig = CpuCompressionConfig.disabled()
+
+      def copy(
+          out: HostMemoryOutputStream,
+          blocks: Seq[BlockMetaData]): Seq[BlockMetaData] = {
+        copyBlocksData(new Path("memory:///malformed.parquet"), out, blocks, out.getPos, Map.empty)
+      }
+    }
+    val reader = new TestReader
+
+    withResource(HostMemoryBuffer.allocate(64, false)) { hmb =>
+      val out = new HostMemoryOutputStream(hmb)
+      intercept[IllegalArgumentException] {
+        reader.copy(out, Seq(negCompressedBlock))
+      }
+      assert(vectoredCalls == 0)
+      assert(out.getPos == 0L)
+
+      // Positive column exceeding destination capacity must also fail before any I/O.
+      val bigBlock = new BlockMetaData()
+      bigBlock.addColumn(okCol)
+      intercept[QueryExecutionException] {
+        reader.copy(out, Seq(bigBlock))
+      }
+      assert(vectoredCalls == 0)
+      assert(out.getPos == 0L)
     }
   }
 }

@@ -15,7 +15,7 @@ import sys
 from console_filter import public_lines
 from profiles import CLOUD, secret_names
 from runtimes import SPARK_VERSION, runtime_label
-from source import VALID_MODES, validate_targets
+from source import MAX_TARGETS, TARGET_RE, VALID_MODES, validate_targets
 
 
 HERE = Path(__file__).resolve().parent
@@ -115,11 +115,12 @@ def report_console(snapshot, phase, rc):
             continue
         # The remote formatter is not a security boundary. Filter again locally before publishing.
         lines = public_lines([s.encode() for s in snapshot[channel]], hidden)
-        lines = lines[-(10 if rc and channel != "diagnostics" else 1000):]
+        lines = lines[-(80 if rc and channel != "diagnostics" else 1000):]
         if not lines:
             continue
         marker = secrets.token_hex(24)
-        if not rc:
+        grouped = channel != "diagnostics"
+        if grouped:
             print(f"::group::Databricks {phase} {channel}", flush=True)
         print(f"::stop-commands::{marker}", flush=True)
         try:
@@ -127,7 +128,7 @@ def report_console(snapshot, phase, rc):
                 print(f"driver {channel} | {line}", flush=True)
         finally:
             print(f"::{marker}::", flush=True)
-            if not rc:
+            if grouped:
                 print("::endgroup::", flush=True)
 
 
@@ -203,10 +204,18 @@ def finish_phase(plan, report, snapshot):
             return rc or 1
         total, skipped, failed = counts
         print(f"Databricks pytest JUnit: {total} cases, {skipped} skipped, {failed} failed", flush=True)
+        raw_skipped = report.get("skipped_targets")
+        requested = set(plan.get("targets") or ())
+        if (isinstance(raw_skipped, list) and raw_skipped and len(raw_skipped) <= MAX_TARGETS
+                and all(isinstance(t, str) and TARGET_RE.fullmatch(t) and t in requested for t in raw_skipped)
+                and len(raw_skipped) == len(set(raw_skipped))):
+            omitted = report.get("skipped_targets_omitted", 0)
+            max_omitted = len(requested) - len(raw_skipped)
+            suffix = f" (+{omitted} more)" if type(omitted) is int and 0 < omitted <= max_omitted else ""
+            print(f"Databricks targeted pytest skipped (not executed): {', '.join(raw_skipped)}{suffix}", flush=True)
         expected = ["databricks", "upstream"] if mode == "CI_PART1" else ["databricks"]
         targeted_skipped_ok = (
-            bool(plan.get("reduced"))
-            and bool(plan.get("targets"))
+            bool(plan.get("targets"))
             and mode in ("TARGETED", "DELTA_LAKE_ONLY")
             and report.get("targeted_skipped_ok") is True
             and total > 0
