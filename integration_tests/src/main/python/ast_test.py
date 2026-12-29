@@ -614,7 +614,7 @@ def test_jit_checked_widening_cast(src, dst):
     rows = [(127, 2), (-128, 2), (None, 1), (3, None)]
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         lambda spark: _jit_input(spark, f'a {src}, b {dst}', rows).selectExpr(
-            'a + b', 'b - a', 'a * b', f'CAST(a AS {dst})'),
+            'a + b', 'b - a', f'CAST(a AS {dst}) * b', 'a', '1'),
         exist_classes=r'GpuProject.*AST_JIT.*AST_JIT.*AST_JIT', conf=_jit_ansi_conf)
 
 
@@ -634,17 +634,22 @@ def test_jit_checked_first_row_across_outputs():
         _jit_ansi_conf, 'try_add')
 
 
-def test_jit_checked_earlier_regular_error():
-    rows = [(48000, 0), (2, 1)]
+@pytest.mark.parametrize('expr,b,settings,error', [
+    ('a DIV b', 0, {}, 'Division by zero'),
+    ('cast(b as decimal(2, 0))', 1000, {}, 'cannot be represented as Decimal'),
+    ('map(b, 1)', None, {'spark.sql.mapKeyDedupPolicy': 'LAST_WIN'}, 'Cannot use null as map key')])
+def test_jit_checked_earlier_regular_error(expr, b, settings, error):
+    rows = [(48000, b), (2, 1)]
     assert_gpu_and_cpu_error(
         lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr(
-            'a + b', 'a DIV b', 'a * a').collect(),
-        _jit_ansi_conf, 'Division by zero')
+            'a + b', expr, 'a * a').collect(),
+        {**_jit_ansi_conf, **settings}, error)
 
 
 @pytest.mark.parametrize('exprs,settings', [
     (['a DIV b', 'a * a'], {}),
     (['a * a', 'cast(s as int)'], {}),
+    (['a * a', 'cast(b as bigint)'], {}),
     (['a * a', 'b + 1'], {'spark.cudf.sql.projectAstJitMultiOutputEnabled': 'false'}),
     (['a * a', 'b + 1', '(b + 1) - a'], {'spark.sql.subexpressionElimination.enabled': 'true'}),
     (['b + a * a'], {})])

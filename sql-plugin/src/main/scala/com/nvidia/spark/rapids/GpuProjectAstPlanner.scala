@@ -140,24 +140,22 @@ private[rapids] object GpuProjectAstPlanner {
     case other => other
   }
 
-  // A cuDF program orders errors only among its own outputs. Keep the regular plan when
-  // another tier, program or regular expression can compete for the first error.
   private def unsafeCheckedJit(tiers: Seq[Seq[Expression]], conf: SQLConf): Boolean = {
     def checked(e: Expression): Boolean = e match {
       case op: GpuCheckedAstJit => op.checksOverflow
       case _ => false
     }
 
+    val jitTiers = tiers.map(_.flatMap(GpuAstJitExpression.extractTopLevel))
+    if (!jitTiers.exists(_.exists(_.child.exists(checked)))) return false
+
+    // Only one program can order errors across outputs. Even a regular expression with
+    // hasSideEffects = false can throw, for example an ANSI cast from INT to DECIMAL.
     val multi = RapidsConf.ENABLE_PROJECT_AST_JIT_MULTI_OUTPUT.get(conf)
-    val programs = tiers.flatMap { tier =>
-      val outputs = tier.flatMap(GpuAstJitExpression.extractTopLevel)
-        .filter(_.child.exists(checked))
-      GpuAstJitExpression.executionGroups(outputs, multi)
-    }
-    if (programs.isEmpty) return false
-    if (programs.size > 1 || tiers.exists(_.exists {
-      case e: GpuExpression => e.hasSideEffects && GpuAstJitExpression.extractTopLevel(e).isEmpty
-      case _ => false
+    val programs = jitTiers.flatMap(GpuAstJitExpression.executionGroups(_, multi))
+    if (programs.size > 1 || tiers.exists(_.exists { e =>
+      val child = stripAlias(e)
+      !isLeaf(child) && !child.isInstanceOf[GpuAstJitExpression]
     })) {
       return true
     }

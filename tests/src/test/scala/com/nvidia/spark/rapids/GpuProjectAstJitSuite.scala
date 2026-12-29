@@ -930,7 +930,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     assertResult(CudfEvaluationException.ARITHMETIC_OVERFLOW)(error.getErrorCode)
   }
 
-  test("only one JIT program may contain all throwing outputs") {
+  test("checked JIT requires one program and only references or literals alongside it") {
     val x = reference(0, IntegerType)
     val y = reference(1, IntegerType)
     val sum = GpuAdd(x, y, failOnError = true)()
@@ -942,6 +942,8 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
           .count(GpuAstJitExpression.extractTopLevel(_).isDefined)
       val conf = projectConf(tiered = tiered)
       assertResult(2)(count(conf))
+      assertResult(2)(count(conf, outputs ++ Seq(x, alias(GpuLiteral(7), "literal"))))
+      assertResult(0)(count(conf, outputs :+ alias(GpuBitwiseAnd(x, y), "regular")))
       val shared = alias(GpuAbs(sum, failOnError = true), "shared")
       assertResult(3)(count(conf, outputs :+ shared))
       assertResult(0)(count(conf, outputs.reverse :+ shared))
