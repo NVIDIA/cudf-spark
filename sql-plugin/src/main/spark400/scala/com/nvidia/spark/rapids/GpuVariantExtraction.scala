@@ -292,11 +292,11 @@ private[rapids] object GpuVariantExtraction {
       results: Array[R])(f: (R, Int) => Unit): Unit = {
     closeOnExcept(results) { _ =>
       results.indices.foreach { i =>
-        val result = results(i)
-        f(result, i)
-        // Cleared first, so that a failing close is not repeated.
-        results(i) = null.asInstanceOf[R]
-        result.close()
+        f(results(i), i)
+        // Cleared before it is closed, so that a failing close is not repeated.
+        withResource(results(i)) { _ =>
+          results(i) = null.asInstanceOf[R]
+        }
       }
     }
   }
@@ -316,18 +316,21 @@ private[rapids] object GpuVariantExtraction {
    * parts at paths of which none is a prefix of another are disjoint, so all of them together
    * need no more than that copy, which is also the most that a single path can need. A path that
    * is a prefix of another one in the call, or the other way round, copies bytes again, and is
-   * charged `valueBytes` for it.
+   * charged `valueBytes` for it. So is a path that differs from another one only in the leading
+   * zeros of an index, such as `$[0]` and `$[00]`.
    */
   private[rapids] def planCalls(
       paths: Seq[String],
       rows: Long,
       valueBytes: Long,
       maxExtraBytes: Long): Seq[Seq[String]] = {
+    val canonical = paths.map(path => path -> LeadingZeros.replaceAllIn(path, "[")).toMap
     val calls = mutable.ArrayBuffer.empty[Seq[String]]
     var call = Vector.empty[String]
     var extraBytes = 0L
     paths.foreach { path =>
-      val copiesAgain = call.exists(other => isPrefix(other, path) || isPrefix(path, other))
+      val canonicalPath = canonical(path)
+      val copiesAgain = call.exists(other => overlap(canonical(other), canonicalPath))
       val pathBytes = BytesPerRowAndPath * rows + (if (copiesAgain) valueBytes else 0L)
       if (call.isEmpty) {
         call = Vector(path)
@@ -345,6 +348,12 @@ private[rapids] object GpuVariantExtraction {
     }
     calls.toList
   }
+
+  // The zeros that do not change an array index, with the bracket before them.
+  private val LeadingZeros = """\[0+(?=[0-9])""".r
+
+  /** Whether two paths without leading zeros are the same or one is a prefix of the other. */
+  private def overlap(a: String, b: String): Boolean = a == b || isPrefix(a, b) || isPrefix(b, a)
 
   /** Whether the steps of `prefix` begin `path`; `$.a` begins `$.a.b` and `$.a[0]`, not `$.ab`. */
   private def isPrefix(prefix: String, path: String): Boolean =

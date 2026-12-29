@@ -166,7 +166,7 @@ class GpuMultiVariantGetRetrySuite extends RmmSparkRetrySuiteBase {
               val before = Rmm.getTotalBytesAllocated
               forceRetryOom(skip)
               val oom = try {
-                multi.columnarEval(batch).close()
+                withResource(multi.columnarEval(batch))(_ => ())
                 None
               } catch {
                 case e: GpuRetryOOM => Some(e)

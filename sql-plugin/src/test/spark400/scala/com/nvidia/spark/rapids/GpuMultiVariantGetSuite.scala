@@ -305,6 +305,22 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
+  test("array indexes with leading zeros read the same value") {
+    val input: Rows = Seq(Some(obj("d" -> arr(int8(1), obj("x" -> int8(2))))),
+      Some(obj("d" -> arr(int8(3)))), Some(obj()), None)
+    val fs = Seq("$.d[0]", "$.d[00]", "$.d[1].x", "$.d[001].x").map(Field(_, IntegerType))
+    val first = Seq(1, 3, null, null)
+    val second = Seq(2, null, null, null)
+    assert(fs.map(sparkValues(input, _)) == Seq(first, first, second, second))
+    withBatch(input) { batch =>
+      Seq(0L, Long.MaxValue).foreach { maxExtraBytes =>
+        val gets = fs.map(new RecordingGet(_))
+        assert(evaluate(gets, batch, maxExtraBytes) == Seq(first, first, second, second))
+        assert(gets.forall(_.cpuCalls == 0))
+      }
+    }
+  }
+
   test("the number of calls does not change results") {
     // No second path, a few paths, and every path in one call.
     Seq(0L, 3 * 14L * rows.length, Long.MaxValue).foreach { maxExtraBytes =>
@@ -350,7 +366,7 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
         allBytes -> Seq(Seq("$.a", "$.s", "$.a.b"))).foreach { case (maxExtraBytes, calls) =>
         withClue(s"maxExtraBytes=$maxExtraBytes") {
           val get = new RecordingMulti(fs.map(_.gpu(inputRef)), maxExtraBytes)
-          get.columnarEval(batch).close()
+          withResource(get.columnarEval(batch))(_ => ())
           assert(get.calls == calls)
         }
       }
@@ -386,7 +402,10 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(planCalls(Seq.empty, 100, 100, 0).isEmpty)
     assert(planCalls(disjoint, Int.MaxValue, Int.MaxValue, Long.MaxValue) == Seq(disjoint))
     // A path above or below another one of the call copies the value bytes again.
-    Seq(Seq("$.a", "$.a.b"), Seq("$.a[0]", "$.a"), Seq("$[0]", "$[0][1]")).foreach { nested =>
+    // Leading zeros do not change an index.
+    Seq(Seq("$.a", "$.a.b"), Seq("$.a[0]", "$.a"), Seq("$[0]", "$[0][1]"), Seq("$[0]", "$[00]"),
+        Seq("$[0].a", "$[000].a.b"), Seq("$[00][01].a", "$[0][1]"),
+        Seq("$.a[010][2]", "$.a[10]")).foreach { nested =>
       withClue(nested) {
         assert(planCalls(nested, 1, 1000, 1014) == Seq(nested))
         assert(planCalls(nested, 1, 1000, 1013) == nested.map(Seq(_)))
@@ -397,7 +416,9 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(planCalls(interleaved, 1, 1000, 1028) == Seq(interleaved))
     assert(planCalls(interleaved, 1, 1000, 1027) == Seq(Seq("$.a", "$.c"), Seq("$.a.b")))
     // A shared name prefix is not a path prefix.
-    Seq(Seq("$.a", "$.ab"), Seq("$.a.b", "$.a.c"), Seq("$[1]", "$[10]")).foreach { apart =>
+    Seq(Seq("$.a", "$.ab"), Seq("$.a.b", "$.a.c"), Seq("$[1]", "$[10]"), Seq("$[0]", "$[01]"),
+        Seq("$[00]", "$[10]"), Seq("$[10]", "$[100]"), Seq("$.a0[1]", "$.a[1]"),
+        Seq("$.a1", "$.a01")).foreach { apart =>
       withClue(apart)(assert(planCalls(apart, 1, 1000, 14) == Seq(apart)))
     }
   }
@@ -611,9 +632,9 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     GpuMetric.injectMetrics(Seq(expression), Map(
       GpuMetric.CPU_BRIDGE_PROCESSING_TIME -> processing,
       GpuMetric.CPU_BRIDGE_WAIT_TIME -> waiting))
-    withBatch(rows.take(1))(batch => expression.columnarEval(batch).close())
+    withBatch(rows.take(1))(batch => withResource(expression.columnarEval(batch))(_ => ()))
     assert(processing.value == 0 && waiting.value == 0)
-    withBatch(rows)(batch => expression.columnarEval(batch).close())
+    withBatch(rows)(batch => withResource(expression.columnarEval(batch))(_ => ()))
     assert(processing.value > 0 && waiting.value > 0)
   }
 

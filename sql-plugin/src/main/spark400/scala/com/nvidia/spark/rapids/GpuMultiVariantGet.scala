@@ -68,7 +68,7 @@ class VariantGetCombiner(
     // A field keeps everything that its own evaluation depends on, such as the time zone and the
     // string to timestamp setting. Only its input is replaced, by the shared one.
     val gets = ordinals.keysIterator.map(_.e.asInstanceOf[GpuVariantGet].copy(child = input)).toList
-    // Expressions are combined while the plan is bound, when this is the query's conf.
+    // The plan is being bound at this point, so SQLConf.get is the query's conf.
     GpuMultiVariantGet(exp.child, gets)(
       RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL.get(SQLConf.get))
   }
