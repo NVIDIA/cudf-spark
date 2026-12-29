@@ -23,7 +23,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, Literal}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuAdd, GpuMultiply, GpuSubtract}
+import org.apache.spark.sql.rapids.{GpuAdd, GpuAstJitArithmetic, GpuMultiply, GpuSubtract}
 import org.apache.spark.sql.rapids.catalyst.expressions.{
   GpuEquivalentExpressions, GpuExpressionEquals}
 import org.apache.spark.sql.types.DataType
@@ -140,7 +140,61 @@ private[rapids] object GpuProjectAstPlanner {
     case other => other
   }
 
+  // A cuDF program orders errors only among its own outputs. Keep the regular plan when
+  // another tier, program or regular expression can compete for the first error.
+  private def unsafeCheckedJit(tiers: Seq[Seq[Expression]], conf: SQLConf): Boolean = {
+    def checked(e: Expression): Boolean = e match {
+      case op: GpuCheckedAstJit => op.checksOverflow
+      case _ => false
+    }
+
+    val multi = RapidsConf.ENABLE_PROJECT_AST_JIT_MULTI_OUTPUT.get(conf)
+    val programs = tiers.flatMap { tier =>
+      val outputs = tier.flatMap(GpuAstJitExpression.extractTopLevel)
+        .filter(_.child.exists(checked))
+      GpuAstJitExpression.executionGroups(outputs, multi)
+    }
+    if (programs.isEmpty) return false
+    if (programs.size > 1 || tiers.exists(_.exists {
+      case e: GpuExpression => e.hasSideEffects && GpuAstJitExpression.extractTopLevel(e).isEmpty
+      case _ => false
+    })) {
+      return true
+    }
+
+    val roots = programs.head.map(_.child)
+    // Catalyst skips the right operand when the left is null. JIT evaluates both.
+    if (roots.exists(_.exists {
+      case op: GpuAstJitArithmetic => op.left.nullable && op.right.exists(checked)
+      case _ => false
+    })) {
+      return true
+    }
+
+    // Spark can evaluate a shared expression before an earlier output.
+    conf.subexpressionEliminationEnabled && {
+      val common = new GpuEquivalentExpressions
+      roots.foreach(common.addExprTree(_))
+      common.getCommonSubexpressions.exists { expr =>
+        expr.exists(checked) && !expr.semanticEquals(roots.head)
+      }
+    }
+  }
+
   def wrapOutputs(
+      expressions: Seq[Expression],
+      conf: SQLConf,
+      enableAst: Boolean,
+      enableAstJit: Boolean): Seq[Expression] = {
+    val wrapped = wrapTier(expressions, conf, enableAst, enableAstJit)
+    if (enableAstJit && unsafeCheckedJit(Seq(wrapped), conf)) {
+      wrapTier(expressions, conf, enableAst, enableAstJit = false)
+    } else {
+      wrapped
+    }
+  }
+
+  private def wrapTier(
       expressions: Seq[Expression],
       conf: SQLConf,
       enableAst: Boolean,
@@ -166,9 +220,11 @@ private[rapids] object GpuProjectAstPlanner {
       conf: SQLConf,
       enableAst: Boolean,
       enableAstJit: Boolean): Seq[Expression] = {
-    val wrapped = wrapOutputs(expressions, conf, enableAst, enableAstJit)
-    if (!RapidsConf.ENABLE_TIERED_PROJECT.get(conf) ||
-        !wrapped.exists(GpuProjectAstExpressionBase.extractTopLevel(_).isDefined)) {
+    if (!RapidsConf.ENABLE_TIERED_PROJECT.get(conf)) {
+      return wrapOutputs(expressions, conf, enableAst, enableAstJit)
+    }
+    val wrapped = wrapTier(expressions, conf, enableAst, enableAstJit)
+    if (!wrapped.exists(GpuProjectAstExpressionBase.extractTopLevel(_).isDefined)) {
       wrapped
     } else {
       val finalWrappers = finalOutputWrappers(
@@ -211,11 +267,15 @@ private[rapids] object GpuProjectAstPlanner {
     } else {
       unwrapped
     }
-    if (!enableAst && !enableAstJit) {
-      return GpuEquivalentExpressions.getExprTiers(combined)
+    def plan(jit: Boolean): Seq[Seq[Expression]] = {
+      if (!enableAst && !jit) {
+        GpuEquivalentExpressions.getExprTiers(combined)
+      } else {
+        new Planner(combined, enableAst, jit).build().map(wrapTier(_, conf, enableAst, jit))
+      }
     }
-    new Planner(combined, enableAst, enableAstJit).build()
-        .map(wrapOutputs(_, conf, enableAst, enableAstJit))
+    val tiers = plan(enableAstJit)
+    if (enableAstJit && unsafeCheckedJit(tiers, conf)) plan(jit = false) else tiers
   }
 
   private final class Planner(

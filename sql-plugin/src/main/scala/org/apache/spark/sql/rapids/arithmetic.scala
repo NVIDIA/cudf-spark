@@ -198,7 +198,7 @@ object GpuAnsi {
 }
 
 case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUnaryExpression
-    with ExpectsInputTypes with NullIntolerantShim {
+    with GpuCheckedAstJit with ExpectsInputTypes with NullIntolerantShim {
   override def inputTypes: Seq[AbstractDataType] = Seq(TypeCollection.NumericAndInterval)
 
   override def dataType: DataType = child.dataType
@@ -227,7 +227,7 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
     }
 
     dataType match {
-      // A mixed JIT group can replay on this path. 0 - (+0.0) would lose the sign.
+      // 0 - (+0.0) would lose the sign.
       case FloatType | DoubleType => input.getBase.unaryOp(UnaryOp.NEGATE)
       case dt: DecimalType =>
         val zeroLit = Decimal(0L, dt.precision, dt.scale)
@@ -261,8 +261,8 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
 
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     val input = child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns)
-    if (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) {
-      new ast.JitOperation(ast.JitOperator.NEG_OVERFLOW, input)
+    if (checksOverflow) {
+      checkedAst(ast.JitOperator.NEG_OVERFLOW, input)
     } else {
       // Use -0.0 so negating either sign of floating-point zero flips the sign.
       val literalZero = dataType match {
@@ -300,7 +300,7 @@ case class GpuUnaryPositive(child: Expression) extends GpuUnaryExpression
 }
 
 case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpression
-    with ExpectsInputTypes with NullIntolerantShim {
+    with GpuCheckedAstJit with ExpectsInputTypes with NullIntolerantShim {
   override def inputTypes: Seq[AbstractDataType] = Seq(TypeCollection.NumericAndInterval)
 
   override def dataType: DataType = child.dataType
@@ -316,8 +316,8 @@ case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpr
   override protected def astJitCompatible: Boolean = GpuAnsi.supportsArithmeticJit(dataType)
 
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
-    if (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) {
-      new ast.JitOperation(ast.JitOperator.ABS_OVERFLOW,
+    if (checksOverflow) {
+      checkedAst(ast.JitOperator.ABS_OVERFLOW,
         child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
     } else {
       super.convertToAst(numFirstTableColumns)
@@ -351,15 +351,15 @@ case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpr
   }
 }
 
-trait GpuAstJitArithmetic extends CudfBinaryArithmetic {
+trait GpuAstJitArithmetic extends CudfBinaryArithmetic with GpuCheckedAstJit {
   protected def checkedOperator: ast.JitOperator
 
   override protected def astJitCompatible: Boolean =
     GpuAnsi.supportsArithmeticJit(dataType) && left.dataType == right.dataType
 
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
-    if (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) {
-      new ast.JitOperation(checkedOperator,
+    if (checksOverflow) {
+      checkedAst(checkedOperator,
         left.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns),
         right.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
     } else {

@@ -66,10 +66,8 @@ class GpuProjectExecMeta(
     val gpuExprs = GpuNativeExpressionPlanner.wrapProjectList(
       childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList, conf)
     val gpuChild = childPlans.head.convertIfNeeded()
-    val enableJit = conf.isProjectAstJitEnabled &&
-      GpuCheckedProject.canUseJit(gpuExprs, Some(proj.projectList))
     val projectList = GpuProjectAstPlanner.wrapProjectOutputs(
-      gpuExprs, proj.conf, conf.isProjectAstEnabled, enableJit)
+      gpuExprs, proj.conf, conf.isProjectAstEnabled, conf.isProjectAstJitEnabled)
         .map(_.asInstanceOf[NamedExpression]).toList
     // Report original eligibility here and final backend selection after tiering. These outputs
     // run on the GPU either way, so NOT_ON_GPU does not report them.
@@ -908,8 +906,7 @@ case class GpuProjectExec(
    child: SparkPlan,
    enablePreSplit: Boolean = true)(
    // CPU forms of projectList entries, in the same order and with the same output exprIds,
-   // used for partitioning, ordering and resolving checked JIT errors. With None, only
-   // conservative alias conversion for metadata is available.
+   // used by Spark's partitioning and ordering logic. None uses conservative alias conversion.
    // Change projectList through withProjectList so these metadata expressions stay in sync.
    val cpuProjectList: Option[List[NamedExpression]] = None) extends GpuProjectExecLike {
 
@@ -965,16 +962,10 @@ case class GpuProjectExec(
     val opTime = gpuLongMetric(OP_TIME_LEGACY)
     val numPreSplit = gpuLongMetric(KEY_NUM_PRE_SPLIT)
     
-    val enableJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf) &&
-      GpuCheckedProject.canUseJit(projectList, cpuProjectList)
-    val bound = GpuBindReferences.bindGpuReferencesTiered(
+    val boundProjectList = GpuBindReferences.bindGpuReferencesTiered(
       projectList, child.output, conf, allMetrics,
-      enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf), enableAstJit = enableJit)
-    val boundProjectList = if (enableJit) {
-      GpuCheckedProject(bound, cpuProjectList, child.output)
-    } else {
-      bound
-    }
+      enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
+      enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
     val localEnablePreSplit = enablePreSplit
 
     val rdd = child.executeColumnar()

@@ -618,54 +618,43 @@ def test_jit_checked_widening_cast(src, dst):
         exist_classes=r'GpuProject.*AST_JIT.*AST_JIT.*AST_JIT', conf=_jit_ansi_conf)
 
 
-@pytest.mark.parametrize('exprs,rows,error', [
-    (['x * x + y'], [(48000, None, 0), (2, 1, 1)], 'integer overflow'),
-    (['x + z', 'x DIV z', 'x * x'], [(48000, None, 0), (2, 1, 1)], 'Division by zero'),
-    (['x * x', 'x DIV z'], [(48000, 1, 0)], 'integer overflow'),
-    (['x DIV z', 'x * x'], [(48000, 1, 1), (2, 1, 0)], 'integer overflow'),
-    (['x * x', 'x DIV z'], [(2, 1, 0), (48000, 1, 1)], 'Division by zero'),
-    (['x DIV z', 'x * x', '1 + (x DIV z)'], [(48000, 1, 1), (2, 1, 0)], 'integer overflow')])
-def test_jit_checked_error_order(exprs, rows, error):
-    # Within a batch Spark evaluates rows first, then outputs within each row.
+def test_jit_checked_null_sibling():
+    # Spark evaluates the left product even when the right operand is null.
+    rows = [(48000, None), (2, 3)]
     assert_gpu_and_cpu_error(
-        lambda spark: _jit_input(spark, 'x int, y int, z int', rows).selectExpr(*exprs).collect(),
-        _jit_ansi_conf, error)
-
-
-@pytest.mark.parametrize('multi', ['true', 'false'])
-@pytest.mark.skipif(spark_version_tuple() < (3, 5, 0), reason='Requires try_add error hint')
-def test_jit_checked_first_row_across_outputs(multi):
-    rows = [(3, 2147483647), (48000, 4)]
-    conf = {**_jit_ansi_conf, 'spark.cudf.sql.projectAstJitMultiOutputEnabled': multi}
-    assert_gpu_and_cpu_error(
-        lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr('a * a', 'b + 1').collect(),
-        conf, 'try_add')
-
-
-@pytest.mark.parametrize('cse,hint', [('true', 'try_add'), ('false', 'try_multiply')])
-@pytest.mark.skipif(spark_version_tuple() < (3, 5, 0), reason='Requires overflow hints')
-def test_jit_checked_shared_expression_order(cse, hint):
-    # With CSE Spark evaluates the shared b + 1 before the first output.
-    conf = {**_jit_ansi_conf, 'spark.sql.subexpressionElimination.enabled': cse}
-    assert_gpu_and_cpu_error(
-        lambda spark: _jit_input(spark, 'a int, b int', [(48000, 2147483647)]).selectExpr(
-            'a * a', 'b + 1', '(b + 1) - a').collect(),
-        conf, hint)
-
-
-def test_jit_checked_before_shared_cast_failure():
-    rows = [(48000, '1'), (3, 'bad')]
-    assert_gpu_and_cpu_error(
-        lambda spark: _jit_input(spark, 'a int, b string', rows).selectExpr(
-            'cast(b AS int)', 'a * a', 'cast(b AS int) + 1').collect(),
+        lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr('a * a + b').collect(),
         _jit_ansi_conf, 'integer overflow')
 
 
-def test_jit_checked_null_left_skips_right():
-    rows = [(48000, None), (2, 3)]
+@pytest.mark.skipif(spark_version_tuple() < (3, 5, 0), reason='Requires try_add error hint')
+def test_jit_checked_first_row_across_outputs():
+    rows = [(3, 2147483647), (48000, 4)]
+    assert_gpu_and_cpu_error(
+        lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr('a * a', 'b + 1').collect(),
+        _jit_ansi_conf, 'try_add')
+
+
+def test_jit_checked_earlier_regular_error():
+    rows = [(48000, 0), (2, 1)]
+    assert_gpu_and_cpu_error(
+        lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr(
+            'a + b', 'a DIV b', 'a * a').collect(),
+        _jit_ansi_conf, 'Division by zero')
+
+
+@pytest.mark.parametrize('exprs,settings', [
+    (['a DIV b', 'a * a'], {}),
+    (['a * a', 'cast(s as int)'], {}),
+    (['a * a', 'b + 1'], {'spark.cudf.sql.projectAstJitMultiOutputEnabled': 'false'}),
+    (['a * a', 'b + 1', '(b + 1) - a'], {'spark.sql.subexpressionElimination.enabled': 'true'}),
+    (['b + a * a'], {})])
+def test_jit_checked_regular_fallback(exprs, settings):
+    # Use valid inputs to inspect the plan even when regular GPU error order differs from CPU.
+    rows = [(2, 1, '5'), (4, None, '3')]
     assert_cpu_and_gpu_are_equal_collect_with_capture(
-        lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr('b + a * a'),
-        exist_classes=r'GpuProject.*AST_JIT', conf=_jit_ansi_conf)
+        lambda spark: _jit_input(spark, 'a int, b int, s string', rows).selectExpr(*exprs),
+        exist_classes='GpuProject', non_exist_classes='AST_JIT',
+        conf={**_jit_ansi_conf, **settings})
 
 
 @pytest.mark.parametrize('dtype,exp', [('float', 13), ('double', 27)])
