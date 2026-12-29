@@ -1323,8 +1323,11 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
           DFUDFShims.exprToColumn(effectiveNotMatchedBySourcePredicate))
     }
     val joinedDF = if (hasNonEffectiveDuplicateMatches && !isDeleteWithDuplicateMatches) {
-      val effective =
-        when(DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
+      // The WHEN MATCHED conditions are evaluated only for the pairs, as they can fail for the
+      // other rows (an invalid cast under ANSI, say).
+      val effective = when(col(targetRowPresentCol).isNotNull &&
+          col(sourceRowPresentCol).isNotNull &&
+          DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
       val rankCol = uniqueColumnName(
         GpuMergeIntoCommand.DUPLICATE_MATCH_RANK_COL, rawJoinedDF.columns.toSeq)
       val onePairPerTargetRow = Window
@@ -1625,9 +1628,11 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext)
     }
     val joinedDF = if (hasNonEffectiveDuplicateMatches) {
       // Keep one joined pair per target row, preferring the pair that takes an action. Source-only
-      // rows partition by source id so distinct rows remain distinct.
-      val effective =
-        when(DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
+      // rows partition by source id so distinct rows remain distinct. The WHEN MATCHED conditions
+      // are evaluated only for the pairs, as they can fail for the other rows.
+      val effective = when(col(targetRowPresentCol).isNotNull &&
+          col(sourceRowPresentCol).isNotNull &&
+          DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(1)).otherwise(lit(0))
       val rankCol = uniqueColumnName(
         GpuMergeIntoCommand.DUPLICATE_MATCH_RANK_COL, rawJoinedDF.columns.toSeq)
       val onePairPerTargetRow = Window
