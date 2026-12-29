@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: Pre-merge issue Roadmap check
+name: Issue Roadmap check
 
 on:
   pull_request_target:
-    types: [opened, edited, reopened, ready_for_review]
+    branches: [main, 'release/*']
+    types: [opened, edited, reopened, ready_for_review, closed]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -30,7 +31,10 @@ jobs:
       github.repository_owner == 'NVIDIA' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'pull_request_target' &&
-        !contains(github.event.pull_request.title, '[bot]')))
+        !contains(github.event.pull_request.title, '[bot]') &&
+        ((github.event.action == 'closed' &&
+          github.event.pull_request.merged == true) ||
+         github.event.pull_request.state == 'open')))
     concurrency:
       group: issue-roadmap-check-${{ github.event.pull_request.number || inputs.pr_number }}
       cancel-in-progress: true
@@ -47,4 +51,5 @@ jobs:
           project-token: ${{ secrets.PROJECT_TOKEN }}
           invalid-issue-labels: wontfix,invalid,duplicate,question
           missing-roadmap-label: needs-issue-roadmap
+          check-version-match: true
           pr-number: ${{ inputs.pr_number }}
