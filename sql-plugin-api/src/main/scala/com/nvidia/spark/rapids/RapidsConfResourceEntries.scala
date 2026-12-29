@@ -421,7 +421,9 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
       "This can help when fetching the next batch involves CPU work or blocking I/O, " +
       "such as text decompression or waiting for background reads, and a downstream " +
       "operator releases the GPU semaphore between batches, as file writes and " +
-      "shuffle partitioning do. A batch returned this way is not marked as the last " +
+      "shuffle partitioning do. A task then holds its next input in host memory while it " +
+      "waits for the GPU, so host memory use can rise when there are more task slots than " +
+      "concurrent GPU tasks. A batch returned this way is not marked as the last " +
       "of its partition when EOF is unknown, which can add work for downstream " +
       "key batching. Other batching goals are unchanged.")
       .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
