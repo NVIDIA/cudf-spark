@@ -1801,12 +1801,7 @@ class SubstringIndexMeta(
       val reason =
         "substring_index with a count that may be Int.MinValue requires row-wise evaluation"
       willNotWorkOnGpu(reason)
-
-      if (literalCount.isDefined) {
-        entirePlanMustRunOnCpu(reason)
-      } else {
-        requireRowEvaluation(reason)
-      }
+      requireRowEvaluation(reason)
     }
   }
 

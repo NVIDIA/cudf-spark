@@ -293,7 +293,7 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
           .set(RapidsConf.PARQUET_HYBRID_SCAN_ENABLED.key, "false")
           .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
             "FileSourceScanExec,ColumnarToRowExec,FilterExec,ProjectExec," +
-              "HashAggregateExec,ShuffleExchangeExec,AQEShuffleReadExec")
+              "HashAggregateExec,ShuffleExchangeExec,AQEShuffleReadExec,SortExec")
         val expected = withCpuSparkSession(
           spark => query(spark, predicate).collect().toList.sortBy(_.getString(0)), conf)
         assert(expected == List(Row("a", 2L), Row("a_b", 1L), Row("ok", 1L)))
@@ -322,6 +322,16 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
             ExecutionPlanCaptureCallback.assertContains(exchange, "FileSourceScanExec")
             ExecutionPlanCaptureCallback.assertNotContain(exchange, "GpuFileSourceScanExec")
             assert(spark.conf.get(RapidsConf.PARQUET_READER_TYPE.key) == reader)
+            if (adaptive && reader == "AUTO") {
+              // ORDER BY adds a range exchange over an attribute. It must not
+              // force the regex filter in an earlier stage back to the CPU.
+              val ordered = query(spark, predicate).orderBy("k")
+              assert(ordered.collect().toList == expected)
+              val orderedPlan = ordered.queryExecution.executedPlan
+              ExecutionPlanCaptureCallback.assertContains(orderedPlan, "SortExec")
+              ExecutionPlanCaptureCallback.assertContains(orderedPlan, "GpuFilterExec")
+              ExecutionPlanCaptureCallback.assertNotContain(orderedPlan, "GpuCpuBridgeExpression")
+            }
           }
         }, conf)
       }
@@ -369,6 +379,23 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
         ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuFileSourceScanExec")
         ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
       }, conf)
+
+      // Preserve Spark decoding even when neither count can overflow.
+      val bridgeConf = conf.clone().set(RapidsConf.ENABLE_CPU_BRIDGE.key, "true")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "FileSourceScanExec,ColumnarToRowExec,ProjectExec")
+      def project(spark: SparkSession): DataFrame = spark.read.schema("d INT, cnt INT")
+        .parquet(path).selectExpr("d", "substring_index('a_b','_',if(d < 0, 1, 2)) AS k")
+      val projected = withCpuSparkSession(spark => project(spark).collect().toSet, bridgeConf)
+      assert(projected == Set(Row(-171664, "a"), Row(18262, "a_b")))
+      withGpuSparkSession(spark => {
+        val df = project(spark)
+        assert(df.collect().toSet == projected)
+        val plan = df.queryExecution.executedPlan
+        ExecutionPlanCaptureCallback.assertContains(plan, "FileSourceScanExec")
+        ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuFileSourceScanExec")
+        assertRowPlan(plan)
+      }, bridgeConf)
     }
   }
 
@@ -485,9 +512,11 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
     val conf = minCountFilterConf
       .set(RapidsConf.TEST_VALIDATE_EXECS_ONGPU.key, "GpuProjectExec")
     withGpuSparkSession(spark => {
-      val df = minCountFilter(spark).selectExpr("id + 1 as v")
+      val child = RangeExec(org.apache.spark.sql.catalyst.plans.logical.Range(
+        0L, 3L, 1L, Some(1)))
+      RapidsMeta.requireCpuPlan(child, "test mandatory row execution")
       val error = intercept[IllegalArgumentException] {
-        df.queryExecution.executedPlan
+        new GpuTransitionOverrides(spark).apply(child)
       }
       assert(error.getMessage.contains("does not contain the following execs: GpuProjectExec"))
     }, conf)
@@ -496,9 +525,292 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
   test("AQE GPU prediction respects a mandatory CPU plan") {
     val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", "true")
     withGpuSparkSession(spark => {
-      val df = minCountFilter(spark).repartition(2).selectExpr("id + 1 as v")
+      // The filter reads from a global limit over another stage.
+      val df = spark.range(0, 4, 1, 2).limit(3).where(s"$minCountOnThirdRow is null")
+        .repartition(2).selectExpr("id + 1 as v")
       val adaptive = df.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
       assert(!GpuOverrides.probablyGpuPlan(adaptive, new RapidsConf(adaptive.conf)))
+    }, conf)
+  }
+
+  test("GPU execution resumes after a CPU shuffle above a row-sensitive filter") {
+    Seq(false, true).foreach { adaptive =>
+      val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", adaptive.toString)
+        .set("spark.sql.ansi.enabled", "false")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "FilterExec,RangeExec,ShuffleExchangeExec,AQEShuffleReadExec")
+      def query(spark: SparkSession): DataFrame =
+        minCountFilter(spark).repartition(2).selectExpr("id + 1 as v")
+
+      // Draining this particular filter must evaluate the third row and throw.
+      def checkFailure(spark: SparkSession): Unit = {
+        val error = intercept[Exception](query(spark).collect())
+        assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
+          .exists(_.isInstanceOf[NegativeArraySizeException]), error)
+      }
+      def valid(spark: SparkSession): DataFrame = spark.range(0, 2, 1, 1)
+        .where(s"$minCountOnThirdRow is null").repartition(2).selectExpr("id + 1 as v")
+      val expected = withCpuSparkSession(spark => {
+        checkFailure(spark)
+        valid(spark).collect().toSet
+      }, conf)
+      assert(expected == Set(Row(1L), Row(2L)))
+      withGpuSparkSession(spark => {
+        checkFailure(spark)
+        val df = valid(spark)
+        val plan = df.queryExecution.executedPlan
+        if (adaptive) {
+          val aqe = plan.asInstanceOf[AdaptiveSparkPlanExec]
+          assert(GpuOverrides.probablyGpuPlan(aqe, new RapidsConf(aqe.conf)), aqe)
+        }
+        assert(df.collect().toSet == expected)
+        ExecutionPlanCaptureCallback.assertContains(plan, "GpuProjectExec")
+        val exchange = TestUtils.findOperator(plan, _.isInstanceOf[ShuffleExchangeExec])
+          .getOrElse(fail(s"Expected a CPU shuffle:\n$plan"))
+        ExecutionPlanCaptureCallback.assertContains(exchange, "FilterExec")
+        assertRowPlan(exchange)
+      }, conf)
+    }
+  }
+
+  test("a global limit stops on rows before the remaining projection runs on GPU") {
+    Seq(false, true).foreach { adaptive =>
+      val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", adaptive.toString)
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "GlobalLimitExec,LocalLimitExec,ProjectExec,RangeExec,ShuffleExchangeExec," +
+            "AQEShuffleReadExec")
+      // Only the first row of each input partition has a valid count.
+      def query(spark: SparkSession): DataFrame = spark.range(0, 6, 1, 2)
+        .selectExpr("substring_index('a_b', '_', if(id % 3 = 0, 1, -2147483648)) as k")
+        .limit(1).where("k = 'a'").selectExpr("concat(k, k) as v")
+      val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+      assert(expected == List(Row("aa")))
+      withGpuSparkSession(spark => {
+        val df = query(spark)
+        assert(df.collect().toList == expected)
+        val plan = df.queryExecution.executedPlan
+        ExecutionPlanCaptureCallback.assertContains(plan, "GpuProjectExec")
+        ExecutionPlanCaptureCallback.assertContains(plan, "GlobalLimitExec")
+        ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuGlobalLimitExec")
+        val exchange = TestUtils.findOperator(plan, _.isInstanceOf[ShuffleExchangeExec])
+          .getOrElse(fail(s"Expected a CPU shuffle:\n$plan"))
+        ExecutionPlanCaptureCallback.assertContains(exchange, "LocalLimitExec")
+        assertRowPlan(exchange)
+      }, conf)
+    }
+  }
+
+  test("consuming all rows after a shuffle can still skip aggregate arguments") {
+    Seq(false, true).foreach { adaptive =>
+      val conf = minCountFilterConf.set("spark.sql.ansi.enabled", "true")
+        .set("spark.sql.adaptive.enabled", adaptive.toString)
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,AQEShuffleReadExec," +
+            "HashAggregateExec,SortAggregateExec")
+      def query(spark: SparkSession, first: Boolean): DataFrame = {
+        val input = spark.range(0, 2, 1, 1).where(s"$minCountOnThirdRow is null").repartition(1)
+        if (first) {
+          input.selectExpr("first(1D / (1 - id)) AS v")
+        } else {
+          input.selectExpr("coalesce(if(id >= 0, id, null), 1L DIV (1L - id)) AS v")
+            .groupBy().sum("v")
+        }
+      }
+      Seq(false, true).foreach { first =>
+        val expected = withCpuSparkSession(spark => query(spark, first).collect().toList, conf)
+        assert(expected == List(if (first) Row(1.0) else Row(1L)))
+        withGpuSparkSession(spark => {
+          val df = query(spark, first)
+          assert(df.collect().toList == expected)
+          val plan = df.queryExecution.executedPlan
+          if (first) {
+            assertRowPlan(plan)
+          } else {
+            ExecutionPlanCaptureCallback.assertContains(plan, "ProjectExec")
+            ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuProjectExec")
+          }
+        }, conf)
+      }
+    }
+  }
+
+  test("a second shuffle can skip a failing branch in its partition key") {
+    Seq(false, true).foreach { adaptive =>
+      val conf = minCountFilterConf.set("spark.sql.ansi.enabled", "true")
+        .set("spark.sql.adaptive.enabled", adaptive.toString)
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,AQEShuffleReadExec")
+      def query(spark: SparkSession): DataFrame = spark.range(0, 2, 1, 1)
+        .where(s"$minCountOnThirdRow is null").repartition(1)
+        .selectExpr("id ^ 1L as v")
+        .repartition(2, org.apache.spark.sql.functions.expr(
+          "coalesce(if(v >= 0L, v, null), 1L DIV v)"))
+      val expected = withCpuSparkSession(spark => query(spark).collect().toSet, conf)
+      assert(expected == Set(Row(0L), Row(1L)))
+      withGpuSparkSession(spark => {
+        val df = query(spark)
+        assert(df.collect().toSet == expected)
+        assertRowPlan(df.queryExecution.executedPlan)
+      }, conf)
+    }
+  }
+
+  test("a dynamic count can feed a GPU regex projection after repartitioning") {
+    val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", "true")
+      .set(RapidsConf.ENABLE_REGEXP.key, "true")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "ProjectExec,RangeExec,ShuffleExchangeExec,AQEShuffleReadExec,HashAggregateExec")
+    def query(spark: SparkSession): DataFrame = spark.range(0, 4, 1, 2)
+      .selectExpr("substring_index('a1-b2', '-', cast(id % 2 + 1 as int)) as k")
+      .repartition(2).selectExpr("length(regexp_replace(k, '[0-9]', '')) as v")
+      .groupBy().sum("v")
+    val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+    assert(expected == List(Row(8L)))
+    withGpuSparkSession(spark => {
+      val df = query(spark)
+      assert(df.collect().toList == expected)
+      val plan = df.queryExecution.executedPlan
+      ExecutionPlanCaptureCallback.assertContains(plan, "GpuRegExpReplace")
+      ExecutionPlanCaptureCallback.assertContains(plan, "GpuProjectExec")
+      ExecutionPlanCaptureCallback.assertContains(plan, "GpuHashAggregateExec")
+      ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
+    }, conf)
+  }
+
+  test("a limit stops before a later ANSI error even after a materialized shuffle") {
+    val conf = minCountFilterConf.set("spark.sql.ansi.enabled", "true")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "CollectLimitExec,ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,AQEShuffleReadExec")
+    def query(spark: SparkSession): DataFrame = spark.range(0, 2, 1, 1)
+      .where(s"$minCountOnThirdRow is null").repartition(1)
+      .selectExpr("1D / (1 - id) as v").limit(1)
+    val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+    assert(expected == List(Row(1.0)))
+    withGpuSparkSession(spark => {
+      val df = query(spark)
+      assert(df.collect().toList == expected)
+      val plan = df.queryExecution.executedPlan
+      ExecutionPlanCaptureCallback.assertContains(plan, "ShuffleExchangeExec")
+      ExecutionPlanCaptureCallback.assertContains(plan, "ProjectExec")
+      ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuProjectExec")
+    }, conf)
+  }
+
+  test("a shuffle followed by executeTake must not evaluate the entire projection") {
+    Seq(false, true).foreach { adaptive =>
+      val conf = minCountFilterConf.set("spark.sql.ansi.enabled", "true")
+        .set("spark.sql.adaptive.enabled", adaptive.toString)
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,AQEShuffleReadExec")
+      def query(spark: SparkSession): DataFrame = spark.range(0, 2, 1, 1)
+        .where(s"$minCountOnThirdRow is null").repartition(1)
+        .selectExpr("1D / (1 - id) as v")
+      def take(spark: SparkSession): List[Double] = {
+        val plan = query(spark).queryExecution.executedPlan
+        val rows = plan.executeTake(1).map(_.getDouble(0)).toList
+        assertRowPlan(plan)
+        assert(query(spark).queryExecution.toRdd.take(1).map(_.getDouble(0)).toList == rows)
+        rows
+      }
+      val expected = withCpuSparkSession(take, conf)
+      assert(expected == List(1.0))
+      withGpuSparkSession(spark => assert(take(spark) == expected), conf)
+    }
+  }
+
+  test("a safe count above a limit cannot expose an ANSI error below it") {
+    val conf = minCountFilterConf.set("spark.sql.ansi.enabled", "true")
+      .set(RapidsConf.ENABLE_CPU_BRIDGE.key, "true")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "FilterExec,GlobalLimitExec,LocalLimitExec,ProjectExec,RangeExec")
+    def query(spark: SparkSession): DataFrame = spark.range(0, 2, 1, 1)
+      .selectExpr("1D / (1 - id) as x").limit(1).where("x > 0")
+      .selectExpr("substring_index('a_b', '_', if(x = 1D, 1, 2)) as k")
+    val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+    assert(expected == List(Row("a")))
+    withGpuSparkSession(spark => {
+      val df = query(spark)
+      assert(df.collect().toList == expected)
+      assertRowPlan(df.queryExecution.executedPlan)
+    }, conf)
+  }
+
+  test("a dynamic count under LIMIT does not read ahead, with or without an ANSI sibling") {
+    val conf = minCountFilterConf.set("spark.sql.ansi.enabled", "true")
+      .set(RapidsConf.ENABLE_CPU_BRIDGE.key, "true")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "CollectLimitExec,ProjectExec,RangeExec")
+    def query(spark: SparkSession, sibling: Boolean): DataFrame = {
+      val count = "substring_index('a_b', '_', if(id = 0L, 1, 2)) as k"
+      val input = spark.range(0, 2, 1, 1)
+      if (sibling) input.selectExpr(count, "1D / (1 - id) as v").limit(1)
+      else input.selectExpr(count).limit(1)
+    }
+    Seq(false, true).foreach { sibling =>
+      val expected = withCpuSparkSession(spark => query(spark, sibling).collect().toList, conf)
+      assert(expected == (if (sibling) List(Row("a", 1.0)) else List(Row("a"))))
+      withGpuSparkSession(spark => {
+        val df = query(spark, sibling)
+        assert(df.collect().toList == expected)
+        val plan = df.queryExecution.executedPlan
+        assertRowPlan(plan)
+        ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
+      }, conf)
+    }
+  }
+
+  test("isEmpty after a shuffle stops before an error in a later filter row") {
+    val conf = minCountFilterConf.set("spark.sql.ansi.enabled", "true")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "CollectLimitExec,ProjectExec,FilterExec,RangeExec,ShuffleExchangeExec,AQEShuffleReadExec")
+    def query(spark: SparkSession): DataFrame = spark.range(0, 2, 1, 1)
+      .where(s"$minCountOnThirdRow is null").repartition(1)
+      .where("1D / (1 - monotonically_increasing_id()) > 0D").toDF()
+    val expected = withCpuSparkSession(spark => query(spark).isEmpty, conf)
+    assert(!expected)
+    withGpuSparkSession(spark => assert(query(spark).isEmpty == expected), conf)
+  }
+
+  test("a safe count under a local limit preserves short-circuiting above the shuffle") {
+    Seq(false, true).foreach { adaptive =>
+      val conf = minCountFilterConf.set("spark.sql.ansi.enabled", "true")
+        .set("spark.sql.adaptive.enabled", adaptive.toString)
+        .set(RapidsConf.ENABLE_CPU_BRIDGE.key, "true")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "CollectLimitExec,FilterExec,GlobalLimitExec,LocalLimitExec,ShuffleExchangeExec," +
+            "ProjectExec,RangeExec,AQEShuffleReadExec")
+      // Both partitions start with a count of 1 regardless of shuffle read order.
+      // The outer limit needs only the first row. The second would divide by zero.
+      def query(spark: SparkSession): DataFrame = spark.range(0, 6, 1, 2)
+        .selectExpr("substring_index('a_b', '_', if(id < 4L, 1, 2)) as k").limit(2)
+        .where("length(k) / (1 - monotonically_increasing_id()) > 0D").limit(1)
+      val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+      assert(expected == List(Row("a")))
+      withGpuSparkSession(spark => {
+        val df = query(spark)
+        assert(df.collect().toList == expected)
+        val plan = df.queryExecution.executedPlan
+        ExecutionPlanCaptureCallback.assertContains(plan, "FilterExec")
+        ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuFilterExec")
+      }, conf)
+    }
+  }
+
+  test("a literal minimum count keeps GPU input filtering below a row limit") {
+    val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", "false")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key, "CollectLimitExec,ProjectExec")
+    def query(spark: SparkSession): DataFrame =
+      spark.range(0, 3, 1, 1).where("id > 0").selectExpr(s"$minCountOnThirdRow as k").limit(1)
+    val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+    assert(expected == List(Row(null)))
+    withGpuSparkSession(spark => {
+      val df = query(spark)
+      assert(df.collect().toList == expected)
+      val plan = df.queryExecution.executedPlan
+      Seq("GpuRangeExec", "GpuFilterExec", "ProjectExec", "CollectLimitExec").foreach { name =>
+        ExecutionPlanCaptureCallback.assertContains(plan, name)
+      }
+      ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
     }, conf)
   }
 
@@ -573,6 +885,61 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
   testSparkResultsAreEqual("nested substring_index with the adjacent count stays on GPU",
       nullableStringsFromCsv, existClasses = "GpuSubstringIndex") { frame =>
     frame.selectExpr("coalesce(strings, substring_index(strings, 'a', -2147483647))")
+  }
+
+  test("substring_index keeps a row projection for dynamic counts over Parquet") {
+    withTempPath { dir =>
+      // Materialize typed columns so the optimizer cannot fold counts or inline their producers.
+      val path = dir.getCanonicalPath
+      withCpuSparkSession { spark =>
+        spark.range(0, 2, 1, 1).selectExpr(
+          "if(id = 0, 'a_b_c', 'x_y_z') AS s", "id = 0 AS flag",
+          "cast(id + 1 as tinyint) AS b", "cast(-id - 1 as smallint) AS sh",
+          "if(id = 0, 1, -2147483648) AS cnt", "if(id = 0, '1', 'bad') AS txt")
+          .write.parquet(path)
+      }
+      val conf = minCountFilterConf
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.ansi.enabled", "true")
+        .set(RapidsConf.ENABLE_CPU_BRIDGE.key, "true")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "FileSourceScanExec,ColumnarToRowExec,ProjectExec")
+      def safe(spark: SparkSession): DataFrame = spark.read.parquet(path).selectExpr(
+        "substring_index(s, '_', if(flag, 1, 2))",
+        "substring_index(s, '_', case when cnt = 1 then 2 when flag then 1 end)",
+        "substring_index(s, '_', cast(b as int))",
+        "substring_index(s, '_', cast(sh as int))")
+
+      val expected = withCpuSparkSession(spark => safe(spark).collect().toList, conf)
+      assert(expected == List(Row("a", "a_b", "a", "c"), Row("x_y", null, "x_y", "y_z")))
+      withGpuSparkSession(spark => {
+        val df = safe(spark)
+        assert(df.collect().toList == expected)
+        val plan = df.queryExecution.executedPlan
+        assertRowPlan(plan)
+        ExecutionPlanCaptureCallback.assertContains(plan, "SubstringIndex")
+        ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
+      }, conf)
+
+      // The second row would throw either for the minimum count or for an ANSI cast.
+      val limitConf = conf.clone().set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "CollectLimitExec,ProjectExec,ColumnarToRowExec,FileSourceScanExec")
+      Seq("cnt", "if(flag, 1, -2147483648)", "case when flag then 1 else -2147483648 end",
+        "if(cast(txt as int) > 0, 1, 2)", "cast(cast(txt as smallint) as int)").foreach { count =>
+        def limited(spark: SparkSession): DataFrame = spark.read.parquet(path)
+          .selectExpr(s"substring_index(s, '_', $count)").limit(1)
+        val first = withCpuSparkSession(spark => limited(spark).collect().toList, limitConf)
+        assert(first == List(Row("a")), count)
+        withGpuSparkSession(spark => {
+          val df = limited(spark)
+          assert(df.collect().toList == first, count)
+          val plan = df.queryExecution.executedPlan
+          ExecutionPlanCaptureCallback.assertContains(plan, "ProjectExec")
+          ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
+          ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuProjectExec")
+        }, limitConf)
+      }
+    }
   }
 
   INCOMPAT_testSparkResultsAreEqual("Test compatible values upper case modifier",
