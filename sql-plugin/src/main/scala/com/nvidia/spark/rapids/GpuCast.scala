@@ -1759,9 +1759,12 @@ case class GpuCast(
         timeZoneId = timeZoneId)
 
   // when ansi mode is enabled, some cast expressions can throw exceptions on invalid inputs
-  override def hasSideEffects: Boolean = super.hasSideEffects ||
-      (ansiMode && GpuCast.mayOverflowDecimalCast(child.dataType, dataType)) || {
+  override def hasSideEffects: Boolean = super.hasSideEffects || {
     (child.dataType, dataType) match {
+      // Spark reserves 20 digits for BIGINT, but even Long.MinValue fits in 19 whole digits.
+      // Keep nested casts conservative because another field may still overflow.
+      case (LongType, d: DecimalType) if d.scale >= 0 && d.precision - d.scale == 19 => false
+      case (from, to) if ansiMode && GpuCast.mayOverflowDecimalCast(from, to) => true
       case (StringType, _) if ansiMode => true
       case (TimestampType, ByteType | ShortType | IntegerType) if ansiMode => true
       case (_: DecimalType, LongType) if ansiMode => true
