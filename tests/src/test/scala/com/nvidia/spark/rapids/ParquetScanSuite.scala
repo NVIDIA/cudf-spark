@@ -709,6 +709,76 @@ class ParquetScanSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  test("multithreaded Parquet reader combines surviving files and aligns partition values when " +
+      "a file disappears on data read") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withCpuSparkSession { spark =>
+        // Size files strictly descending (p=1 > p=2 > p=3) so Spark packs [p=1, p=2, p=3] in
+        // order inside a single FilePartition.
+        spark.range(10, 5010, 1, 1).write.parquet(s"$path/p=1")
+        spark.range(20, 1020, 1, 1).write.parquet(s"$path/p=2")
+        spark.range(30, 32, 1, 1).write.parquet(s"$path/p=3")
+      }
+      def parquetSize(subDir: String): Long = {
+        new java.io.File(s"$path/$subDir").listFiles()
+          .filter(_.getName.endsWith(".parquet"))
+          .map(_.length())
+          .sum
+      }
+      assert(parquetSize("p=1") > parquetSize("p=2") && parquetSize("p=2") > parquetSize("p=3"))
+
+      val conf = new SparkConf()
+        .set(RapidsConf.PARQUET_READER_TYPE.key, "MULTITHREADED")
+        .set(RapidsConf.READER_MULTITHREADED_COMBINE_THRESHOLD.key, "64m")
+        .set(RapidsConf.READER_MULTITHREADED_COMBINE_WAIT_TIME.key, "1000")
+        .set(RapidsConf.READER_MULTITHREADED_READ_KEEP_ORDER.key, "true")
+        .set("spark.sql.files.ignoreMissingFiles", "true")
+        .set("spark.sql.sources.useV1SourceList", "parquet")
+        .set("spark.sql.files.maxPartitionBytes", "1g")
+        .set("spark.sql.files.minPartitionNum", "1")
+      val schema = StructType(Seq(
+        StructField("id", LongType, nullable = true),
+        StructField("p", IntegerType, nullable = true)))
+      val cases = Seq(
+        "/p=1/" -> ((20L until 1020L).map(i => (i, 2)) ++ Seq((30L, 3), (31L, 3))).toSet,
+        "/p=2/" -> ((10L until 5010L).map(i => (i, 1)) ++ Seq((30L, 3), (31L, 3))).toSet)
+      withGpuSparkSession({ spark =>
+        cases.foreach { case (missingPath, expected) =>
+          withFailOnDataOpenFs(spark, missingPath, "missing") {
+            val hostHandlesBefore = SpillFramework.stores.hostStore.numHandles
+            val df = spark.read.schema(schema)
+              .parquet(s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")
+            val scans = df.queryExecution.executedPlan.collect {
+              case scan: GpuFileSourceScanExec => scan
+            }
+            assert(scans.size == 1, s"Expected one GPU Parquet scan for $missingPath")
+            assert(scans.head.inputRDD.getNumPartitions == 1)
+            scans.head.readerFactory match {
+              case factory: MultiFilePartitionReaderFactoryBase =>
+                assert(factory.useMultiThread(Array(
+                  s"${FailOnDataOpenLocalFileSystem.SCHEME}://$path")),
+                  s"Expected MULTITHREADED reader for $missingPath")
+              case other => fail(s"Expected MultiFilePartitionReaderFactoryBase, got $other")
+            }
+            val rows = df.collect().map(r => (r.getLong(0), r.getInt(1))).toSet
+            assert(rows === expected, s"Partition value mismatch when $missingPath disappears")
+            // Two surviving files must be combined into one decoded batch (without combine,
+            // numOutputBatches would be 2).
+            assert(scans.head.metrics(GpuMetric.NUM_OUTPUT_BATCHES).value == 1,
+              s"Expected surviving files to combine into 1 batch when $missingPath disappears")
+            Seq("/p=1/", "/p=2/", "/p=3/").foreach { partPath =>
+              assert(FailOnDataOpenLocalFileSystem.openCounts.entrySet().stream()
+                .anyMatch(e => e.getKey.contains(partPath) && e.getValue.get() == 2),
+                s"Expected $partPath to open twice (footer + data) when $missingPath disappears")
+            }
+            assert(SpillFramework.stores.hostStore.numHandles == hostHandlesBefore)
+          }
+        }
+      }, conf)
+    }
+  }
+
   test("Parquet readers split batches when only one datetime rebase mode differs") {
     val cases = Seq(
       ("int96_legacy_vs_corrected", "LEGACY", "CORRECTED", "CORRECTED", "CORRECTED"),

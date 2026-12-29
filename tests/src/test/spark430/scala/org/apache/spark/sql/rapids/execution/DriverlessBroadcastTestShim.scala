@@ -33,7 +33,8 @@ object DriverlessBroadcastTestShim {
       keys: Seq[Expression],
       logical: LogicalPlan,
       child: SparkPlan): SubqueryAdaptiveBroadcastExec =
-    SubqueryAdaptiveBroadcastExec("dpp", Seq(0), true, logical, keys, child)(None)
+    SubqueryAdaptiveBroadcastExec("dpp", Seq(0), true, logical, keys, child)(
+      broadcastValueProjection = None)
 
   def scan(output: Seq[Attribute], rows: Seq[InternalRow]): LocalTableScanExec =
     LocalTableScanExec(output, rows, None)
