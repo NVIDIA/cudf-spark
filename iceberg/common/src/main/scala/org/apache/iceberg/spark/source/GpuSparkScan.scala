@@ -85,8 +85,8 @@ abstract class GpuSparkScan(val cpuScan: Scan,
 
   /**
    * History estimates the ratio of decoded bytes to data bytes. Delete reads can change that
-   * ratio, so they use adaptive grouping without consulting or training history. A runtime
-   * filter may prune every file with deletes, so check the current tasks on each lookup.
+   * ratio, so they skip history lookup and recording. A runtime filter may prune every file
+   * with deletes, so check the current tasks on each lookup.
    */
   def historyKey(): Option[PlanKey] = ScanSplitHeuristic.historyKey {
     if (!sizable || GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(cpuScan))) {

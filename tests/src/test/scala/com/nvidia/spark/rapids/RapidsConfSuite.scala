@@ -88,11 +88,11 @@ class RapidsConfSuite extends AnyFunSuite {
     assertResult("spark.rapids.sql.format.iceberg.read.adaptiveSplitSize.enabled")(entry.legacyKey)
 
     val conf = new SQLConf()
-    assert(new RapidsConf(conf).isIcebergAdaptiveSplitSizeEnabled)
-    conf.setConfString(entry.legacyKey, "false")
     assert(!new RapidsConf(conf).isIcebergAdaptiveSplitSizeEnabled)
-    conf.setConfString(entry.key, "true")
+    conf.setConfString(entry.legacyKey, "true")
     assert(new RapidsConf(conf).isIcebergAdaptiveSplitSizeEnabled)
+    conf.setConfString(entry.key, "false")
+    assert(!new RapidsConf(conf).isIcebergAdaptiveSplitSizeEnabled)
   }
 
   test("native expressions opt-in config supports canonical and legacy keys") {

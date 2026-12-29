@@ -51,7 +51,6 @@ public final class TaskGroupPlanner {
 
   /**
    * Plans the current batch and records its partition count for scan history when eligible.
-   * An explicit split size prevents regrouping but still allows history recording.
    *
    * @param batch Iceberg batch after applying the current runtime filters
    * @return input partitions for the GPU reader to wrap
@@ -77,15 +76,11 @@ public final class TaskGroupPlanner {
     return partitions;
   }
 
-  /** Prefer an explicit read option, then a learned split, then Spark's adaptive packing. */
+  /** Prefer a learned split, then opt-in adaptive packing, then Iceberg's original groups. */
   private TaskGroupingPolicy selectPolicy(
       Batch batch, Option<PlanKey> historyKey, long listedBytes) {
-    Scan scan = gpuScan.cpuScan();
-    if (GpuSparkScanAccess.hasExplicitSplitSize(scan)) {
-      return ICEBERG;
-    }
-
     if (historyKey.isDefined()) {
+      Scan scan = gpuScan.cpuScan();
       long learnedBytes = ScanSplitHeuristic.learnedFileSplit(
           historyKey, GpuSparkScanAccess.sparkSession(scan), () -> listedBytes, NO_LEARNED_SPLIT);
       if (learnedBytes != NO_LEARNED_SPLIT) {
@@ -93,11 +88,7 @@ public final class TaskGroupPlanner {
       }
     }
 
-    if (gpuScan.rapidsConf().isIcebergAdaptiveSplitSizeEnabled()
-        && GpuSparkScanAccess.supportsAdaptiveSplitSize(scan)) {
-      return adaptivePolicy();
-    }
-    return ICEBERG;
+    return gpuScan.rapidsConf().isIcebergAdaptiveSplitSizeEnabled() ? adaptivePolicy() : ICEBERG;
   }
 
   /** Capture Spark's file scan settings once, only if a batch needs adaptive packing. */

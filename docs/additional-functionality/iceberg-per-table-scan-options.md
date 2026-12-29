@@ -140,23 +140,26 @@ settings, with or without the catalog wrapper. Only batch query scans are
 eligible. Scans that require partition-key grouping or use input file
 expressions keep Iceberg's original groups.
 
-Adaptive GPU grouping is enabled by default. To disable it for all tables
-in a Spark session, set
-`spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled=false`.
+Adaptive GPU grouping is disabled by default. To enable it for all eligible
+tables in a Spark session, set
+`spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled=true`.
 The plugin also accepts `spark.rapids.sql.format.iceberg.read.adaptiveSplitSize.enabled`.
+
+The [precedence rules](#precedence) determine the options Iceberg receives.
+Once Iceberg has planned the scan, the GPU reader applies the first matching
+rule below, even if the read specifies `split-size` directly or through the
+catalog wrapper.
+
+| Condition | How the GPU reader groups tasks |
+| --- | --- |
+| Scan history provides a usable split | Let Iceberg split and pack tasks at the learned size |
+| Adaptive GPU grouping is enabled | Apply Spark's file scan target and packing rules to Parquet ranges without preferred locations |
+| Otherwise | Keep Iceberg's original groups |
 
 Iceberg's session setting `spark.sql.iceberg.read.adaptive-split-size.enabled`
 and table property `read.split.adaptive-size.enabled` affect Iceberg's original
 groups on runtimes that support them. Neither controls GPU regrouping.
-
-For an eligible scan, the first applicable rule wins.
-
-| Condition | How the GPU reader groups tasks |
-| --- | --- |
-| The read specifies `split-size`, directly or through the catalog wrapper | Keep Iceberg's groups at the requested size |
-| Scan history provides a usable split | Let Iceberg split and pack tasks at the learned size |
-| The plugin enables adaptive sizing, Iceberg supports it, and the scan has no fixed split size or preferred locations | Apply Spark's file scan target and packing rules below |
-| Otherwise | Keep Iceberg's original groups |
+Disabling adaptive GPU grouping leaves scan history enabled if configured.
 
 Scans with delete files can use adaptive grouping. They skip history lookup
 and recording because history estimates expansion from data bytes alone.
@@ -191,10 +194,9 @@ the target. After accepting a range, it charges the open cost for its data
 file and each attached delete file. A runtime filter invalidates the groups
 and the driver repeats sizing and packing for the remaining files.
 
-The adaptive target can exceed the table's `read.split.target-size`. Disabling
-adaptive grouping leaves scan history enabled if configured. To pin the size
-for a single read even when history is enabled, pass `split-size` as a read
-option.
+The adaptive target can exceed the table's `read.split.target-size` or the
+read's `split-size`. To always keep Iceberg's original groups, leave both
+adaptive GPU grouping and `spark.cudf.sql.history.scanSplit.enabled` disabled.
 
 ## Caveats
 

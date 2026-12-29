@@ -18,7 +18,7 @@ package org.apache.iceberg.spark.source.grouping;
 
 import org.apache.spark.sql.connector.read.InputPartition;
 
-/** Keeps Iceberg's groups when sizing is disabled or the read specifies its own split size. */
+/** Keeps Iceberg's original groups when neither history nor adaptive packing applies. */
 final class IcebergGroupingPolicy implements TaskGroupingPolicy {
   @Override
   public InputPartition[] regroup(InputPartition[] partitions) {

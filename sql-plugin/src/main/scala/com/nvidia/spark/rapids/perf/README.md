@@ -85,18 +85,15 @@ grouping, which accounts for both data and delete files. Runtime filters can cha
 between planning calls. The planner uses the latest history key and selected data bytes for
 both lookup and recording. This byte count excludes Spark's file open cost.
 
-A `split-size` read option preserves Iceberg's groups while still allowing history recording.
-The catalog wrapper forwards `spark.cudf.iceberg.*-setting.read-split-target-size` as this
-read option. A learned split can override the table property `read.split.target-size` and
-the session default `spark.sql.iceberg.read.split-size` (Iceberg 1.12+).
+The planner uses a learned split whenever one is available. If history is disabled or
+has no usable split, the planner applies [Spark's file scan sizing and packing](../../../../../../../../../docs/additional-functionality/iceberg-per-table-scan-options.md#adaptive-gpu-split-sizing)
+to eligible Parquet scans without preferred locations only when
+`spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled` is `true` (default `false`).
+Otherwise it keeps Iceberg's original groups.
 
-When `spark.cudf.sql.history.scanSplit.enabled` is off or no usable history entry exists,
-the planner falls back to [Spark's file scan sizing and packing](../../../../../../../../../docs/additional-functionality/iceberg-per-table-scan-options.md#adaptive-gpu-split-sizing)
-for eligible Parquet scans with adaptive sizing and no preferred locations. Otherwise it
-keeps Iceberg's original groups. The session setting
-`spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled` controls adaptive GPU grouping
-for all tables and defaults to `true`. Disabling it leaves history lookup and recording
-enabled when configured.
+This order also applies when the read specifies `split-size` directly or through the
+catalog wrapper's `read-split-target-size` setting. These options affect Iceberg's initial
+planning. They do not prevent the GPU reader from regrouping tasks or recording history.
 
 Driver log lines, kept stable for tooling:
 

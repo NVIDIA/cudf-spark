@@ -1046,12 +1046,12 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
 
   val ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED =
     conf("spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled")
-      .doc("Use Spark file scan settings to size and pack eligible GPU Iceberg Parquet reads. " +
-        "When disabled, keep Iceberg's task groups. An explicit split-size read option or a " +
-        "usable split from scan history takes precedence in either case.")
+      .doc("When scan history has no usable split, use Spark file scan settings to regroup " +
+        "eligible GPU Iceberg Parquet reads. When disabled, keep Iceberg's original groups " +
+        "on a history miss. An explicit split-size read option does not prevent regrouping.")
       .sinceVersion(ConfVersionInfo.UNRELEASED_VERSION)
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(false)
 
   val ENABLE_ICEBERG_V3 = conf("spark.cudf.sql.format.iceberg.v3.enabled")
     .doc("When set to false, disables GPU acceleration for Iceberg table format version 3.")

@@ -109,9 +109,9 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     }
   }
 
-  private def gpuScan(scan: Scan) = {
+  private def gpuScan(scan: Scan, queryUsesInputFile: Boolean = false) = {
     val conf = new RapidsConf(GpuSparkScanAccess.sparkSession(scan).sessionState.conf)
-    new GpuSparkBatchQueryScan(scan, conf, false)
+    new GpuSparkBatchQueryScan(scan, conf, queryUsesInputFile)
   }
 
   private def gpuPartitions(scan: GpuSparkBatchQueryScan): Array[InputPartition] =
@@ -192,9 +192,9 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
   }
 
   test("a GPU batch packs files across the original Iceberg partitions") {
-    withSqlConf("spark.sql.files.minPartitionNum" -> "1",
+    withSqlConf(adaptiveSizing -> "true", "spark.sql.files.minPartitionNum" -> "1",
         "spark.sql.files.openCostInBytes" -> "4096") {
-      // Force a group per file in Iceberg without pinning the read's split size.
+      // Force a group per file in Iceberg.
       val df = spark.read.option("file-open-cost", "134217728").table("local.db.t")
       val scan = scanOf(df)
       val original = partitionsOf(scan)
@@ -260,7 +260,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
   }
 
   test("runtime filtering invalidates the planned batch and recomputes the adaptive target") {
-    withSqlConf("spark.sql.files.openCostInBytes" -> "4096",
+    withSqlConf(adaptiveSizing -> "true", "spark.sql.files.openCostInBytes" -> "4096",
         "spark.sql.files.minPartitionNum" -> "2", "spark.sql.shuffle.partitions" -> "321") {
       val scan = scanOf(spark.table("local.db.t"))
       val gpu = gpuScan(scan)
@@ -280,21 +280,14 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     }
   }
 
-  test("explicit split sizes and disabled adaptive sizing retain the original partitions") {
-    def check(scan: Scan): Unit = {
-      assert(groupsOf(gpuPartitions(gpuScan(scan))).map(_.sizeBytes()) ==
-        groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
-    }
-    withSqlConf("spark.sql.files.maxPartitionBytes" -> "16384") {
+  test("input file expressions preserve Iceberg groups even with adaptive sizing enabled") {
+    withSqlConf(adaptiveSizing -> "true", "spark.sql.files.maxPartitionBytes" -> "16384") {
       val scan = scanOf(spark.table("local.db.t"))
-      val inputFile = new GpuSparkBatchQueryScan(scan, new RapidsConf(Map.empty[String, String]),
-        queryUsesInputFile = true)
+      val original = partitionsOf(scan)
+      assert(gpuPartitions(gpuScan(scan)).length > original.length)
+      val inputFile = gpuScan(scan, queryUsesInputFile = true)
       assert(groupsOf(gpuPartitions(inputFile)).map(_.sizeBytes()) ==
-        groupsOf(partitionsOf(scan)).map(_.sizeBytes()))
-      check(scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t")))
-      withSqlConf(adaptiveSizing -> "false") {
-        check(scanOf(spark.table("local.db.t")))
-      }
+        groupsOf(original).map(_.sizeBytes()))
     }
   }
 
@@ -321,11 +314,12 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     val prop = "read.split.adaptive-size.enabled"
     spark.sql(s"ALTER TABLE local.db.t SET TBLPROPERTIES ('$prop'='false')")
     try {
-      checkGrouping(first, enabled = true) // Plugin default is independent of Iceberg settings.
+      checkGrouping(first, enabled = false)
       first.conf.set(adaptiveSizing, "true")
       checkGrouping(first, enabled = true)
 
       spark.sql(s"ALTER TABLE local.db.t SET TBLPROPERTIES ('$prop'='true')")
+      checkGrouping(second, enabled = false)
       second.conf.set(adaptiveSizing, "false")
       checkGrouping(second, enabled = false)
       checkGrouping(first, enabled = true)
@@ -361,17 +355,25 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     assert(groupsOf(oneParts).map(_.sizeBytes()).max < groupsOf(fullParts).map(_.sizeBytes()).max)
   }
 
-  test("a session-level split size does not keep Iceberg's groups") {
-    withSqlConf("spark.sql.iceberg.read.split-size" -> (64 * kb).toString) {
-      assert(!GpuSparkScanAccess.hasExplicitSplitSize(scanOf(spark.table("local.db.t"))))
+  test("Iceberg split sizes do not block opt-in GPU packing") {
+    withSqlConf("spark.sql.files.minPartitionNum" -> "1",
+        "spark.sql.files.openCostInBytes" -> "4096",
+        "spark.sql.iceberg.read.split-size" -> "65536") {
+      val scan = scanOf(spark.read.option("SPLIT-SIZE", "65536").table("local.db.t"))
+      val original = partitionsOf(scan)
+      assert(original.length > 1)
+      assert(groupsOf(gpuPartitions(gpuScan(scan))).map(_.sizeBytes()) ==
+        groupsOf(original).map(_.sizeBytes()))
+      withSqlConf(adaptiveSizing -> "true") {
+        val planned = gpuPartitions(gpuScan(scan))
+        assert(planned.length == 1)
+        assert(coverage(cpuTasks(planned)) == coverage(cpuTasks(original)))
+      }
     }
   }
 
   test("history neither sizes nor records partition-key-grouped or delete-file scans") {
     assert(GpuSparkScan.sizable(scanOf(spark.table("local.db.t"))))
-    // A split-size read option keeps Iceberg's groups, but the scan is still recorded.
-    assert(GpuSparkScan.sizable(
-      scanOf(spark.read.option("split-size", (64 * kb).toString).table("local.db.t"))))
     val mor = scanOf(spark.table("local.db.mor"))
     assert(GpuSparkScan.sizable(mor))
     assert(GpuSparkScanAccess.hasDeletes(GpuSparkScanAccess.tasks(mor)))
@@ -383,20 +385,18 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     }
   }
 
-  test("preserve Iceberg locality and explicit options") {
+  test("preserve Iceberg locality") {
     val scan = scanOf(spark.read.option("locality", "true").table("local.db.t"))
     val original = partitionsOf(scan)
     assert(original.exists(_.preferredLocations().nonEmpty))
     assert(policy(1000).regroup(original) eq original)
     assert(new IcebergGroupingPolicy().regroup(original) eq original)
-    val explicit = scanOf(spark.read.option("SPLIT-SIZE", "65536").table("local.db.t"))
-    assert(GpuSparkScanAccess.hasExplicitSplitSize(explicit))
-    assert(groupsOf(gpuPartitions(gpuScan(explicit))).map(_.sizeBytes()) ==
-      groupsOf(partitionsOf(explicit)).map(_.sizeBytes()))
   }
 
   test("the planner returns the original batch partitions when regrouping fails") {
-    val gpu = gpuScan(scanOf(spark.table("local.db.t")))
+    val gpu = withSqlConf(adaptiveSizing -> "true") {
+      gpuScan(scanOf(spark.table("local.db.t")))
+    }
     var attempted = false
     val original = Array[InputPartition](new InputPartition {
       override def preferredLocations(): Array[String] = {
@@ -417,15 +417,6 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
       new RapidsConf(Map.empty[String, String]), false)
     assert(gpuScan.historyKey().isEmpty)
     assert(gpuScan.splitTotals.isEmpty)
-  }
-
-  private def withSqlConf[T](pairs: (String, String)*)(body: => T): T = {
-    val old = pairs.map { case (k, _) => k -> spark.conf.getOption(k) }
-    pairs.foreach { case (k, v) => spark.conf.set(k, v) }
-    try body finally old.foreach {
-      case (k, Some(v)) => spark.conf.set(k, v)
-      case (k, None) => spark.conf.unset(k)
-    }
   }
 
   private def keyOf(df: DataFrame): PlanKey = {

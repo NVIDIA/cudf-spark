@@ -90,43 +90,33 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
     eventually(timeout(10.seconds), interval(100.millis))(assert(recorded(sql) == 2))
   }
 
-  test("a learned split overrides adaptive packing but respects an explicit split size") {
+  test("a learned split takes precedence over adaptive packing and Iceberg split sizes") {
     // Keep nine files so a split bounded by two-way parallelism can fit multiple files.
     val sql = "SELECT id, p FROM local.db.t WHERE p < 3"
     val adaptive = RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED.legacyKey
-    val previousAdaptive = spark.conf.getOption(adaptive)
-    val conf = "spark.sql.files.maxPartitionBytes"
-    val previous = spark.conf.getOption(conf)
-    spark.conf.set(conf, "32768")
-    try {
+    withSqlConf("spark.sql.files.maxPartitionBytes" -> "32768") {
       assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
       val nativeParts = onCpu(partitions(sql))
-      spark.conf.set(adaptive, "false")
-      assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
       assert(partitions(sql) == nativeParts)
-      spark.conf.set(adaptive, "true")
-      val adaptiveParts = partitions(sql)
-      assert(adaptiveParts > nativeParts)
       val expected = onCpu(rows(sql))
-      assert(rows(sql) == expected)
-      // Keep the same Spark cap. Only a history hit can group these small files together.
-      eventually(timeout(10.seconds), interval(100.millis)) {
-        assert(partitions(sql) < adaptiveParts)
+      withSqlConf(adaptive -> "true") {
+        val adaptiveParts = partitions(sql)
+        assert(adaptiveParts > nativeParts)
+        assert(rows(sql) == expected)
+        // Keep the same Spark cap. Only a history hit can group these small files together.
+        eventually(timeout(10.seconds), interval(100.millis)) {
+          assert(partitions(sql) < adaptiveParts)
+        }
+        val learnedParts = partitions(sql)
+        def explicitParts: Int = spark.read.option("split-size", "16384").table("local.db.t")
+          .where("p < 3").select("id", "p").rdd.getNumPartitions
+        assert(onCpu(explicitParts) > learnedParts)
+        assert(explicitParts == learnedParts)
+        withSqlConf(adaptive -> "false") {
+          assert(explicitParts == learnedParts)
+          assert(rows(sql) == expected)
+        }
       }
-      val learnedParts = partitions(sql)
-      spark.conf.set(adaptive, "false")
-      assert(partitions(sql) == learnedParts)
-      assert(rows(sql) == expected)
-
-      // Read the same projection and filters with a smaller, explicit split.
-      def pinnedParts: Int = spark.read.option("split-size", "16384").table("local.db.t")
-        .where("p < 3").select("id", "p").rdd.getNumPartitions
-      val pinned = onCpu(pinnedParts)
-      assert(pinned > partitions(sql))
-      assert(pinnedParts == pinned)
-    } finally {
-      previousAdaptive.fold(spark.conf.unset(adaptive))(value => spark.conf.set(adaptive, value))
-      previous.fold(spark.conf.unset(conf))(value => spark.conf.set(conf, value))
     }
   }
 
@@ -145,22 +135,18 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
   test("adaptive packing preserves deletes and CPU rows without training scan history") {
     val sql = "SELECT id, p, pad FROM local.db.mor WHERE p < 3"
     // Iceberg packs the small files into one group. Force the GPU to separate them.
-    val conf = "spark.sql.files.maxPartitionBytes"
-    val previous = spark.conf.getOption(conf)
-    spark.conf.set(conf, "32768")
-    try {
+    withSqlConf(RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED.key -> "true",
+        "spark.sql.files.maxPartitionBytes" -> "32768") {
       assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
       val icebergParts = onCpu(partitions(sql))
       assert(partitions(sql) > icebergParts)
       assert(rows(sql) == onCpu(rows(sql)))
       val scan = spark.sql(sql).queryExecution.sparkPlan
         .collectFirst { case b: BatchScanExec => b.scan }.get
-      val gpu = new GpuSparkBatchQueryScan(scan, new RapidsConf(Map.empty[String, String]), false)
+      val gpu = new GpuSparkBatchQueryScan(scan, new RapidsConf(spark.sessionState.conf), false)
       assert(gpu.historyKey().isEmpty)
       gpu.toBatch.planInputPartitions()
       assert(!gpu.plannedForRecording)
-    } finally {
-      previous.fold(spark.conf.unset(conf))(value => spark.conf.set(conf, value))
     }
   }
 }
