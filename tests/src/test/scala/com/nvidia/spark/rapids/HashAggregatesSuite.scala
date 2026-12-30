@@ -19,11 +19,12 @@ package com.nvidia.spark.rapids
 import java.sql.Timestamp
 
 import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, HostColumnVector, Rmm}
+import com.nvidia.spark.rapids.spill.SpillFramework
 import org.apache.spark
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference,
   BindReferences, Expression, ExprId, Literal}
@@ -37,7 +38,7 @@ import org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
 import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, CudfMergeM2, GpuAggregateExpression,
   GpuAggregateFunction, GpuCheckOverflowAfterSum}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
-import org.apache.spark.sql.types.{BooleanType, DataType, DataTypes, Decimal, DecimalType, IntegerType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DataTypes, Decimal, DecimalType, IntegerType, LongType, StructField, StructType}
 
 class HashAggregatesSuite extends SparkQueryCompareTestSuite {
   test("merge M2 reduction result") {
@@ -264,6 +265,25 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
       assert(postShuffle.forceSinglePassAgg)
       assert(!postShuffle.allowSinglePassAgg)
     }, new SparkConf().set("spark.sql.adaptive.enabled", "false"))
+  }
+
+  test("a failed task leaves none of a partial aggregate's sorted input in the spill store") {
+    val conf = new SparkConf()
+      .set(RapidsConf.FORCE_SINGLE_PASS_PARTIAL_SORT_AGG.key, "true")
+      .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "1024")
+    withGpuSparkSession({ spark =>
+      val schema = StructType(Seq(StructField("k", LongType), StructField("v", LongType)))
+      val rows = spark.sparkContext.parallelize(Seq(0), numSlices = 1).flatMap { _ =>
+        Iterator.tabulate(1000)(i => Row(i.toLong, i.toLong)) ++
+          Iterator.continually[Row](throw new IllegalStateException("the input failed"))
+      }
+      val handles = SpillFramework.stores.deviceStore.numHandles
+      val error = intercept[SparkException] {
+        spark.createDataFrame(rows, schema).groupBy("k").agg(avg("v")).collect()
+      }
+      assert(error.getMessage.contains("the input failed"))
+      assertResult(handles, "batches in the store")(SpillFramework.stores.deviceStore.numHandles)
+    }, conf)
   }
 
   test("SPARK-55979: GPU aggregate references retain renamed input buffer attributes") {

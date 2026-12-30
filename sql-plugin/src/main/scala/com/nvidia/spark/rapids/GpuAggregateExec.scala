@@ -2308,13 +2308,15 @@ class DynamicGpuPartialAggregateIterator(
       inputIter
     } else {
       val sorter = new GpuSorter(ordering, inputAttrs, allMetrics)
-      GpuOutOfCoreSortIterator(inputIter,
+      val sortIter = GpuOutOfCoreSortIterator(inputIter,
         sorter,
         configuredTargetBatchSize,
         opTime = metrics.opTime,
         sortTime = metrics.sortTime,
         outputBatches = NoopMetric,
         outputRows = NoopMetric)
+      onTaskCompletion(sortIter.close())
+      sortIter
     }
 
     // After sorting we want to split the input for the project so that

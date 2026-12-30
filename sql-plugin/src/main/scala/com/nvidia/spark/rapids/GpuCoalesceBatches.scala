@@ -104,12 +104,12 @@ object ConcatAndConsumeAll {
     if (!batches.hasNext) {
       GpuColumnVector.emptyBatch(format.asJava)
     } else {
-      val batch = batches.next()
-      if (batches.hasNext) {
-        batch.close()
-        throw new IllegalStateException("Expected to only receive a single batch")
+      closeOnExcept(batches.next()) { batch =>
+        if (batches.hasNext) {
+          throw new IllegalStateException("Expected to only receive a single batch")
+        }
+        batch
       }
-      batch
     }
   }
 }
@@ -797,7 +797,8 @@ class GpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   }
 
   override def cleanupConcatIsDone(): Unit = {
-    batches.clear()
+    // A concat takes every batch first, so any left here are from a call that failed before it.
+    try batches.safeClose() finally batches.clear()
   }
 
   private var onDeck: Option[SpillableColumnarBatch] = None

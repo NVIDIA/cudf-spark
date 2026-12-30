@@ -1131,6 +1131,28 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
+  test("a failed fallback sort leaves none of its batches in the spill store") {
+    resetMocksWithAndWithoutRetry {
+      val cbs = Seq(
+        buildBatchWithPartitionedCol(1, 2, 3, 4),
+        buildBatchWithPartitionedCol(1, 2, 3, 4, 5))
+      withColumnarBatchesVerifyClosed(cbs) {
+        // One writer is allowed, so the first batch falls back and the sort reads the rest.
+        val dynamicConcurrentWriter =
+          prepareDynamicPartitionConcurrentWriter(maxWriters = 1, batchSize = 1)
+        val input = cbs.iterator ++
+          Iterator.continually[ColumnarBatch](throw new IllegalStateException("the input failed"))
+        val error = intercept[IllegalStateException] {
+          dynamicConcurrentWriter.writeWithIterator(input)
+        }
+        assert(error.getMessage == "the input failed")
+        // The abort closes what the writer holds itself, so only the sort's batches could be left.
+        dynamicConcurrentWriter.abort()
+        assertResult(0, "batches in the store")(SpillFramework.stores.deviceStore.numHandles)
+      }
+    }
+  }
+
   test("call newBatch only once when there is a failure writing") {
     // this test is to exercise the contract that the ColumnarWriteTaskStatsTracker.newBatch
     // has. When there is a retry within writeSpillableAndClose, we will guarantee that

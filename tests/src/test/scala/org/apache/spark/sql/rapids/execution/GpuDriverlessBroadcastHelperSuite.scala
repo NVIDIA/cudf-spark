@@ -21,6 +21,7 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
 import com.nvidia.spark.rapids.spill.SpillFramework
 
+import org.apache.spark.TaskKilledException
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.{ByteType, StringType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -175,6 +176,41 @@ class GpuDriverlessBroadcastHelperSuite extends RmmSparkRetrySuiteBase {
       assert(error.getMessage == "injected input failure")
       assert(column.getRefCount == 1)
       assert(SpillFramework.stores.deviceStore.numHandles == handles)
+    }
+  }
+
+  test("a kill during final verification releases the assembled batch") {
+    withResource(ColumnVector.fromBytes(1.toByte)) { column =>
+      val store = SpillFramework.stores.deviceStore
+      val before = store.numHandles
+      val killed = new TaskKilledException("cancelled during verification")
+      val input = new Iterator[ColumnarBatch] {
+        private val source = Iterator.single(batch(column))
+        override def hasNext: Boolean = {
+          // The single input leaves the store once the coalescer hands its result back.
+          if (!source.hasNext && store.numHandles == before) throw killed
+          source.hasNext
+        }
+        override def next(): ColumnarBatch = source.next()
+      }
+      val error = intercept[TaskKilledException] {
+        withResource(GpuDriverlessBroadcastHelper.assemble(
+          input, schema, output, metrics, codecConfigs, Long.MaxValue))(_ => ())
+      }
+      assert(error eq killed)
+      assertResult(before)(store.numHandles)
+      assertResult(1)(column.getRefCount)
+    }
+  }
+
+  test("verification releases the first batch if more input exists") {
+    withResource(ColumnVector.fromBytes(1.toByte)) { column =>
+      val input = Iterator.continually(batch(column))
+      val error = intercept[IllegalStateException] {
+        withResource(ConcatAndConsumeAll.getSingleBatchWithVerification(input, output))(_ => ())
+      }
+      assert(error.getMessage == "Expected to only receive a single batch")
+      assertResult(1)(column.getRefCount)
     }
   }
 

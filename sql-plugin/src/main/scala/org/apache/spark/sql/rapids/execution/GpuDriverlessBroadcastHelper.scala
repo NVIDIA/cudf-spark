@@ -17,7 +17,6 @@ package org.apache.spark.sql.rapids.execution
 
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 
 import org.apache.spark.TaskContext
@@ -41,11 +40,6 @@ private[execution] object GpuDriverlessBroadcastHelper {
       maxDecompressBatchMemory, NoopMetric, NoopMetric, NoopMetric, NoopMetric, NoopMetric,
       metrics(GpuMetric.CONCAT_TIME), metrics(GpuMetric.OP_TIME_LEGACY),
       "executor broadcast build", codecConfigs) with AutoCloseable {
-      override def cleanupConcatIsDone(): Unit = {
-        // An input failure can leave earlier batches waiting for concatenation.
-        try batches.safeClose() finally batches.clear()
-      }
-
       override def close(): Unit = {
         try cleanupConcatIsDone() finally clearOnDeck()
       }
