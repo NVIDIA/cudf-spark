@@ -73,6 +73,7 @@ jobs:
         github.actor == 'thirtiseven' ||
         github.actor == 'ttnghia' ||
         github.actor == 'viadea' ||
+        github.actor == 'WangGuangxin' ||
         github.actor == 'wbo4958' ||
         github.actor == 'winningsix' ||
         github.actor == 'wjxiz1992' ||
