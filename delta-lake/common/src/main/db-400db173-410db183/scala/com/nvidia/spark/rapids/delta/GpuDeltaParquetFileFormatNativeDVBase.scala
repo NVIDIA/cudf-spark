@@ -64,8 +64,8 @@ import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkVect
 import org.apache.spark.util.SerializableConfiguration
 
 /** Optional metadata columns emitted by cuDF's Parquet deletion-vector reader. */
-private case class DeletionVectorOutputColumns(rowIndexColumn: Option[Int] = None) {
-  def needsRowIndex: Boolean = rowIndexColumn.isDefined
+private case class DeletionVectorOutputColumns(rowIndexColumnIndex: Option[Int] = None) {
+  def needsRowIndex: Boolean = rowIndexColumnIndex.isDefined
 
   /**
    * Replaces the synthetic row-index placeholder after Parquet schema evolution. cuDF prepends
@@ -83,7 +83,7 @@ private case class DeletionVectorOutputColumns(rowIndexColumn: Option[Int] = Non
         withResource(table) { tableToClose =>
           require(rowIndexToClose.isDefined,
             "cuDF row-index output does not match the requested metadata columns")
-          val outputIndex = rowIndexColumn.get
+          val outputIndex = rowIndexColumnIndex.get
           require(outputIndex >= 0 && outputIndex < tableToClose.getNumberOfColumns,
             s"Metadata column index $outputIndex is outside the " +
               s"${tableToClose.getNumberOfColumns}-column output")
@@ -248,43 +248,6 @@ private object PhysicalRowIndexes {
           }
         }
         batch.toArray
-      }
-    }
-  }
-
-  /**
-   * Builds the indexes of already flattened file-relative ranges with a constant number of GPU
-   * operations however many ranges there are; the caller owns the result. Fragmented deletion
-   * vectors produce many short ranges, so a column per range would be needlessly expensive.
-   */
-  def buildColumn(rowGroupRanges: Array[(Long, Int)]): ColumnVector = {
-    if (rowGroupRanges.isEmpty) {
-      ColumnVector.fromLongs()
-    } else if (rowGroupRanges.length == 1) {
-      val (offset, numRows) = rowGroupRanges.head
-      withResource(Scalar.fromLong(offset))(ColumnVector.sequence(_, numRows))
-    } else {
-      // index = (range start - rows in earlier ranges) repeated for each row + position in batch
-      val shifts = new Array[Long](rowGroupRanges.length)
-      val counts = new Array[Int](rowGroupRanges.length)
-      var previousRows = 0L
-      rowGroupRanges.zipWithIndex.foreach { case ((offset, numRows), i) =>
-        shifts(i) = offset - previousRows
-        counts(i) = numRows
-        previousRows += numRows
-      }
-      // The inputs are closed as soon as the repeated shifts exist to keep the scopes shallow.
-      val repeated = withResource(ColumnVector.fromLongs(shifts: _*)) { shiftColumn =>
-        withResource(ColumnVector.fromInts(counts: _*)) { countColumn =>
-          withResource(new Table(shiftColumn))(_.repeat(countColumn))
-        }
-      }
-      withResource(repeated) { repeatedShifts =>
-        withResource(Scalar.fromLong(0L)) { zero =>
-          withResource(ColumnVector.sequence(zero, Math.toIntExact(previousRows))) { positions =>
-            repeatedShifts.getColumn(0).add(positions)
-          }
-        }
       }
     }
   }
@@ -482,7 +445,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       val rows = batchRanges.iterator.map(_._2).sum
       RmmRapidsRetryIterator.withRetryNoSplit {
         GpuSemaphore.acquireIfNecessary(TaskContext.get())
-        withResource(PhysicalRowIndexes.buildColumn(batchRanges)) { indexes =>
+        withResource(GpuParquetUtils.buildRowIndexColumn(batchRanges)) { indexes =>
           val columns = schema.fields.safeMap { field =>
             if (GpuDeltaParquetFileFormatBase.isGpuRowIndexColumn(field)) {
               GpuColumnVector.from(indexes.incRefCount(), LongType).asInstanceOf[SparkVector]
@@ -544,7 +507,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       effectiveTablePath)
   }
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -554,7 +517,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
       hadoopConf: Configuration,
       metrics: Map[String, GpuMetric])
   : PartitionedFile => Iterator[InternalRow] = {
-    super.buildReaderWithPartitionValuesAndMetrics(
+    super.buildReaderWithConstantValuesAndMetrics(
       sparkSession,
       dataSchema,
       partitionSchema,
@@ -1153,7 +1116,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
         math.min(maxGpuColumnSizeBytes, math.min(maxReadBatchSizeBytes, targetBatchSizeBytes)))
 
       indexBatches.flatMap { batch =>
-        BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+        BatchWithConstantDataUtils.addConstantRowToBatch(batch,
           partitionValues, partitionSchema, maxGpuColumnSizeBytes)
       }
     }
@@ -1247,9 +1210,9 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
           // CPU iterator progress is outside the retry; every attempt rebuilds only this batch.
           RmmRapidsRetryIterator.withRetryNoSplit {
             GpuSemaphore.acquireIfNecessary(TaskContext.get())
-            withResource(PhysicalRowIndexes.buildColumn(ranges)) { indexes =>
+            withResource(GpuParquetUtils.buildRowIndexColumn(ranges)) { indexes =>
               val columns = schema.fields.zipWithIndex.safeMap { case (field, index) =>
-                if (outputColumns.rowIndexColumn.contains(index)) {
+                if (outputColumns.rowIndexColumnIndex.contains(index)) {
                   GpuColumnVector.from(indexes.incRefCount(), field.dataType)
                     .asInstanceOf[SparkVector]
                 } else {
@@ -1260,7 +1223,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
                 new ColumnarBatch(columns, numRows)
               }
               // This helper owns batch on success and failure, and retries lazy partition columns.
-              BatchWithPartitionDataUtils.addPartitionValuesToBatch(
+              BatchWithConstantDataUtils.addConstantValuesToBatch(
                 batch, rowsPerPartition, partitionValues, partitionSchema, maxGpuColumnSizeBytes)
             }
           }
@@ -1358,7 +1321,7 @@ abstract class GpuDeltaParquetFileFormatNativeDVBase(
               batchIter.flatMap { batch =>
                 // we have to add partition values here for this batch, we already verified that
                 // its not different for all the blocks in this batch
-                BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+                BatchWithConstantDataUtils.addConstantRowToBatch(batch,
                   partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
               }
             }

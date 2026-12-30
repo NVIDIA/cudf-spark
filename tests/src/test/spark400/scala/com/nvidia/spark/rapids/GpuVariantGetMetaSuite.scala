@@ -25,11 +25,12 @@ import com.nvidia.spark.rapids.VariantApiTestFixtures._
 import org.apache.commons.io.IOUtils
 import org.scalatest.funsuite.AnyFunSuite
 
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, Literal}
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, Expression, IsNotNull, IsNull,
+  Literal}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, DecimalType, IntegerType, TimestampNTZType,
-  TimestampType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, IntegerType, MapType,
+  StringType, StructType, TimestampNTZType, TimestampType, VariantType}
 
 class GpuVariantGetMetaSuite extends AnyFunSuite {
   private def loadClass(name: String): Class[_] = Class.forName(name, false,
@@ -327,5 +328,30 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(meta.canThisBeReplaced)
     val gpuExpression = meta.convertToGpu().asInstanceOf[GpuVariantGet]
     assert(gpuExpression.cpuFallback.timeZoneId.contains("Asia/Shanghai"))
+  }
+
+  test("null checks on Variant columns run on the GPU but not as AST expressions") {
+    val conf = new RapidsConf(Map(RapidsConf.ENABLE_PROJECT_AST.key -> "true"))
+    def check(dataType: DataType, canBeAst: Boolean): Unit = {
+      val input = BoundReference(0, dataType, nullable = true)
+      Seq[Expression](IsNull(input), IsNotNull(input)).foreach { expression =>
+        withClue(expression) {
+          val meta = GpuOverrides.wrapExpr(expression, conf, None)
+          meta.tagForGpu()
+          assert(meta.canThisBeReplaced)
+          assert(meta.canThisBeAst == canBeAst)
+          // Project planning accepts any input column, so the null check itself must be excluded.
+          assert(meta.canSelfBeAst == canBeAst)
+          val planned = GpuProjectAstPlanner.wrapProjectOutputs(
+            Seq(GpuAlias(meta.convertToGpu(), "result")()), SQLConf.get,
+            enableAst = true, enableAstJit = true)
+          assert(planned.size == 1 &&
+            GpuProjectAstExpressionBase.extractTopLevel(planned.head).isDefined == canBeAst)
+        }
+      }
+    }
+    check(IntegerType, canBeAst = true)
+    Seq(VariantType, new StructType().add("v", VariantType), ArrayType(VariantType),
+      MapType(StringType, VariantType)).foreach(check(_, canBeAst = false))
   }
 }
