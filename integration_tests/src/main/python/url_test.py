@@ -28,11 +28,15 @@ url_pattern = r'((http|https|ftp)://)(([a-zA-Z][a-zA-Z0-9]{0,2}\.){0,3}([a-zA-Z]
 url_pattern_with_key = r'((http|https|ftp|file)://)(([a-z]{1,3}\.){0,3}([a-z]{1,3})\.([a-z]{1,3}))' \
             r'(:[0-9]{1,3}){0,1}(/[a-z]{1,3}){0,3}(\?[a-c]{1,3}=[a-z]{1,3}(&[a-c]{1,3}=[a-z]{1,3}){0,3}){0,1}(#([a-z]{1,3})){0,1}'
 
-edge_cases = [
+invalid_edge_cases = [
     'http://h/p?q="1"',
     "http://[::1]:x/p",
     "http://[::G]/p",
     "http://",
+    "http://host/p?q=a\u2029b",
+]
+
+edge_cases = invalid_edge_cases + [
     "userinfo@spark.apache.org/path?query=1#Ref",
     "http://foo.com/blah_blah",
     "http://foo.com/blah_blah/",
@@ -183,7 +187,8 @@ def test_parse_url_supported(data_gen, part):
 @pytest.mark.parametrize('conf', [ansi_disabled_conf, ansi_enabled_conf], ids=['non_ansi', 'ansi'])
 def test_parse_url_valid_edge_cases(conf):
     urls = ["http://user@[::1]:8080/p?q=1", "http://@host/p", "http://host:abc/p",
-            "http://host:2147483648/p", "p?a=b:c", "http://h/p?q=%221%22"]
+            "http://host:2147483648/p", "p?a=b:c", "http://h/p?q=%221%22",
+            "http://a.1b./p", "http://a.1./p", "http://1.2.3.4./p", "http://1./p"]
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.createDataFrame([(u,) for u in urls], "u string").selectExpr(
             "u", "parse_url(u, 'PROTOCOL')", "parse_url(u, 'HOST')", "parse_url(u, 'PATH')",
@@ -191,7 +196,7 @@ def test_parse_url_valid_edge_cases(conf):
         conf=conf)
 
 
-@pytest.mark.parametrize('url', ['http://h/p?q="1"', 'http://[::1]:x/p', 'http://[::G]/p', 'http://'])
+@pytest.mark.parametrize('url', invalid_edge_cases)
 @pytest.mark.parametrize(
     'expr',
     ["parse_url(u, 'HOST')", "parse_url(u, 'QUERY', 'q')", "parse_url(u, 'QUERY', k)"],
@@ -223,6 +228,21 @@ def test_parse_url_query_with_key():
             .selectExpr("a", "parse_url(a, 'QUERY', 'abc')", "parse_url(a, 'QUERY', 'a')"),
             ansi_disabled_conf  # ANSI mode failures are tested in test_parse_url_query_ansi_mode.
     )
+
+
+def test_parse_url_query_with_embedded_nul_key():
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame([("http://example.com/?a=1",)], "u string")
+            .selectExpr("parse_url(u, 'QUERY', concat('a', char(0), 'b'))"),
+        conf=ansi_enabled_conf)
+
+
+def test_parse_url_query_with_null_key_ansi():
+    rows = [("http://", None), ("http://example.com/?a=1", "a")]
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.createDataFrame(rows, "u string, k string")
+            .selectExpr("parse_url(u, 'QUERY', k)"),
+        conf=ansi_enabled_conf)
 
 
 def test_parse_url_query_ansi_mode():
