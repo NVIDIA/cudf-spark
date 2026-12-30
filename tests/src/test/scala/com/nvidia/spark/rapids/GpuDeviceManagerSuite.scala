@@ -60,6 +60,19 @@ class GpuDeviceManagerSuite extends AnyFunSuite with BeforeAndAfter {
 
   def toBytes: String => Long = ConfHelper.byteFromString(_, ByteUnit.BYTE)
 
+  test("cuDF pinned pool fallback for GPU Kudo") {
+    assertResult(toBytes("1m")) {
+      GpuDeviceManager.getCudfDefaultPinnedPoolSize(pinnedSize = 0L, gpuKudoEnabled = true)
+    }
+    assertResult(0L) {
+      GpuDeviceManager.getCudfDefaultPinnedPoolSize(pinnedSize = toBytes("1m"),
+        gpuKudoEnabled = true)
+    }
+    assertResult(0L) {
+      GpuDeviceManager.getCudfDefaultPinnedPoolSize(pinnedSize = 0L, gpuKudoEnabled = false)
+    }
+  }
+
   Seq(false, true).foreach { smallPool =>
     val suffix = if (smallPool) " with startup allocations in a small pool" else ""
     test(s"RMM pool size$suffix") {
