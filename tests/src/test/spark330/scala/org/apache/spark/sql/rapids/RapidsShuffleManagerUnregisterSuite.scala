@@ -85,7 +85,8 @@ class RapidsShuffleManagerUnregisterSuite extends AnyFunSuite with MockitoSugar 
       catalog.registerShuffle(2)
       manager.unregisterGpuShuffle(1)
       manager.unregisterGpuShuffle(2)
-      assert(catalog.hasActiveShuffle(1) && !catalog.hasActiveShuffle(2))
+      assert(catalog.hasActiveShuffle(1))
+      assert(!catalog.hasActiveShuffle(2))
     } finally {
       GpuShuffleEnv.shutdown()
       SparkEnv.set(previous)
