@@ -414,7 +414,7 @@ class MultithreadedShuffleBufferCatalog extends Logging {
    * Unregister a shuffle and clean up all associated data.
    *
    * @param shuffleId the shuffle ID to unregister
-   * @return optional cleanup statistics (None if this catalog has no data for the shuffle)
+   * @return statistics if this catalog had any published map outputs, even if they were empty
    */
   def unregisterShuffle(shuffleId: Int): Option[ShuffleCleanupStats] = {
     // Close the registration in the same step that detaches it, so a writer that looked it up
@@ -424,6 +424,7 @@ class MultithreadedShuffleBufferCatalog extends Logging {
       outputs = state.close()
       null
     })
+    if (outputs.isEmpty) return None
 
     // Collect unique handles and gather statistics before closing
     val closedHandles = new HashSet[SpillablePartialFileHandle]()
@@ -461,14 +462,8 @@ class MultithreadedShuffleBufferCatalog extends Logging {
       s"handles, bytesFromMemory=$bytesFromMemory, bytesFromDisk=$bytesFromDisk, " +
       s"numExpansions=$numExpansions, numSpills=$numSpills, numForcedFileOnly=$numForcedFileOnly")
 
-    // Return statistics if we had any data
-    if (bytesFromMemory > 0 || bytesFromDisk > 0 ||
-        numExpansions > 0 || numSpills > 0 || numForcedFileOnly > 0) {
-      Some(ShuffleCleanupStats(shuffleId, bytesFromMemory, bytesFromDisk,
-        numExpansions, numSpills, numForcedFileOnly))
-    } else {
-      None
-    }
+    Some(ShuffleCleanupStats(shuffleId, bytesFromMemory, bytesFromDisk,
+      numExpansions, numSpills, numForcedFileOnly))
   }
 
   private def closeHandles(shuffleId: Int, handles: Seq[SpillablePartialFileHandle]): Unit = {

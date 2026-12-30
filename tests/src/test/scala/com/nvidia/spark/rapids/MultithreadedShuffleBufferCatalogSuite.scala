@@ -554,6 +554,20 @@ class MultithreadedShuffleBufferCatalogSuite
     catalog.unregisterShuffle(1)
   }
 
+  test("cleanup reports a published empty map output but not a registration without output") {
+    val catalog = new MultithreadedShuffleBufferCatalog()
+    catalog.registerShuffle(1)
+    catalog.registerShuffle(2)
+    val empty = new MapOutputSegments.Builder().build()
+    catalog.publishMapOutputOrFail(1, 0L, empty, 2)
+    // A repeat publish of the same map ID keeps the empty output.
+    catalog.publishMapOutputOrFail(1, 0L, empty, 2)
+
+    assertResult(Some(ShuffleCleanupStats(1, 0L, 0L)))(catalog.unregisterShuffle(1))
+    assertResult(None)(catalog.unregisterShuffle(1))
+    assertResult(None)(catalog.unregisterShuffle(2))
+  }
+
   test("the writer's publish fails the task after cleanup and closes its output") {
     val catalog = new MultithreadedShuffleBufferCatalog()
     val handle = createMockHandle()
