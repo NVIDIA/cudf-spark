@@ -25,6 +25,7 @@ import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.GpuMetric.{DEBUG_LEVEL, ESSENTIAL_LEVEL, MODERATE_LEVEL}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry}
+import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
 import com.nvidia.spark.rapids.shims.{GpuHashPartitioning, GpuRangePartitioning, ShimUnaryExecNode, ShuffleOriginUtil, SparkShimImpl}
 
@@ -504,14 +505,25 @@ object GpuShuffleExchangeExecBase {
           private var partitioned: Array[(ColumnarBatch, Int)] = _
           private var at = 0
           private val mutablePair = new MutablePair[Int, ColumnarBatch]()
+
+          private def closePartitioned(): Unit = {
+            val finished = partitioned
+            // cleared first, so that no batch is closed twice if one of the closes throws
+            partitioned = null
+            at = 0
+            if (finished != null) {
+              finished.map(_._1).safeClose()
+            }
+          }
+
+          // The writer only borrows these batches. When it fails or its task is killed part-way
+          // through an array, no later call advances this iterator past the array to close it.
+          Option(TaskContext.get()).foreach(tc => onTaskCompletion(tc)(closePartitioned()))
+
           private def rangeInput[T](body: => T): T =
             RangeInputBatching.withRangeInput(useRangeInputBatching)(body)
           private def partNextBatch(): Unit = {
-            if (partitioned != null) {
-              partitioned.map(_._1).safeClose()
-              partitioned = null
-              at = 0
-            }
+            closePartitioned()
             // Try to fill partitionedIter from iter if it's empty
             if (!partitionedIter.hasNext && rangeInput(iter.hasNext)) {
               var batch = rangeInput(iter.next())

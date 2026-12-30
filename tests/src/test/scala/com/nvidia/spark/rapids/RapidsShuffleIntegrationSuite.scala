@@ -24,6 +24,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.util.Try
 import scala.util.control.NonFatal
 
+import ai.rapids.cudf.Rmm
 import com.nvidia.spark.rapids.shims.SparkShimImpl
 import com.nvidia.spark.rapids.spill.SpillFramework
 import org.scalatest.BeforeAndAfterEach
@@ -916,8 +917,8 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
     }
   }
 
-  test("a cancelled query's writer that outlives the query's end leaves no catalog entry once " +
-      "the reclaim removes its shuffle") {
+  test("a cancelled query's writer that outlives the query's end leaves no catalog entry and no " +
+      "device memory once the reclaim removes its shuffle") {
     resetHeldWriters()
     // Spark 4 interrupts a cancelled query's running tasks by default, and the held writer
     // stands for one that the interrupt does not stop
@@ -925,6 +926,7 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
       Map("spark.sql.execution.interruptOnCancel" -> "false"))
     val store = SpillFramework.stores.deviceStore
     val handlesBefore = store.numHandles
+    val deviceBytesBefore = Rmm.getTotalBytesAllocated
     // one map task, so no task waits for another and no GPU semaphore permit can block the test
     val df = spark.range(0, 100, 1, 1).select(holdWriterUdf(col("id")).as("b"))
       .repartition(2, col("b"))
@@ -961,12 +963,13 @@ class RapidsShuffleIntegrationSuite extends AnyFunSuite with BeforeAndAfterEach 
         drain(listener)
         assertResult(1, "map tasks that ended")(mapTaskEnds)
       }
-      // this checks the catalog and the device store, not the exchange's current split
       assert(!GpuShuffleEnv.getCatalog.hasActiveShuffle(heldId),
         s"the held writer registered shuffle $heldId again")
       assertResult((0, 0, 0), "bufferIdToHandle, tableMap and block lists")(
         GpuShuffleEnv.getCatalog.bookkeepingSizes)
       assertResult(handlesBefore, "handles the device store tracks")(store.numHandles)
+      // the writer's add failed, so the split it was given is the exchange's to close
+      assertResult(deviceBytesBefore, "device bytes allocated")(Rmm.getTotalBytesAllocated)
     } finally {
       RapidsShuffleIntegrationSuite.releaseWriters.countDown()
       RapidsShuffleIntegrationSuite.holdWriters = false

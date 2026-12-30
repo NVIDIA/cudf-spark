@@ -22,10 +22,13 @@ import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import ai.rapids.cudf.{JCudfSerialization, Table}
 import com.nvidia.spark.rapids._
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 import com.nvidia.spark.rapids.shims.GpuHashPartitioning
+import org.scalatest.concurrent.Eventually.eventually
+import org.scalatest.concurrent.PatienceConfiguration.Timeout
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{HashPartitioner, MapOutputTrackerMaster, ShuffleDependency, SparkConf, SparkEnv, SparkException, TaskContext}
 import org.apache.spark.rdd.{DeterministicLevel, MapPartitionsRDD, RDD}
@@ -37,6 +40,7 @@ import org.apache.spark.sql.catalyst.plans.physical.RoundRobinPartitioning
 import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleReadMetricsReporter, SQLShuffleWriteMetricsReporter}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.rapids.GpuShuffleEnv
+import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.METRIC_DATA_SIZE
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.LongAccumulator
@@ -91,6 +95,33 @@ object GpuRoundRobinShuffleSuite {
       }
     }
   }
+
+  /** What `refuseOnePartition` handed out last, held here so that no GC can free it. */
+  @volatile private var handedOut: Seq[ColumnarBatch] = Seq.empty
+
+  /** Swaps the third partition for the GPU input itself, which no RAPIDS writer accepts. */
+  private def refuseOnePartition: GpuRoundRobinPartitioning = new GpuRoundRobinPartitioning(4) {
+    override def columnarEvalAny(batch: ColumnarBatch): Any = {
+      // partitioning closes its input, so the swap needs a reference of its own
+      val refused = GpuColumnVector.incRefCounts(batch)
+      val parts = closeOnExcept(refused) { _ =>
+        super.columnarEvalAny(batch).asInstanceOf[Array[(ColumnarBatch, Int)]]
+      }
+      val replaced = parts(2)._1
+      parts(2) = (refused, parts(2)._2)
+      closeOnExcept(parts.map(_._1)) { batches =>
+        handedOut = batches.toSeq
+        withResource(replaced)(_ => parts)
+      }
+    }
+  }
+
+  /** The references that a batch still holds on its memory, which is 0 once it is closed. */
+  private def openReferences(batch: ColumnarBatch): Int = batch.column(0) match {
+    case sliced: SlicedGpuColumnVector => sliced.getBase.getRefCount
+    case buffer: WithTableBuffer => Option(buffer.getTableBuffer).map(_.getRefCount).getOrElse(0)
+    case gpu: GpuColumnVector => gpu.getBase.getRefCount
+  }
 }
 
 // Block Java result decoding on the driver until the scheduler has retried the map stage.
@@ -102,7 +133,8 @@ class RoundRobinShuffleResult(val rows: Array[Long]) extends Serializable {
 }
 
 class GpuRoundRobinShuffleSuite extends SparkQueryCompareTestSuite {
-  import GpuRoundRobinShuffleSuite.{fetchFailure, loseOutput, splitOnce}
+  import GpuRoundRobinShuffleSuite.{fetchFailure, handedOut, loseOutput, openReferences,
+    refuseOnePartition, splitOnce}
 
   private def conf(sortBefore: Boolean): SparkConf = new SparkConf()
     .set("spark.sql.execution.sortBeforeRepartition", sortBefore.toString)
@@ -112,7 +144,8 @@ class GpuRoundRobinShuffleSuite extends SparkQueryCompareTestSuite {
       batchSizes: Seq[Int],
       partitioning: GpuPartitioning = GpuRoundRobinPartitioning(4),
       inputLevel: DeterministicLevel.Value = DeterministicLevel.DETERMINATE,
-      trackOpTime: Boolean = false): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+      trackOpTime: Boolean = false,
+      rapidsWriter: Boolean = false): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val input = new MapPartitionsRDD[ColumnarBatch, Int](
       spark.sparkContext.parallelize(0 until 8, 8), (_, index, _) => {
         if (index != 7) {
@@ -130,23 +163,27 @@ class GpuRoundRobinShuffleSuite extends SparkQueryCompareTestSuite {
       }) {
       override protected def getOutputDeterministicLevel: DeterministicLevel.Value = inputLevel
     }
-    dependency(spark, input, partitioning, trackOpTime)
+    dependency(spark, input, partitioning, trackOpTime, rapidsWriter)
   }
 
   private def dependency(
       spark: SparkSession,
       input: RDD[ColumnarBatch],
       partitioning: GpuPartitioning,
-      trackOpTime: Boolean): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
+      trackOpTime: Boolean,
+      rapidsWriter: Boolean): ShuffleDependency[Int, ColumnarBatch, ColumnarBatch] = {
     val metrics = Map[String, GpuMetric]().withDefaultValue(NoopMetric)
     GpuShuffleExchangeExecBase.prepareBatchShuffleDependency(input,
       Seq(AttributeReference("id", IntegerType, nullable = false)()), partitioning,
       Array(IntegerType),
       new GpuColumnarBatchSerializer(metrics, Array(IntegerType), ShuffleKudoMode.CPU,
         useKudo = false, kudoMeasureBufferCopy = false),
-      useGPUShuffle = false, useMultiThreadedShuffle = false,
+      useGPUShuffle = rapidsWriter && partitioning.usesGPUShuffle,
+      useMultiThreadedShuffle = rapidsWriter && partitioning.usesMultiThreadedShuffle,
       rangeInputBatchingEnabled = false, metrics,
-      SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(spark.sparkContext), Map.empty,
+      SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(spark.sparkContext),
+      Map(METRIC_DATA_SIZE ->
+        GpuMetric.wrap(SQLMetrics.createMetric(spark.sparkContext, METRIC_DATA_SIZE))),
       opTimeNewShuffleWrite = if (trackOpTime) Some(NoopMetric) else None)
   }
 
@@ -262,7 +299,8 @@ class GpuRoundRobinShuffleSuite extends SparkQueryCompareTestSuite {
               })
             }
           })
-        val dep = dependency(spark, input, GpuRoundRobinPartitioning(4), trackOpTime = true)
+        val dep = dependency(spark, input, GpuRoundRobinPartitioning(4), trackOpTime = true,
+          rapidsWriter = false)
         val rows = shuffledRows(spark, dep)
         // A serializability check must not mark a reader as submitted or retain a prior snapshot.
         SparkEnv.get.closureSerializer.newInstance().serialize(rows)
@@ -480,6 +518,37 @@ class GpuRoundRobinShuffleSuite extends SparkQueryCompareTestSuite {
           }
         }
       }, conf(sortBefore))
+    }
+  }
+
+  Seq("UCX" -> "none", "UCX" -> "copy", "MULTITHREADED" -> "none").foreach { case (mode, codec) =>
+    test(s"a $mode writer that fails part-way through a batch leaves no partition open, " +
+        s"codec=$codec") {
+      // a shuffle manager is fixed when its SparkContext starts, so this starts one of its own
+      TestUtils.withGpuSparkSession(conf(sortBefore = false)
+          .set("spark.shuffle.manager", GpuShuffleEnv.RAPIDS_SHUFFLE_CLASS)
+          .set(RapidsConf.SHUFFLE_MANAGER_MODE.key, mode)
+          .set(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, codec)) { spark =>
+        assert(GpuShuffleEnv.isRapidsShuffleAvailable(new RapidsConf(spark.sparkContext.getConf)))
+        try {
+          val dep = dependency(spark, Seq(800), refuseOnePartition, rapidsWriter = true)
+          val error = intercept[SparkException] {
+            scala.concurrent.Await.result(spark.sparkContext.submitMapStage(dep),
+              scala.concurrent.duration.Duration.Inf)
+          }
+          assert(error.getMessage.contains("Unexpected column type"), error)
+          assert(handedOut.size >= 4, "the writer had no partition left to write")
+          assertResult(codec != "none", "whether the partitions were compressed")(
+            handedOut.exists(GpuCompressedColumnVector.isBatchCompressed))
+          // MULTITHREADED's compression threads can hold their own references a moment longer
+          eventually(Timeout(Span(10, Seconds))) {
+            assertResult(handedOut.map(_ => 0), "references left on each partition")(
+              handedOut.map(openReferences))
+          }
+        } finally {
+          handedOut = Seq.empty
+        }
+      }
     }
   }
 }
