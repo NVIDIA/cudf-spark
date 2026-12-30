@@ -104,13 +104,15 @@ public final class GsmConf {
 
     /** Pinned bytes GSM ingest may borrow (default {@code #pinnedPoolSize()}). A larger budget
      *  admits work that preferPinned silently serves from pageable memory the pinned pool does
-     *  not account for. */
+     *  not account for. 0 admits one ingest slab at a time, so pinnedPoolSize 0 without this key
+     *  does too. */
     public long ingestBudgetBytes() {
         return byteConf(INGEST_BUDGET_BYTES_KEY, String.valueOf(pinnedPoolSize()));
     }
 
     /** Compressed block cache limit in MiB. The default is {@code pageablePoolBytes} in MiB when
-     *  that is set, else 28000. 0 holds no compressed block in memory: see
+     *  that is set, else 28000. 0 holds no compressed block in memory. A pageable pool created
+     *  elsewhere must be at least this large: see
      *  {@code com.nvidia.spark.rapids.gsm.store.CompressedBlockCache}. */
     public int maxCompressedCachedMb() {
         String pageable = resolve(PAGEABLE_POOL_BYTES_KEY, null);
