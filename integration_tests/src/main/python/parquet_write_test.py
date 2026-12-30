@@ -1166,8 +1166,16 @@ def test_parquet_write_partitioned_pre_sorted_non_default_order(
         conf=conf)
 
 
-@pytest.mark.skipif(is_before_spark_340(),
-                    reason='V1Writes foldable partition ordering elimination requires Spark 3.4+')
+def _has_spark_53738():
+    # SPARK-53738 eliminates foldable/constant partition columns from V1Writes required sort order
+    # starting in Spark 3.5.8, 4.0.2, and 4.1.0+.
+    ver = spark_version_tuple()
+    return ((3, 5, 8) <= ver < (4, 0, 0)) or (ver >= (4, 0, 2))
+
+
+@pytest.mark.skipif(not _has_spark_53738(),
+                    reason='SPARK-53738 foldable partition ordering elimination requires '
+                           'Spark 3.5.8+, 4.0.2+, or 4.1.0+')
 def test_parquet_write_constant_partition_no_extra_sort(spark_tmp_path):
     # With a constant partition column, V1Writes eliminates the partition column from the
     # required sort order. GPU writes must not insert a sort on the constant partition column
@@ -1335,3 +1343,71 @@ def test_parquet_write_binary_partition_column(spark_tmp_path, max_concurrent_wr
         lambda spark, path: spark.read.parquet(path),
         spark_tmp_path + '/PARQUET_BINARY_PART_NULL',
         conf=conf)
+
+
+@ignore_order
+@pytest.mark.parametrize('aqe_enabled', ['true', 'false'], ids=['aqe_on', 'aqe_off'])
+@pytest.mark.parametrize('stable_sort', ['false', 'true'], ids=['ooc_sort', 'stable_sort'])
+@pytest.mark.parametrize('key_type', ['int', 'string'])
+def test_parquet_write_sort_merge_join_partitioned_by_join_key(
+        spark_tmp_path, aqe_enabled, stable_sort, key_type):
+    # Spark omits the write sort when CPU SortMergeJoinExec already satisfies partitionBy(<join key>),
+    # but RAPIDS replaces SortMergeJoinExec with unordered GpuShuffledHashJoinExec. GPU writes must
+    # re-insert a sort so GpuDynamicPartitionDataSingleWriter does not hit FileAlreadyExistsException.
+    conf = {
+        'spark.sql.autoBroadcastJoinThreshold': '-1',
+        'spark.sql.adaptive.enabled': aqe_enabled,
+        'spark.sql.shuffle.partitions': '2',
+        'spark.sql.maxConcurrentOutputFileWriters': '0',
+        'spark.cudf.sql.stableSort.enabled': stable_sort,
+    }
+
+    def make_join(spark):
+        key_expr = f.col('k').cast('string') if key_type == 'string' else f.col('k')
+        left = spark.range(0, 400, 1, 2).select(
+            ((f.col('id') * 37) % 19).alias('k'),
+            f.col('id').alias('lv'),
+        ).select(key_expr.alias('k'), f.col('lv'))
+        right = spark.range(0, 100, 1, 2).select(
+            ((f.col('id') * 13) % 19).alias('k'),
+            f.col('id').alias('rv'),
+        ).select(key_expr.alias('k'), f.col('rv'))
+        return left.join(right, 'k')
+
+    def do_write_join_key(spark, path):
+        make_join(spark).write.mode('overwrite').partitionBy('k').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write_join_key,
+        lambda spark, path: spark.read.parquet(path),
+        spark_tmp_path + '/PARQUET_SMJ_PART_JOIN_KEY',
+        conf=conf)
+
+    # Constant partition column combined with join key must still sort on GPU when SMJ loses order.
+    def do_write_const_and_join_key(spark, path):
+        make_join(spark).withColumn('dt', f.lit('2026-01-01')) \
+            .write.mode('overwrite').partitionBy('dt', 'k').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write_const_and_join_key,
+        lambda spark, path: spark.read.parquet(path),
+        spark_tmp_path + '/PARQUET_SMJ_PART_CONST_AND_KEY',
+        conf=conf)
+
+    # Constant partition column alone over a SMJ on an unrelated key must still skip sorting
+    # on Spark versions with SPARK-53738.
+    if _has_spark_53738() and aqe_enabled == 'false' and stable_sort == 'false' and key_type == 'int':
+        no_sort_path = spark_tmp_path + '/PARQUET_SMJ_CONST_ONLY'
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCaptureWithWritePlans()
+        try:
+            with_gpu_session(
+                lambda spark: make_join(spark).withColumn('dt', f.lit('2026-01-01'))
+                    .write.mode('overwrite').partitionBy('dt').parquet(no_sort_path),
+                conf=conf)
+            plans = callback.getResultsWithTimeout(10000)
+            assert len(plans) > 0
+            assert not any(callback.contains(plan, 'GpuSortExec') for plan in plans), \
+                f'Unexpected GpuSortExec in SMJ constant-only partition write: {[str(p) for p in plans]}'
+        finally:
+            callback.endCapture()

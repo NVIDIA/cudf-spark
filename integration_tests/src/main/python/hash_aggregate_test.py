@@ -3776,3 +3776,29 @@ def test_sort_aggregate_streamed_broadcast_join_preserves_order():
             'spark.cudf.sql.exec.BroadcastHashJoinExec': 'false',
         })
 
+
+@ignore_order
+def test_sort_aggregate_grouping_key_not_selected():
+    # String max() plans SortAggregateExec on all Spark versions.
+    # Verify:
+    # 1) Spark 3.5-4.1 LazyList in sameOrderExpressions is materialized so GpuSortExec serializes.
+    # 2) Spark 3.3 unprojected grouping keys in outputOrdering do not fail binding or sort on
+    #    non-leading keys when an earlier grouping key is omitted from the output.
+    def make_df(spark):
+        return spark.range(0, 200, 1, 2).select(
+            ((f.col("id") * 37) % 23).alias("k1"),
+            ((f.col("id") * 17) % 7).alias("k2"),
+            f.col("id").cast("string").alias("s"),
+        )
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).groupBy("k1").agg(f.max("s").alias("ms")))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).groupBy("k1").agg(f.max("s").alias("ms")).select("ms"))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).groupBy("k1", "k2")
+        .agg(f.max("s").alias("ms")).select("k1", "ms"))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).groupBy("k1", "k2")
+        .agg(f.max("s").alias("ms")).select("k2", "ms"))
+

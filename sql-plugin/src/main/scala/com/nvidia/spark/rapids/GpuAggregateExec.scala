@@ -1993,12 +1993,27 @@ class GpuSortAggregateExecMeta(
   extends GpuTypedImperativeSupportedAggregateExecMeta(agg,
     agg.requiredChildDistributionExpressions, conf, parent, rule) {
 
+  private lazy val outputOrderingToPreserve: Seq[SortOrder] = {
+    // Keep only the leading orderings whose expressions only reference attributes present in
+    // agg.outputSet (Spark 3.3 retains unprojected grouping keys in outputOrdering), and
+    // materialize sameOrderExpressions to strict Lists (Spark 3.5-4.1 may hold Stream/LazyList).
+    val outputSet = agg.outputSet
+    agg.outputOrdering.iterator.map { so =>
+      val validExprs = so.children.filter(_.references.subsetOf(outputSet))
+      if (validExprs.nonEmpty) {
+        Some(so.copy(child = validExprs.head, sameOrderExpressions = validExprs.tail.toList))
+      } else {
+        None
+      }
+    }.takeWhile(_.isDefined).flatten.toList
+  }
+
   private lazy val preserveOutputOrdering: Boolean =
-    agg.outputOrdering.nonEmpty && GpuSortAggregateExecMeta.needsOutputOrdering(parent, agg)
+    outputOrderingToPreserve.nonEmpty && GpuSortAggregateExecMeta.needsOutputOrdering(parent, agg)
 
   private lazy val outputOrderingMeta: Seq[BaseExprMeta[SortOrder]] =
     if (preserveOutputOrdering) {
-      agg.outputOrdering.map(GpuOverrides.wrapExpr(_, conf, Some(this)))
+      outputOrderingToPreserve.map(GpuOverrides.wrapExpr(_, conf, Some(this)))
     } else {
       Nil
     }
@@ -2074,7 +2089,7 @@ class GpuSortAggregateExecMeta(
         global = false,
         hashAgg,
         if (conf.stableSort) FullSortSingleBatch else OutOfCoreSort
-      )(agg.outputOrdering)
+      )(outputOrderingToPreserve)
     } else {
       hashAgg
     }

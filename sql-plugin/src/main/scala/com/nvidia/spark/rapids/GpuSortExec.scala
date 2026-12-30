@@ -61,11 +61,20 @@ class GpuSortMeta(
       sort.global,
       childPlans.head.convertIfNeeded(),
       if (conf.stableSort) FullSortSingleBatch else OutOfCoreSort
-    )(sort.sortOrder)
+    )(GpuSortExec.materializeSortOrder(sort.sortOrder))
   }
 }
 
 object GpuSortExec {
+  /**
+   * Ensure `SortOrder` sequences and their `sameOrderExpressions` are strict `List`s so they
+   * cannot hold Scala `Stream`/`LazyList` instances (produced by Spark 3.5-4.1
+   * `AliasAwareQueryOutputOrdering`) that fail task serialization.
+   */
+  def materializeSortOrder(order: Seq[SortOrder]): Seq[SortOrder] = {
+    order.map(so => so.copy(sameOrderExpressions = so.sameOrderExpressions.toList)).toList
+  }
+
   def targetSize(sqlConf: SQLConf): Long = {
     val batchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sqlConf)
     targetSize(batchSize)

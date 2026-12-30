@@ -174,22 +174,41 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
       //       +- Sort // already sorted (or omitted by V1Writes when ordering is already satisfied
       //               // or partition columns are constant/foldable)
       //         +- Sub plan
-      // No need to sort again when executing `WriteFiles`.
-      val writeFiles = plan.asInstanceOf[GpuWriteFilesExec]
+      val writeFiles = writeFilesOpt.get
       // build `WriteFilesSpec` for `WriteFiles`
-      val concurrentOutputWriterSpecFunc = if (orderingMatched) {
+      val (planForWrites, concurrentOutputWriterSpecFunc) = if (orderingMatched) {
         // SPARK-58444: an already ordered input can use a single dynamic partition writer.
-        (_: SparkPlan) => None
+        (writeFiles, (_: SparkPlan) => None)
       } else {
-        (p: SparkPlan) => {
-          // Using Internal method: simple SortOrder expressions for file writing
-          val orderingExpr = GpuBindReferences.bindReferencesNoMetrics(requiredOrdering
-            .map(attr => SortOrder(attr, Ascending)), outputSpec.outputColumns)
-          // this sort plan does not execute, only use its output
-          val sortPlan = createSortPlan(p, orderingExpr, useStableSort, statsTrackers)
-          val batchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sparkSession.sessionState.conf)
-          GpuWriteFiles.createConcurrentOutputWriterSpec(sparkSession, sortColumns,
-            sortPlan.output, batchSize, orderingExpr)
+        // Using Internal method: simple SortOrder expressions for file writing
+        val orderingExpr = GpuBindReferences.bindReferencesNoMetrics(requiredOrdering
+          .map(attr => SortOrder(attr, Ascending)), outputSpec.outputColumns)
+        val batchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sparkSession.sessionState.conf)
+        val concurrentSpec = GpuWriteFiles.createConcurrentOutputWriterSpec(
+          sparkSession, sortColumns, writeFiles.child.output, batchSize, orderingExpr)
+        if (concurrentSpec.isDefined) {
+          (writeFiles, (_: SparkPlan) => concurrentSpec)
+        } else {
+          // If the CPU child satisfied part or all of the required ordering (e.g., SortMergeJoin
+          // or BroadcastHashJoin) and the GPU replacement lost it, insert a GPU sort. When the
+          // CPU child itself did not satisfy the remaining ordering (e.g., V1Writes eliminated
+          // constant/foldable partition columns via SPARK-53738), skip sorting.
+          val cpuMatchedOrdering = GpuV1WriteUtils.matchedRequiredOrdering(
+            cpuRequiredOrdering, writeFiles.cpuChildOrdering)
+          val gpuChildLostRequiredOrdering = cpuMatchedOrdering.nonEmpty &&
+            !GpuV1WriteUtils.isOrderingMatched(cpuMatchedOrdering, actualOrdering)
+          if (gpuChildLostRequiredOrdering) {
+            val sortInput = if (useStableSort) {
+              GpuCoalesceBatches(writeFiles.child, RequireSingleBatch)
+            } else {
+              writeFiles.child
+            }
+            val sortPlan = createSortPlan(
+              sortInput, orderingExpr, useStableSort, statsTrackers)
+            (writeFiles.copy(child = sortPlan)(writeFiles.cpuChildOrdering), (_: SparkPlan) => None)
+          } else {
+            (writeFiles, (_: SparkPlan) => None)
+          }
         }
       }
       val writeSpec = GpuWriteFilesSpec(
@@ -197,7 +216,7 @@ trait GpuFileFormatWriterBase extends Serializable with Logging {
         committer = committer,
         concurrentOutputWriterSpecFunc = concurrentOutputWriterSpecFunc
       )
-      executeWrite(sparkSession, writeFiles, writeSpec, job)
+      executeWrite(sparkSession, planForWrites, writeSpec, job)
     } else {
       // In this path, Spark version is less than 340 or 'spark.sql.optimizer.plannedWrite.enabled'
       // is disabled, should sort the data if necessary.

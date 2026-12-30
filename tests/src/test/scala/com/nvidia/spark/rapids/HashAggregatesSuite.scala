@@ -2380,4 +2380,28 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
            |   group by longs
            |""".stripMargin)
   }
+
+  IGNORE_ORDER_testSparkResultsAreEqual(
+    "SortAggregate string max without selecting grouping key",
+    firstDf,
+    repart = 2,
+    skipCanonicalizationCheck = true) {
+    // skip canonicalization check because Spark uses SortAggregate, which does not have
+    // deterministic canonicalization in this case, and we replace it with HashAggregate.
+    frame =>
+      frame.createOrReplaceTempView("sortAggUnselectedKeyTable")
+      frame.sparkSession.sql(
+        "SELECT max(c0) FROM sortAggUnselectedKeyTable GROUP BY c2")
+  }
+
+  IGNORE_ORDER_testSparkResultsAreEqual(
+    "SortAggregate string max with grouping key selected",
+    firstDf,
+    repart = 2,
+    skipCanonicalizationCheck = true) {
+    frame =>
+      frame.createOrReplaceTempView("sortAggSelectedKeyTable")
+      frame.sparkSession.sql(
+        "SELECT c2, max(c0) FROM sortAggSelectedKeyTable GROUP BY c2")
+  }
 }

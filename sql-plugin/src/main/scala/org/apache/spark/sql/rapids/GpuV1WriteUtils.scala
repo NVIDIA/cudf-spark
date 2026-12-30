@@ -39,6 +39,28 @@ object GpuV1WriteUtils {
       }
   }
 
+  /**
+   * Match elements of `requiredOrdering` in order against a prefix of `outputOrdering`.
+   * On Spark versions with SPARK-53738, V1Writes eliminates foldable/constant expressions from
+   * `requiredOrdering`, so the remaining non-foldable subsequence matches a prefix of the CPU
+   * child's `outputOrdering`.
+   */
+  def matchedRequiredOrdering(
+      requiredOrdering: Seq[Expression],
+      outputOrdering: Seq[SortOrder]): Seq[Expression] = {
+    val matched = scala.collection.mutable.ArrayBuffer.empty[Expression]
+    var actualIdx = 0
+    requiredOrdering.foreach { requiredOrder =>
+      if (actualIdx < outputOrdering.length &&
+          outputOrdering(actualIdx).satisfies(
+            outputOrdering(actualIdx).copy(child = requiredOrder))) {
+        matched += requiredOrder
+        actualIdx += 1
+      }
+    }
+    matched.toSeq
+  }
+
   /** A function that converts the empty string to null for partition values. */
   case class GpuEmpty2Null(child: Expression) extends GpuUnaryExpression {
     override def nullable: Boolean = true
