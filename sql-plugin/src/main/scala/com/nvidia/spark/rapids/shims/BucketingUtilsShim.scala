@@ -19,7 +19,8 @@ package com.nvidia.spark.rapids.shims
 import com.nvidia.spark.rapids.RapidsMeta
 
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BitwiseAnd, Expression, HiveHash, Literal, Pmod}
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.execution.datasources.BucketingUtils
 import org.apache.spark.sql.rapids.{BucketIdMetaUtils, GpuWriterBucketSpec}
 
@@ -44,6 +45,25 @@ object BucketingUtilsShim {
         val bucketIdExpression = GpuHashPartitioning(bucketColumns, spec.numBuckets)
           .partitionIdExpression
         GpuWriterBucketSpec(bucketIdExpression, (_: Int) => "")
+      }
+    }
+  }
+
+  /**
+   * Build the CPU bucket ID expression matching Spark's `V1WritesUtils.getWriterBucketSpec`,
+   * for comparing against `SparkPlan.outputOrdering` (which holds CPU expressions).
+   */
+  def getCpuBucketIdExpression(
+      bucketSpec: Option[BucketSpec],
+      dataColumns: Seq[Attribute],
+      options: Map[String, String]): Option[Expression] = {
+    bucketSpec.map { spec =>
+      val bucketColumns = spec.bucketColumnNames.map(c => dataColumns.find(_.name == c).get)
+      if (isHiveHashBucketing(options)) {
+        val hashId = BitwiseAnd(HiveHash(bucketColumns), Literal(Int.MaxValue))
+        Pmod(hashId, Literal(spec.numBuckets))
+      } else {
+        HashPartitioning(bucketColumns, spec.numBuckets).partitionIdExpression
       }
     }
   }

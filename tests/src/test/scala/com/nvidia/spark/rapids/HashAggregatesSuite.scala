@@ -591,17 +591,20 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
 
         gpuPlan match {
           case WholeStageCodegenExec(GpuColumnarToRowExec(plan, _)) =>
+            assert(plan.isInstanceOf[GpuSortExec])
             assert(plan.children.head.isInstanceOf[GpuHashAggregateExec])
             assert(gpuPlan.find(_.isInstanceOf[SortAggregateExec]).isEmpty)
             assert(gpuPlan.children.forall(exec => exec.isInstanceOf[GpuExec]))
 
           case GpuColumnarToRowExec(plan, _) => // Codegen disabled
-            assert(plan.isInstanceOf[GpuHashAggregateExec])
+            assert(plan.isInstanceOf[GpuSortExec])
+            val aggPlan = plan.children.head
+            assert(aggPlan.isInstanceOf[GpuHashAggregateExec])
             // if local aggregate being folded, child of (Complete)Aggregate becomes GpuSort
             if (df.sparkSession.conf.get(RapidsConf.ENABLE_FOLD_LOCAL_AGGREGATE.key) == "true") {
-              assert(plan.children.head.isInstanceOf[GpuSortExec])
+              assert(aggPlan.children.head.isInstanceOf[GpuSortExec])
             } else {
-              val child = plan.children.head
+              val child = aggPlan.children.head
               assert(child.isInstanceOf[GpuHashAggregateExec] ||
                 (cmpSparkVersion(4, 3, 0) >= 0 && child.isInstanceOf[GpuSortExec]))
             }
@@ -645,13 +648,15 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
 
         gpuPlan match {
           case WholeStageCodegenExec(GpuColumnarToRowExec(plan, _)) =>
-            assert(plan.children.head.isInstanceOf[GpuSortExec])
+            assert(plan.isInstanceOf[GpuSortExec])
+            assert(plan.children.head.isInstanceOf[GpuHashAggregateExec])
             assert(gpuPlan.find(_.isInstanceOf[SortAggregateExec]).isEmpty)
             assert(gpuPlan.find(_.isInstanceOf[GpuHashAggregateExec]).isDefined)
             assert(gpuPlan.children.forall(exec => exec.isInstanceOf[GpuExec]))
 
           case GpuColumnarToRowExec(plan, _) => // codegen disabled
-            assert(plan.isInstanceOf[GpuHashAggregateExec])
+            assert(plan.isInstanceOf[GpuSortExec])
+            assert(plan.children.head.isInstanceOf[GpuHashAggregateExec])
             assert(gpuPlan.find(_.isInstanceOf[SortAggregateExec]).isEmpty)
             assert(gpuPlan.find(_.isInstanceOf[GpuHashAggregateExec]).isDefined)
             assert(gpuPlan.children.forall(exec => exec.isInstanceOf[GpuExec]))
@@ -668,6 +673,48 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
 
       }, localConf)
     }
+  }
+
+  test("SortAggregateExec preserves output ordering and skips redundant sort before SortExec") {
+    val baseConf = new SparkConf()
+      .set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
+      .set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, "false")
+    withGpuSparkSession(spark => {
+      // Force SortAggregateExec via string first(), then follow with ORDER BY on another column.
+      val orderedDf = firstDf(spark)
+        .coalesce(1)
+        .sort(col("c2").asc, col("c0").asc)
+        .groupBy(col("c2"))
+        .agg(first(col("c0"), ignoreNulls = true).alias("f"))
+        .orderBy(col("f").desc)
+      assert(orderedDf.queryExecution.sparkPlan.find(_.isInstanceOf[SortAggregateExec]).isDefined)
+      val gpuPlan = orderedDf.queryExecution.executedPlan
+      assert(gpuPlan.find(_.isInstanceOf[SortAggregateExec]).isEmpty)
+      // Downstream SortExec discards SortAggregateExec's ordering, so GpuHashAggregateExec
+      // should feed directly into the downstream GpuSortExec without an extra post-sort.
+      val outerSort = gpuPlan.collectFirst { case s: GpuSortExec => s }.get
+      assert(outerSort.child.isInstanceOf[GpuHashAggregateExec])
+    }, baseConf)
+  }
+
+  test("SortAggregateExec falls back when SortExec is disabled and output ordering is required") {
+    val conf = new SparkConf()
+      .set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
+      .set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, "false")
+      .set("spark.cudf.sql.exec.SortExec", "false")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "SortAggregateExec,SortExec,AggregateExpression,First,Alias,AttributeReference," +
+          "Literal,SortOrder,CoalesceExec,LocalTableScanExec")
+    withGpuSparkSession(spark => {
+      val df = firstDf(spark)
+        .coalesce(1)
+        .sort(col("c2").asc, col("c0").asc)
+        .groupBy(col("c2"))
+        .agg(first(col("c0"), ignoreNulls = true))
+      assert(df.queryExecution.sparkPlan.find(_.isInstanceOf[SortAggregateExec]).isDefined)
+      assert(df.queryExecution.executedPlan.find(_.isInstanceOf[SortAggregateExec]).isDefined)
+      df.collect()
+    }, conf)
   }
 
   IGNORE_ORDER_testMatrixSparkResultsAreEqual(

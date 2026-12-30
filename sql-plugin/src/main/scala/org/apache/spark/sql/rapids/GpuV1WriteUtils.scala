@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2023, NVIDIA CORPORATION.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,10 +20,24 @@ import ai.rapids.cudf.ColumnVector
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.withResource
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, NamedExpression, SortOrder}
 import org.apache.spark.sql.types.{DataType, StringType}
 
 object GpuV1WriteUtils {
+
+  /**
+   * Check whether `outputOrdering` satisfies `requiredOrdering` for file writes, regardless of
+   * sort direction or null ordering (matching Spark's `V1WritesUtils.isOrderingMatched`).
+   */
+  def isOrderingMatched(
+      requiredOrdering: Seq[Expression],
+      outputOrdering: Seq[SortOrder]): Boolean = {
+    requiredOrdering.length <= outputOrdering.length &&
+      requiredOrdering.zip(outputOrdering).forall {
+        case (requiredOrder, childOutputOrder) =>
+          childOutputOrder.satisfies(childOutputOrder.copy(child = requiredOrder))
+      }
+  }
 
   /** A function that converts the empty string to null for partition values. */
   case class GpuEmpty2Null(child: Expression) extends GpuUnaryExpression {

@@ -22,7 +22,7 @@ import java.nio.charset.StandardCharsets
 import scala.collection.JavaConverters._
 
 import ai.rapids.cudf.CompressionType
-import com.nvidia.spark.rapids.shims.SparkShimImpl
+import com.nvidia.spark.rapids.shims.{BucketingUtilsShim, SparkShimImpl}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.FileUtil.fullyDelete
 import org.apache.hadoop.fs.Path
@@ -34,14 +34,17 @@ import org.apache.parquet.hadoop.{ParquetFileReader, ParquetOutputFormat, Parque
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
+import org.apache.spark.sql.catalyst.catalog.BucketSpec
+import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, BitwiseAnd, Descending, HiveHash, Literal, NullsFirst, NullsLast, Pmod, SortOrder}
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.execution.datasources.{BucketingUtils, SQLHadoopMapReduceCommitProtocol}
 import org.apache.spark.sql.functions.input_file_name
 import org.apache.spark.sql.hive.rapids.GpuHiveParquetFileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.ParquetOutputTimestampType
-import org.apache.spark.sql.rapids.BasicColumnarWriteJobStatsTracker
+import org.apache.spark.sql.rapids.{BasicColumnarWriteJobStatsTracker, GpuV1WriteUtils}
 import org.apache.spark.sql.rapids.shims.SparkUpgradeExceptionShims
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{IntegerType, StructType}
 
 /**
  * Tests for writing Parquet files with the GPU.
@@ -570,6 +573,38 @@ class ParquetWriterSuite extends SparkQueryCompareTestSuite {
       }
     }, new SparkConf()
       .set("spark.sql.sources.commitProtocolClass", slowCommitClass))
+  }
+
+  test("GpuV1WriteUtils.isOrderingMatched matches CPU bucket expressions and any direction") {
+    val k = AttributeReference("k", IntegerType, nullable = true)()
+    val v = AttributeReference("v", IntegerType, nullable = true)()
+    val spec = Some(BucketSpec(4, Seq("k"), Seq("v")))
+    val sparkBucketExpr = BucketingUtilsShim.getCpuBucketIdExpression(
+      spec, Seq(k, v), Map.empty).get
+    assert(sparkBucketExpr.semanticEquals(
+      HashPartitioning(Seq(k), 4).partitionIdExpression))
+    assert(GpuV1WriteUtils.isOrderingMatched(
+      Seq(sparkBucketExpr, v),
+      Seq(SortOrder(sparkBucketExpr, Ascending), SortOrder(v, Ascending))))
+    assert(GpuV1WriteUtils.isOrderingMatched(
+      Seq(k),
+      Seq(SortOrder(k, Descending, NullsLast, Seq.empty))))
+    assert(GpuV1WriteUtils.isOrderingMatched(
+      Seq(k),
+      Seq(SortOrder(k, Ascending, NullsLast, Seq.empty))))
+    assert(GpuV1WriteUtils.isOrderingMatched(
+      Seq(k),
+      Seq(SortOrder(k, Descending, NullsFirst, Seq.empty))))
+    assert(!GpuV1WriteUtils.isOrderingMatched(Seq(k), Seq.empty))
+
+    val hiveOpts = Map(BucketingUtils.optionForHiveCompatibleBucketWrite -> "true")
+    val hiveBucketExpr = BucketingUtilsShim.getCpuBucketIdExpression(
+      spec, Seq(k, v), hiveOpts).get
+    assert(hiveBucketExpr.semanticEquals(
+      Pmod(BitwiseAnd(HiveHash(Seq(k)), Literal(Int.MaxValue)), Literal(4))))
+    assert(GpuV1WriteUtils.isOrderingMatched(
+      Seq(hiveBucketExpr),
+      Seq(SortOrder(hiveBucketExpr, Ascending))))
   }
 }
 

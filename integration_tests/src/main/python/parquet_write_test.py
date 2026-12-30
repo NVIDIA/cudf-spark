@@ -1145,8 +1145,8 @@ def test_parquet_write_partitioned_sort_agg_gpu_hash_agg(spark_tmp_path):
 ])
 def test_parquet_write_partitioned_pre_sorted_non_default_order(
         spark_tmp_path, max_concurrent_writers, order_fn):
-    # GpuDynamicPartitionDataSingleWriter requires ascending, nulls-first input ordering.
-    # Descending or nulls-last pre-sorted inputs must not be treated as orderingMatched.
+    # GpuDynamicPartitionDataSingleWriter splits contiguous key runs regardless of sort
+    # direction or null ordering, matching Spark's V1Writes ordering check.
     data_path = spark_tmp_path + '/PARQUET_PRESORTED_PART_WRITE'
     conf = {
         'spark.sql.maxConcurrentOutputFileWriters': str(max_concurrent_writers),
@@ -1164,6 +1164,97 @@ def test_parquet_write_partitioned_pre_sorted_non_default_order(
         lambda spark, path: spark.read.parquet(path),
         data_path,
         conf=conf)
+
+
+@pytest.mark.skipif(is_before_spark_340(),
+                    reason='V1Writes foldable partition ordering elimination requires Spark 3.4+')
+def test_parquet_write_constant_partition_no_extra_sort(spark_tmp_path):
+    # With a constant partition column, V1Writes eliminates the partition column from the
+    # required sort order. GPU writes must not insert a sort on the constant partition column
+    # and must preserve sortWithinPartitions("ts") order inside the written file.
+    data_path = spark_tmp_path + '/PARQUET_CONST_PART_WRITE'
+    conf = {
+        'spark.sql.maxConcurrentOutputFileWriters': '0',
+    }
+
+    def do_write(spark, path):
+        df = spark.range(0, 2000, 1, 1).selectExpr(
+            'CAST((id * 37) % 2000 AS INT) AS ts',
+            'id AS v'
+        ).withColumn('dt', f.lit('2026-01-01')).sortWithinPartitions('ts')
+        df.write.mode('overwrite').partitionBy('dt').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write,
+        lambda spark, path: spark.read.parquet(path),
+        data_path,
+        conf=conf)
+
+    # Without user sortWithinPartitions, writing a constant partition column should not run
+    # any GpuSortExec at all.
+    no_sort_path = spark_tmp_path + '/PARQUET_CONST_PART_NO_SORT'
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCaptureWithWritePlans()
+    try:
+        with_gpu_session(
+            lambda spark: spark.range(0, 200, 1, 1)
+                .withColumn('dt', f.lit('2026-01-01'))
+                .write.mode('overwrite').partitionBy('dt').parquet(no_sort_path),
+            conf=conf)
+        plans = callback.getResultsWithTimeout(10000)
+        assert len(plans) > 0
+        assert not any(callback.contains(plan, 'GpuSortExec') for plan in plans), \
+            f'Unexpected GpuSortExec in constant partition write plans: {[str(p) for p in plans]}'
+    finally:
+        callback.endCapture()
+
+
+@ignore_order
+@pytest.mark.parametrize('max_concurrent_writers', [0, 100])
+def test_parquet_write_bucketed_single_sort(spark_tmp_path, spark_tmp_table_factory,
+                                            max_concurrent_writers):
+    # Bucketed writes should match V1Writes' CPU bucket expression and run only one GpuSortExec.
+    data_path = spark_tmp_path + '/PARQUET_BUCKETED_SINGLE_SORT'
+    conf = {
+        'spark.sql.maxConcurrentOutputFileWriters': str(max_concurrent_writers),
+    }
+
+    def do_write(spark, path):
+        table = spark_tmp_table_factory.get()
+        df = spark.range(0, 200, 1, 1).selectExpr(
+            'CAST((id * 17) % 23 AS INT) AS k',
+            'CAST((id * 31) % 100 AS INT) AS v'
+        )
+        df.write.mode('overwrite').bucketBy(4, 'k').sortBy('v') \
+            .format('parquet').option('path', path).saveAsTable(table)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write,
+        lambda spark, path: spark.read.parquet(path),
+        data_path,
+        conf=conf)
+
+    if not is_before_spark_340():
+        check_path = spark_tmp_path + '/PARQUET_BUCKETED_SORT_COUNT'
+        check_table = spark_tmp_table_factory.get()
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCaptureWithWritePlans()
+        try:
+            with_gpu_session(
+                lambda spark: spark.range(0, 200, 1, 1).selectExpr(
+                    'CAST((id * 17) % 23 AS INT) AS k',
+                    'CAST((id * 31) % 100 AS INT) AS v'
+                ).write.mode('overwrite').bucketBy(4, 'k').sortBy('v')
+                    .format('parquet').option('path', check_path).saveAsTable(check_table),
+                conf=conf)
+            plans = callback.getResultsWithTimeout(10000)
+            assert len(plans) > 0
+            for plan in plans:
+                sort_count = str(plan).count('GpuSort ')
+                assert sort_count <= 1, \
+                    f'Expected at most 1 GpuSort in bucketed write plan, found {sort_count}:\n{plan}'
+        finally:
+            callback.endCapture()
 
 
 @ignore_order

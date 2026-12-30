@@ -3690,3 +3690,62 @@ def test_hash_agg_with_aliased_grouping_key_in_result_expr():
             "spark.sql.adaptive.enabled": "true"
         }
     )
+
+
+@pytest.mark.parametrize('conf', [
+    {},
+    {'spark.sql.execution.replaceHashWithSortAgg': 'true'},
+], ids=idfn)
+def test_sort_aggregate_distinct_preserves_order(conf):
+    # SPARK-58210 enables replaceHashWithSortAgg by default in Spark 4.3, causing Spark to
+    # plan SortAggregateExec and remove the outer SortExec. Converting SortAggregateExec to
+    # GpuHashAggregateExec must preserve row order.
+    def do_it(spark):
+        spark.range(0, 10000).selectExpr(
+            "CAST((id * 37) % 1000 AS INT) AS k"
+        ).createOrReplaceTempView("sort_agg_distinct_a")
+        return spark.sql(
+            "SELECT DISTINCT k FROM (SELECT k FROM sort_agg_distinct_a ORDER BY k LIMIT 5000) "
+            "ORDER BY k"
+        )
+
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_340_or_later(), reason="OFFSET requires Spark 3.4+")
+@allow_non_gpu('CollectLimitExec')
+@pytest.mark.parametrize('conf', [
+    {},
+    {'spark.sql.execution.replaceHashWithSortAgg': 'true'},
+], ids=idfn)
+def test_sort_aggregate_distinct_offset_preserves_order(conf):
+    # With OFFSET, Spark drops the SortExec below GlobalLimitExec when SortAggregateExec
+    # advertises outputOrdering; losing that order returns the wrong rows after OFFSET.
+    def do_it(spark):
+        spark.range(0, 10000).selectExpr(
+            "CAST((id * 37) % 1000 AS INT) AS k"
+        ).createOrReplaceTempView("sort_agg_offset_a")
+        return spark.sql(
+            "SELECT DISTINCT k FROM (SELECT k FROM sort_agg_offset_a ORDER BY k LIMIT 5000) "
+            "ORDER BY k OFFSET 10"
+        )
+
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+
+def test_sort_aggregate_collect_list_preserves_order():
+    # When replaceHashWithSortAgg plans SortAggregateExec over sortWithinPartitions("k", "v"),
+    # RAPIDS must retain the child sort for collect_list and preserve output row order.
+    def do_it(spark):
+        return spark.range(0, 2000, 1, 1).selectExpr(
+            "CAST((id * 37) % 53 AS INT) AS k",
+            "CAST((id * 97) % 1000 AS INT) AS v"
+        ).sortWithinPartitions("k", "v").groupBy("k").agg(f.collect_list("v").alias("vs"))
+
+    # On Spark 4.3+ replaceHashWithSortAgg is enabled by default so test with default settings;
+    # on earlier Spark versions enable it explicitly to exercise the SortAggregateExec path.
+    conf = {} if is_spark_430_or_later() else {'spark.sql.execution.replaceHashWithSortAgg': 'true'}
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+    # Also verify intra-group collect_list element order with default settings on all versions.
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: do_it(spark).orderBy("k"))
+
