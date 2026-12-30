@@ -24,7 +24,7 @@ import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.csv.{CSVOptions => SparkCSVOptions}
 import org.apache.spark.sql.functions.{col, date_add, lit}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DecimalType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, DecimalType, IntegerType, StringType, StructField, StructType, TimestampType}
 
 class CsvScanSuite extends SparkQueryCompareTestSuite {
   testSparkResultsAreEqual("Test CSV projection with whitespace delimiter between date and time",
@@ -98,6 +98,78 @@ class CsvScanSuite extends SparkQueryCompareTestSuite {
     },
     execsAllowedNonGpu = Seq("FileSourceScanExec", "ShuffleExchangeExec")) {
     df => df.select(col("amount"))
+  }
+
+  for ((optName, optVal) <- Seq(
+    ("ignoreLeadingWhiteSpace", "true"),
+    ("ignoreTrailingWhiteSpace", "true"),
+    ("multiLine", "true"),
+    ("unescapedQuoteHandling", "STOP_AT_CLOSING_QUOTE"))) {
+    testGpuReadFallback(
+      s"Test CSV read with $optName=$optVal falls back",
+      "FileSourceScanExec",
+      (file: File) => spark => {
+        spark.read
+          .format("csv")
+          .option(optName, optVal)
+          .schema(StructType(Array(
+            StructField("id", IntegerType),
+            StructField("s", StringType),
+            StructField("b", BooleanType),
+            StructField("d", DecimalType(10, 2)))))
+          .load(file.getCanonicalPath)
+      },
+      (_, file) => {
+        Files.createDirectories(file.toPath)
+        val content = if (optName == "multiLine") {
+          "1,\"line1\r\nline2\",true,1.50\n"
+        } else if (optName == "unescapedQuoteHandling") {
+          "1,\"a,\"\"b,c\",true,1.50\n"
+        } else {
+          "1, hello , true , 1.50 \n2,\" hello \",\" true \",\" 1.50 \"\n"
+        }
+        Files.write(file.toPath.resolve("part-00000.csv"),
+          content.getBytes(StandardCharsets.UTF_8))
+      },
+      conf = new SparkConf().set(RapidsConf.ENABLE_READ_CSV_DECIMALS.key, "true"),
+      execsAllowedNonGpu = Seq("FileSourceScanExec", "ShuffleExchangeExec")) {
+      df => df.select(col("id"), col("s"), col("b"), col("d"))
+    }
+  }
+
+  test("Test CSV default boolean and decimal parsing does not strip whitespace") {
+    val file = Files.createTempFile("csv-bool-dec-whitespace", ".csv")
+    val content = Seq(
+      "0,true,1.50",
+      "1,FALSE,-0.25",
+      "2, true, 1.50",
+      "3,true ,1.50 ",
+      "4, true , 1.50 ",
+      "5,\"true\",\"1.50\"",
+      "6,\" true\",\" 1.50\"",
+      "7,\"true \",\"1.50 \"",
+      "8,\"\ttrue\",\"\t1.50\"",
+      "9,\"true\t\",\"1.50\t\"",
+      "10,False,\"1,234.56\"",
+      "11,True,\" 1,234.56\"",
+      "12,True,\"1,234.56 \""
+    ).mkString("\n") + "\n"
+    Files.write(file, content.getBytes(StandardCharsets.UTF_8))
+    try {
+      val schema = StructType(Array(
+        StructField("id", IntegerType),
+        StructField("b", BooleanType),
+        StructField("d", DecimalType(10, 2))))
+      val conf = new SparkConf()
+        .set(RapidsConf.ENABLE_READ_CSV_DECIMALS.key, "true")
+      val (fromCpu, fromGpu) = runOnCpuAndGpu(
+        spark => spark.read.schema(schema).csv(file.toUri.toString),
+        df => df,
+        conf = conf)
+      compareResults(sort = false, 0.0, fromCpu, fromGpu)
+    } finally {
+      Files.deleteIfExists(file)
+    }
   }
 
   // Fails with Spark 3.2.0 and later - see https://github.com/NVIDIA/spark-rapids/issues/4940

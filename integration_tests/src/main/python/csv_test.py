@@ -212,7 +212,7 @@ def read_csv_sql(data_path, schema, spark_tmp_table_factory, options = {}):
     ('trucks-extra-columns.csv', _trucks_schema, {'header': 'true'}),
     ('trucks-comments.csv', _trucks_schema, {'header': 'true', 'comment': '~'}),
     ('trucks-more-comments.csv', _trucks_schema,  {'header': 'true', 'comment': '#'}),
-    pytest.param('trucks-missing-quotes.csv', _trucks_schema, {'header': 'true'}, marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/130')),
+    pytest.param('trucks-missing-quotes.csv', _trucks_schema, {'header': 'true'}, marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/130, https://github.com/NVIDIA/spark-rapids/issues/1524')),
     ('trucks-null.csv', _trucks_schema, {'header': 'true', 'nullValue': 'null'}),
     ('trucks-null.csv', _trucks_schema, {'header': 'true'}),
     pytest.param('simple_int_values.csv', _byte_schema, {'header': 'true'}),
@@ -243,7 +243,7 @@ def read_csv_sql(data_path, schema, spark_tmp_table_factory, options = {}):
     pytest.param('simple_float_values.csv', _decimal_10_3_schema, {'header': 'true'}),
     pytest.param('simple_boolean_values.csv', _bool_schema, {'header': 'true'}),
     pytest.param('ints_with_whitespace.csv', _number_as_string_schema, {'header': 'true'}, marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/2069')),
-    pytest.param('ints_with_whitespace.csv', _byte_schema, {'header': 'true'}, marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/130'))
+    pytest.param('ints_with_whitespace.csv', _byte_schema, {'header': 'true'}, marks=pytest.mark.xfail(reason='https://github.com/NVIDIA/spark-rapids/issues/2069'))
     ], ids=idfn)
 @pytest.mark.parametrize('read_func', [read_csv_df, read_csv_sql])
 @pytest.mark.parametrize('v1_enabled_list', ["", "csv"])
@@ -1034,10 +1034,11 @@ def test_csv_read_count(spark_tmp_path):
         conf = {'spark.rapids.sql.explain': 'ALL'})
 
 
+@allow_non_gpu('FileSourceScanExec', 'BatchScanExec')
 @pytest.mark.parametrize('v1_enabled_list', ['', 'csv'])
 def test_csv_multiline_quoted_empty_lines(spark_tmp_path, v1_enabled_list):
     path = spark_tmp_path + '/csv_multiline'
-    text = 'a,b\n"first\n\nquoted",1\nnormal,2\n'
+    text = 'a,b\n"first\n\nquoted",1\n"crlf\r\nvalue",2\nnormal,3\n'
     with_cpu_session(lambda spark: spark.createDataFrame([(text,)], 'value string')
                      .coalesce(1).write.text(path))
 
@@ -1047,7 +1048,94 @@ def test_csv_multiline_quoted_empty_lines(spark_tmp_path, v1_enabled_list):
 
     conf = {'spark.sql.sources.useV1SourceList': v1_enabled_list}
     rows = with_cpu_session(lambda spark: read(spark).collect(), conf=conf)
-    assert [tuple(row) for row in rows] == [('first\n\nquoted', 1), ('normal', 2)]
+    assert [tuple(row) for row in rows] == [
+        ('first\n\nquoted', 1), ('crlf\r\nvalue', 2), ('normal', 3)]
+    assert_gpu_fallback_collect(
+        read,
+        'FileSourceScanExec' if v1_enabled_list == 'csv' else 'BatchScanExec',
+        conf=conf)
+
+
+@allow_non_gpu('FileSourceScanExec', 'BatchScanExec')
+@pytest.mark.parametrize('v1_enabled_list', ['', 'csv'])
+@pytest.mark.parametrize('leading,trailing', [('true', 'false'), ('false', 'true'), ('true', 'true')])
+def test_csv_whitespace_options_fallback(spark_tmp_path, v1_enabled_list, leading, trailing):
+    path = spark_tmp_path + '/csv_whitespace_fallback'
+    lines = [
+        '1, hello , true , 1.50 ',
+        '2," hello "," true "," 1.50 "',
+        '3, "a,b" ,false,2.25'
+    ]
+    with_cpu_session(lambda spark: spark.createDataFrame([(line,) for line in lines], 'value string')
+                     .coalesce(1).write.text(path))
+
+    def read(spark):
+        return spark.read.schema('id int, s string, b boolean, d decimal(10, 2)') \
+            .option('ignoreLeadingWhiteSpace', leading) \
+            .option('ignoreTrailingWhiteSpace', trailing) \
+            .csv(path)
+
+    conf = copy_and_update(_enable_all_types_conf, {
+        'spark.sql.sources.useV1SourceList': v1_enabled_list,
+    })
+    assert_gpu_fallback_collect(
+        read,
+        'FileSourceScanExec' if v1_enabled_list == 'csv' else 'BatchScanExec',
+        conf=conf)
+
+
+@allow_non_gpu('FileSourceScanExec', 'BatchScanExec')
+@pytest.mark.parametrize('v1_enabled_list', ['', 'csv'])
+def test_csv_unescaped_quote_handling_fallback(spark_tmp_path, v1_enabled_list):
+    path = spark_tmp_path + '/csv_unescaped_quote'
+    lines = [
+        'c1,c2',
+        '"a,""b,c","xyz"',
+        '"a,b,c","x""yz"'
+    ]
+    with_cpu_session(lambda spark: spark.createDataFrame([(line,) for line in lines], 'value string')
+                     .coalesce(1).write.text(path))
+
+    def read(spark):
+        return spark.read.schema('c1 string, c2 string') \
+            .option('header', True) \
+            .option('unescapedQuoteHandling', 'STOP_AT_CLOSING_QUOTE') \
+            .csv(path)
+
+    conf = {'spark.sql.sources.useV1SourceList': v1_enabled_list}
+    assert_gpu_fallback_collect(
+        read,
+        'FileSourceScanExec' if v1_enabled_list == 'csv' else 'BatchScanExec',
+        conf=conf)
+
+
+@pytest.mark.parametrize('v1_enabled_list', ['', 'csv'])
+def test_csv_boolean_and_decimal_whitespace_default(spark_tmp_path, v1_enabled_list):
+    path = spark_tmp_path + '/csv_bool_dec_whitespace'
+    lines = [
+        '0,true,1.50',
+        '1,FALSE,-0.25',
+        '2, true, 1.50',
+        '3,true ,1.50 ',
+        '4, true , 1.50 ',
+        '5,"true","1.50"',
+        '6," true"," 1.50"',
+        '7,"true ","1.50 "',
+        '8,"\ttrue","\t1.50"',
+        '9,"true\t","1.50\t"',
+        '10,False,"1,234.56"',
+        '11,True," 1,234.56"',
+        '12,True,"1,234.56 "'
+    ]
+    with_cpu_session(lambda spark: spark.createDataFrame([(line,) for line in lines], 'value string')
+                     .coalesce(1).write.text(path))
+
+    def read(spark):
+        return spark.read.schema('id int, b boolean, d decimal(10, 2)').csv(path)
+
+    conf = copy_and_update(_enable_all_types_conf, {
+        'spark.sql.sources.useV1SourceList': v1_enabled_list,
+    })
     assert_gpu_and_cpu_are_equal_collect(read, conf=conf)
 
 
