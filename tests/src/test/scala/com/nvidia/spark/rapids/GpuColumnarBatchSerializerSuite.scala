@@ -20,15 +20,16 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
 
 import scala.collection.mutable.ArrayBuffer
 
-import _root_.io.netty.buffer.{ByteBufInputStream, ByteBufOutputStream, Unpooled}
+import _root_.io.netty.buffer._
 import ai.rapids.cudf.Table
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.CudfTestHelper.withRecordedHostAllocations
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
+import org.apache.spark.serializer.SerializerInstance
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.{METRIC_DATA_SIZE, METRIC_SHUFFLE_DESER_STREAM_TIME, METRIC_SHUFFLE_SER_COPY_BUFFER_TIME, METRIC_SHUFFLE_SER_STREAM_TIME, METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM}
+import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase._
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
@@ -36,156 +37,208 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuColumnarBatchSerializerSuite extends RmmSparkRetrySuiteBase {
   private val schema: Array[DataType] = Array(IntegerType, StringType, LongType)
+  private val numFrames: Int = 240
+  private val sampleCount: Int = KudoSerializedBatchIterator.SHARED_SAMPLE_COUNT
   private val allModes = Seq(
     (true, ShuffleKudoMode.GPU), (true, ShuffleKudoMode.CPU), (false, ShuffleKudoMode.CPU))
+
+  private class CountingByteBufInputStream(buf: ByteBuf, release: Boolean = false)
+    extends ByteBufInputStream(buf, release) {
+    var closeCount: Int = 0
+    override def close(): Unit = try closeCount += 1 finally super.close()
+  }
 
   private def newMetrics(): Map[String, GpuMetric] = Seq(METRIC_DATA_SIZE,
     METRIC_SHUFFLE_SER_STREAM_TIME, METRIC_SHUFFLE_SER_COPY_BUFFER_TIME,
     METRIC_SHUFFLE_DESER_STREAM_TIME, METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM
   ).map(_ -> new LocalGpuMetric()).toMap.withDefaultValue(NoopMetric)
-
-  private def buildBatch(s: Int): ColumnarBatch = withResource(new Table.TestBuilder()
-    .column(Integer.valueOf(s), null.asInstanceOf[Integer], Integer.valueOf(s + 2))
-    .column(s"row-$s", null, s"utf8-\u00e9-$s").column(java.lang.Long.valueOf(s * 10L),
-      null.asInstanceOf[java.lang.Long], java.lang.Long.valueOf(-s.toLong)).build())(
-    t => GpuColumnVector.from(t, schema))
-
+  private def newInst(m: Map[String, GpuMetric] = newMetrics(), dt: Array[DataType] = schema,
+      useKudo: Boolean = true, mode: ShuffleKudoMode.Value = ShuffleKudoMode.GPU) =
+    new GpuColumnarBatchSerializer(m, dt, mode, useKudo, true).newInstance()
+  private def consumeBatchRows(it: Iterator[(Any, Any)]): Int =
+    withResource(it.next()._2.asInstanceOf[ColumnarBatch])(_.numRows())
+  private def kudoSpan(cb: ColumnarBatch): Option[(Long, Long)] =
+    Option(cb.column(0)).collect { case k: KudoSerializedTableColumn =>
+      withResource(k.spillableKudoTable.makeKudoTable)(
+        kt => (kt.getBuffer.getAddress, kt.getBuffer.getLength))
+    }
   private def extractRows(cb: ColumnarBatch): Seq[(Option[Int], Option[String], Option[Long])] =
-    withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { c =>
-      (0 until cb.numRows()).map(r => (if (c(0).isNull(r)) None else Some(c(0).getInt(r)),
-        if (c(1).isNull(r)) None else Some(c(1).getJavaString(r)),
-        if (c(2).isNull(r)) None else Some(c(2).getLong(r))))
+    withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { cols =>
+      (0 until cb.numRows()).map(r => (if (cols(0).isNull(r)) None else Some(cols(0).getInt(r)),
+        if (cols(1).isNull(r)) None else Some(cols(1).getJavaString(r)),
+        if (cols(2).isNull(r)) None else Some(cols(2).getLong(r))))
     }
 
-  private def partitionBatch(
-      cb: ColumnarBatch, useKudo: Boolean, mode: ShuffleKudoMode.Value): Seq[ColumnarBatch] = {
+  private def withPartitionSlice[T](seed: Int, useKudo: Boolean, mode: ShuffleKudoMode.Value)(
+      body: (ColumnarBatch, ColumnarBatch) => T): T = {
     val conf = new SQLConf()
-    Seq(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key -> "none",
-      RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key -> useKudo.toString,
-      RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key -> mode.toString
-    ).foreach { case (k, v) => conf.setConfString(k, v) }
-    SQLConf.withExistingConf(conf) {
-      GpuColumnVector.incRefCounts(cb)
-      (new GpuPartitioning { override val numPartitions = 1 }).sliceInternalGpuOrCpuAndClose(
-        cb.numRows(), Array(0), GpuColumnVector.extractColumns(cb)).map(_._1).toSeq
+    conf.setConfString(RapidsConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
+    conf.setConfString(RapidsConf.SHUFFLE_KUDO_SERIALIZER_ENABLED.key, useKudo.toString)
+    conf.setConfString(RapidsConf.SHUFFLE_KUDO_WRITE_MODE.key, mode.toString)
+    val batch = withResource(new Table.TestBuilder()
+      .column(Integer.valueOf(seed), null.asInstanceOf[Integer], Integer.valueOf(seed + 2))
+      .column(s"row-$seed", null, s"utf8-\u00e9-$seed").column(java.lang.Long.valueOf(seed * 10L),
+        null.asInstanceOf[java.lang.Long], java.lang.Long.valueOf(-seed.toLong)).build())(
+      GpuColumnVector.from(_, schema))
+    withResource(batch) { input =>
+      val slices = SQLConf.withExistingConf(conf) {
+        GpuColumnVector.incRefCounts(input)
+        (new GpuPartitioning { override val numPartitions: Int = 1 }).sliceInternalGpuOrCpuAndClose(
+          input.numRows(), Array(0), GpuColumnVector.extractColumns(input)).map(_._1).toSeq
+      }
+      withResource(slices)(s => body(input, s.head))
     }
+  }
+
+  private def makeFrameBuf(w: SerializerInstance, s: ColumnarBatch, repeats: Int = 1): ByteBuf = {
+    val buf = Unpooled.directBuffer(64)
+    withResource(w.serializeStream(new ByteBufOutputStream(buf)))(
+      out => (0 until repeats).foreach(_ => out.writeValue(s)))
+    buf
   }
 
   private def withTaskContext[T](id: Long = 1L)(body: MockTaskContext => T): T = {
-    val tc = new MockTaskContext(id, 0); TrampolineUtil.setTaskContext(tc)
-    try body(tc) finally try tc.markTaskComplete() finally {
-      TrampolineUtil.unsetTaskContext(); ScalableTaskCompletion.reset()
-    }
+    val tc = new MockTaskContext(id, 0)
+    TrampolineUtil.setTaskContext(tc)
+    try body(tc) finally Seq[AutoCloseable](() => tc.markTaskComplete(),
+      () => TrampolineUtil.unsetTaskContext(), () => ScalableTaskCompletion.reset()).safeClose()
   }
 
-  test("ByteBuf stream parity, single listener, and shared Kudo buffer reuse across 240 frames") {
+  test("ByteBuf stream parity, callback removal, and shared Kudo buffer reuse across frames") {
     withRecordedHostAllocations { recorder =>
       allModes.foreach { case (useKudo, kudoMode) =>
-        val (bbMetrics, refMetrics) = (newMetrics(), newMetrics())
-        val bbSer = new GpuColumnarBatchSerializer(bbMetrics, schema, kudoMode, useKudo, true)
-        val refSer = new GpuColumnarBatchSerializer(refMetrics, schema, kudoMode, useKudo, true)
+        val bbMetrics = newMetrics()
+        val refMetrics = newMetrics()
         val expected = new ArrayBuffer[(Option[Int], Option[String], Option[Long])]()
-        val (deser, addrs) = (new ArrayBuffer[ColumnarBatch](), new ArrayBuffer[(Long, Long)]())
+        val deser = new ArrayBuffer[ColumnarBatch]()
+        val addrs = new ArrayBuffer[(Long, Long)]()
+        val frameStreams = new ArrayBuffer[CountingByteBufInputStream]()
+        var readAllocs = 0
         try {
           withTaskContext() { _ =>
-            val (wInst, rInst) = (bbSer.newInstance(), bbSer.newInstance())
-            val (refW, refR) = (refSer.newInstance(), refSer.newInstance())
-            (0 until 240).foreach { idx =>
-              withResource(buildBatch(idx)) { input =>
+            val wInst = newInst(bbMetrics, schema, useKudo, kudoMode)
+            val rInst = newInst(bbMetrics, schema, useKudo, kudoMode)
+            val refW = newInst(refMetrics, schema, useKudo, kudoMode)
+            val refR = newInst(refMetrics, schema, useKudo, kudoMode)
+            (0 until numFrames).foreach { idx =>
+              withPartitionSlice(idx, useKudo, kudoMode) { (input, slice) =>
                 expected ++= extractRows(input)
-                withResource(partitionBatch(input, useKudo, kudoMode)) { slices =>
-                  val (directBuf, baos) = (Unpooled.directBuffer(16), new ByteArrayOutputStream())
-                  try {
-                    withResource(wInst.serializeStream(new ByteBufOutputStream(directBuf)))(
-                      _.writeValue(slices.head))
-                    withResource(refW.serializeStream(baos))(_.writeValue(slices.head))
-                    val (refBytes, frameBytes) = (baos.toByteArray,
-                      new Array[Byte](directBuf.readableBytes()))
-                    directBuf.getBytes(directBuf.readerIndex(), frameBytes)
-                    assert(frameBytes.sameElements(refBytes))
-                    rInst.deserializeStream(new ByteBufInputStream(directBuf)).asKeyValueIterator
-                      .foreach { kv =>
-                        val cb = kv._2.asInstanceOf[ColumnarBatch]
-                        if (cb.column(0).isInstanceOf[KudoSerializedTableColumn]) {
-                          withResource(cb.column(0).asInstanceOf[KudoSerializedTableColumn]
-                            .spillableKudoTable.makeKudoTable)(kt => Option(kt.getBuffer)
-                            .foreach(b => addrs += ((b.getAddress, b.getLength))))
-                        }
-                        deser += cb
-                      }
-                    withResource(refR.deserializeStream(new ByteArrayInputStream(refBytes)))(
-                      _.asKeyValueIterator.foreach(kv =>
-                        withResource(kv._2.asInstanceOf[ColumnarBatch])(_ => ())))
-                  } finally directBuf.release()
-                }
+                val directBuf = makeFrameBuf(wInst, slice)
+                try {
+                  val baos = new ByteArrayOutputStream()
+                  withResource(refW.serializeStream(baos))(_.writeValue(slice))
+                  val refBytes = baos.toByteArray
+                  assert(ByteBufUtil.getBytes(directBuf).sameElements(refBytes), s"frame $idx")
+                  val bbIn = new CountingByteBufInputStream(directBuf)
+                  frameStreams += bbIn
+                  val beforeAllocs = recorder.count
+                  rInst.deserializeStream(bbIn).asKeyValueIterator.foreach { kv =>
+                    val cb = kv._2.asInstanceOf[ColumnarBatch]
+                    readAllocs += (recorder.count - beforeAllocs)
+                    kudoSpan(cb).foreach(addrs += _)
+                    deser += cb
+                  }
+                  withResource(refR.deserializeStream(new ByteArrayInputStream(refBytes)))(
+                    ds => assert(consumeBatchRows(ds.asKeyValueIterator) == 3, "ref batch rows"))
+                } finally directBuf.release()
               }
             }
-            val (regs, allocs) = rInst match {
-              case g: KudoGpuSerializerInstance => (g.byteBufTracker.taskCompletionRegistrations,
-                g.sharedState.sharedAllocations)
-              case c: KudoSerializerInstance => (c.byteBufTracker.taskCompletionRegistrations,
-                c.sharedState.sharedAllocations)
-              case j: GpuColumnarBatchSerializerInstance =>
-                (j.byteBufTracker.taskCompletionRegistrations, 0)
+            assert(frameStreams.forall(_.closeCount == 1), "each frame must close at EOF")
+            assert(bbMetrics(METRIC_DATA_SIZE).value > 0L, "serialized data size must be > 0")
+            assert(bbMetrics(METRIC_DATA_SIZE).value == refMetrics(METRIC_DATA_SIZE).value, "size")
+            assert(bbMetrics(METRIC_SHUFFLE_SER_STREAM_TIME).value > 0L, "ser time must be > 0")
+            assert(bbMetrics(METRIC_SHUFFLE_DESER_STREAM_TIME).value > 0L, "deser time must be > 0")
+            assert(bbMetrics(METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM).value == 0L, "no stall wrap")
+            assert(refMetrics(METRIC_SHUFFLE_STALLED_BY_INPUT_STREAM).value > 0L, "time normal I/O")
+            if (useKudo) {
+              assert(readAllocs == sampleCount + 1, s"expected ${sampleCount + 1} read allocs")
+              assert(addrs(sampleCount + 1)._1 == addrs(sampleCount)._1 + addrs(sampleCount)._2,
+                "consecutive Kudo frames after sampling should slice contiguously")
             }
-            assert(regs == 1 && bbMetrics(METRIC_DATA_SIZE).value > 0L &&
-              bbMetrics(METRIC_DATA_SIZE).value == refMetrics(METRIC_DATA_SIZE).value &&
-              bbMetrics(METRIC_SHUFFLE_SER_STREAM_TIME).value > 0L &&
-              bbMetrics(METRIC_SHUFFLE_DESER_STREAM_TIME).value > 0L && (!useKudo ||
-              (allocs >= 1 && allocs < 10 && addrs(6)._1 == addrs(5)._1 + addrs(5)._2)))
           }
-          val opt = CoalesceReadOption(kudoEnabled = useKudo, kudoMode = kudoMode, useAsync = false)
-          val gpuOut = GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(
-            deser.iterator, Long.MaxValue, schema, opt, newMetrics()).toSeq; deser.clear()
-          withResource(gpuOut)(batches => assert(batches.flatMap(extractRows) == expected))
+          assert(frameStreams.forall(_.closeCount == 1), "EOF must remove task-completion callback")
+          withResource(GpuShuffleCoalesceUtils.getGpuShuffleCoalesceIterator(deser.iterator,
+              Long.MaxValue, schema, CoalesceReadOption(useKudo, kudoMode, false),
+              newMetrics()).toList) { batches =>
+            deser.clear()
+            assert(batches.flatMap(extractRows) == expected, "coalesced GPU rows mismatch")
+          }
         } finally deser.safeClose()
       }
-      assert(recorder.allClosed)
+      assert(recorder.allClosed, "all host buffers must be closed")
     }
   }
 
-  test("ByteBufInputStream skips BufferedInputStream read-ahead, 0-col, and task-end cleanup") {
+  test("ByteBufInputStream skips read-ahead, 0-col, concurrent streams, and multi-task cleanup") {
     withRecordedHostAllocations { recorder =>
       allModes.foreach { case (useKudo, mode) =>
-        val ser = new GpuColumnarBatchSerializer(newMetrics(), Array.empty, mode, useKudo, false)
+        val inst = newInst(dt = Array.empty, useKudo = useKudo, mode = mode)
         withTaskContext() { _ =>
-          val (inst, buf) = (ser.newInstance(), Unpooled.buffer(32))
+          val buf = Unpooled.buffer(32)
           try withResource(inst.serializeStream(new ByteBufOutputStream(buf))) { out =>
             out.writeValue(new ColumnarBatch(Array.empty, 7))
-            val firstLen = buf.readableBytes(); out.writeValue(new ColumnarBatch(Array.empty, 13))
-            val (bbIn, secondLen) = (new ByteBufInputStream(buf), buf.readableBytes() - firstLen)
+            val firstLen = buf.readableBytes()
+            out.writeValue(new ColumnarBatch(Array.empty, 13))
+            val secondLen = buf.readableBytes() - firstLen
+            val bbIn = new ByteBufInputStream(buf)
             val iter = inst.deserializeStream(bbIn).asKeyValueIterator
-            withResource(iter.next()._2.asInstanceOf[ColumnarBatch])(
-              b0 => assert(b0.numRows() == 7 && bbIn.available() == secondLen))
-            withResource(iter.next()._2.asInstanceOf[ColumnarBatch])(
-              b1 => assert(b1.numRows() == 13 && !iter.hasNext))
+            assert(consumeBatchRows(iter) == 7, "first 0-col batch row count")
+            assert(bbIn.available() == secondLen, "ByteBufInputStream must not read ahead")
+            assert(consumeBatchRows(iter) == 13, "second 0-col batch row count")
+            assert(!iter.hasNext, "expected EOF after second batch")
           } finally buf.release()
         }
       }
-      val gMode = ShuffleKudoMode.GPU
-      val ser = new GpuColumnarBatchSerializer(newMetrics(), schema, gMode, true, false)
-      val (rInst, wInst, retained) = (ser.newInstance().asInstanceOf[KudoGpuSerializerInstance],
-        ser.newInstance(), Unpooled.directBuffer(64))
-      withTaskContext(99L) { _ =>
-        withResource(buildBatch(1))(in => withResource(partitionBatch(in, true, gMode)) { sl =>
-          (0 until 6).foreach { _ =>
-            val f = Unpooled.directBuffer(64)
-            try {
-              withResource(wInst.serializeStream(new ByteBufOutputStream(f)))(_.writeValue(sl.head))
-              rInst.deserializeStream(new ByteBufInputStream(f)).asKeyValueIterator
-                .foreach(kv => withResource(kv._2.asInstanceOf[ColumnarBatch])(_ => ()))
-            } finally f.release()
+      val rInst = newInst()
+      val wInst = newInst()
+      withPartitionSlice(1, true, ShuffleKudoMode.GPU) { (_, slice) =>
+        class TestFrame(repeats: Int = 2) {
+          val buf: ByteBuf = makeFrameBuf(wInst, slice, repeats)
+          val in = new CountingByteBufInputStream(buf, release = true)
+          val ds = rInst.deserializeStream(in)
+          lazy val it = ds.asKeyValueIterator
+          def nextSpan(): (Long, Long) =
+            withResource(it.next()._2.asInstanceOf[ColumnarBatch])(kudoSpan).get
+        }
+        val tc1 = new MockTaskContext(101L, 0)
+        val tc2 = new MockTaskContext(102L, 0)
+        try {
+          TrampolineUtil.setTaskContext(tc1)
+          val sA = new TestFrame()
+          val sB = new TestFrame()
+          (0 until 2).foreach { _ =>
+            assert(consumeBatchRows(sA.it) == 3, "stream A rows")
+            assert(consumeBatchRows(sB.it) == 3, "stream B rows")
           }
-          withResource(wInst.serializeStream(new ByteBufOutputStream(retained))) { s =>
-            s.writeValue(sl.head); s.writeValue(sl.head)
+          assert(!sA.it.hasNext && sA.buf.refCnt() == 0, "stream A EOF should release ByteBuf")
+          assert(!sB.it.hasNext && sB.buf.refCnt() == 0, "stream B EOF should release ByteBuf")
+          val sClosed = new TestFrame()
+          assert(consumeBatchRows(sClosed.it) == 3, "explicit close first batch")
+          sClosed.ds.close()
+          assert(sClosed.buf.refCnt() == 0, "explicit close must release ByteBuf")
+          assert(sClosed.in.closeCount == 1, "explicit close should close stream once")
+          val sTask1 = new TestFrame(3)
+          assert(consumeBatchRows(sTask1.it) == 3, "task 1 mid-frame batch")
+          TrampolineUtil.setTaskContext(tc2)
+          (0 until sampleCount).foreach { _ =>
+            val frame = new TestFrame(1)
+            assert(consumeBatchRows(frame.it) == 3, "task 2 sample rows")
+            assert(!frame.it.hasNext, "task 2 sample EOF")
           }
-          withResource(rInst.deserializeStream(new ByteBufInputStream(retained, true))
-            .asKeyValueIterator.next()._2.asInstanceOf[ColumnarBatch])(_ => ())
-          assert(rInst.sharedState.sharedBuffer.isDefined && retained.refCnt() == 1 &&
-            rInst.byteBufTracker.taskCompletionRegistrations == 1)
-        })
+          val sTask2 = new TestFrame()
+          val first = sTask2.nextSpan()
+          assert(consumeBatchRows(sTask1.it) == 3, "task 1 can still read its own stream")
+          tc1.markTaskComplete()
+          assert(sClosed.in.closeCount == 1, "explicit close must remove task callback")
+          assert(sTask1.buf.refCnt() == 0, "completing task 1 must close task 1 mid-frame stream")
+          assert(sTask2.buf.refCnt() == 1, "completing task 1 must not close task 2 stream")
+          assert(sTask2.nextSpan()._1 == first._1 + first._2,
+            "completing task 1 must not close task 2 shared Kudo buffer")
+          assert(!sTask2.it.hasNext && sTask2.buf.refCnt() == 0, "task 2 stream EOF cleanup")
+        } finally Seq[AutoCloseable](() => tc1.markTaskComplete(), () => tc2.markTaskComplete(),
+          () => TrampolineUtil.unsetTaskContext(), () => ScalableTaskCompletion.reset()).safeClose()
       }
-      assert(retained.refCnt() == 0 && rInst.sharedState.sharedBuffer.isEmpty && recorder.allClosed)
+      assert(recorder.allClosed, "completing task 2 must release task 2 shared Kudo buffer")
     }
   }
 }
