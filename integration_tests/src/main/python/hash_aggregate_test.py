@@ -3749,3 +3749,30 @@ def test_sort_aggregate_collect_list_preserves_order():
     # Also verify intra-group collect_list element order with default settings on all versions.
     assert_gpu_and_cpu_are_equal_collect(lambda spark: do_it(spark).orderBy("k"))
 
+
+@allow_non_gpu('BroadcastHashJoinExec', 'BroadcastExchangeExec', 'HashedRelationBroadcastMode',
+               'AttributeReference', 'KnownFloatingPointNormalized', 'NormalizeNaNAndZero')
+def test_sort_aggregate_streamed_broadcast_join_preserves_order():
+    # Hash joins propagate streamedPlan.outputOrdering, so RemoveRedundantSorts can eliminate an
+    # outer ORDER BY above a CPU BroadcastHashJoinExec whose streamed child is SortAggregateExec.
+    # GpuSortAggregateExecMeta must still preserve output ordering across the hash join.
+    def do_it(spark):
+        a = spark.range(0, 200, 1, 1).select(
+            ((f.col("id") * 37) % 50).alias("k"),
+            f.col("id").cast("string").alias("v"),
+        )
+        b = spark.range(0, 50, 1, 1).select(
+            f.col("id").alias("k"),
+            (f.col("id") * 10).alias("w"),
+        )
+        return a.groupBy("k").agg(f.max("v").alias("mv")) \
+            .join(f.broadcast(b), "k").orderBy("k")
+
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it,
+        conf={
+            'spark.sql.adaptive.enabled': 'false',
+            'spark.sql.shuffle.partitions': '1',
+            'spark.cudf.sql.exec.BroadcastHashJoinExec': 'false',
+        })
+

@@ -1495,9 +1495,12 @@ abstract class GpuTypedImperativeSupportedAggregateExecMeta[INPUT <: BaseAggrega
       case _ => true
     }
 
+  protected def tagPlanBeforeBufferHandling(): Unit = ()
+
   override def tagPlanForGpu(): Unit = {
     super.tagPlanForGpu()
     aggBufTypeOverrideFailure.foreach(willNotWorkOnGpu)
+    tagPlanBeforeBufferHandling()
 
     // If a typedImperativeAggregate function run across CPU and GPU (ex: Partial mode on CPU,
     // Merge mode on GPU), it will lead to a runtime crash. Because aggregation buffers produced
@@ -1967,12 +1970,15 @@ object GpuSortAggregateExecMeta {
       p.wrapped match {
         case _: ShuffleExchangeLike | _: BroadcastExchangeLike |
              _: SortExec | _: TakeOrderedAndProjectExec => false
-        case _: ShuffledHashJoinExec | _: BroadcastHashJoinExec => false
         case h: HashAggregateExec => hasOrderSensitiveAgg(h)
         case o: ObjectHashAggregateExec => hasOrderSensitiveAgg(o)
         case s: SortAggregateExec =>
           !isSameAggregateMerge(childAgg, s) && hasOrderSensitiveAgg(s)
-        case _: FilterExec | _: ProjectExec => needsOutputOrdering(p.parent, childAgg)
+        // Hash joins propagate streamedPlan.outputOrdering (for non-FullOuter joins), so keep
+        // walking up to see whether an ancestor or root can observe this ordering.
+        case _: FilterExec | _: ProjectExec |
+             _: ShuffledHashJoinExec | _: BroadcastHashJoinExec =>
+          needsOutputOrdering(p.parent, childAgg)
         case _ => true
       }
     case _ => true
@@ -1997,9 +2003,7 @@ class GpuSortAggregateExecMeta(
       Nil
     }
 
-  override def tagPlanForGpu(): Unit = {
-    super.tagPlanForGpu()
-
+  override protected def tagPlanBeforeBufferHandling(): Unit = {
     if (canThisBeReplaced && preserveOutputOrdering) {
       val sortRule = GpuOverrides.execs.get(classOf[SortExec])
       if (!sortRule.exists(r =>
@@ -2022,31 +2026,39 @@ class GpuSortAggregateExecMeta(
       }
     }
 
-    // Make sure this is the last check - if this is SortAggregate, the children can be sorts and we
-    // want to validate they can run on GPU and remove them before replacing this with a
-    // HashAggregate.
+    if (canThisBeReplaced) {
+      childPlans.foreach { plan =>
+        if (plan.wrapped.isInstanceOf[SortExec] && !plan.canThisBeReplaced) {
+          willNotWorkOnGpu("one of the preceding SortExec's cannot be replaced")
+        }
+      }
+    }
+  }
+
+  override def tagPlanForGpu(): Unit = {
+    super.tagPlanForGpu()
+
+    // Make sure this is the last check - if this is SortAggregate, the children can be sorts and
+    // we only remove them once replacing this with a HashAggregate is finalized (including
+    // TypedImperativeAggregate buffer handling).
     if (canThisBeReplaced) {
       childPlans.foreach { plan =>
         if (plan.wrapped.isInstanceOf[SortExec]) {
-          if (!plan.canThisBeReplaced) {
-            willNotWorkOnGpu("one of the preceding SortExec's cannot be replaced")
+          // But if this includes an order-sensitive aggregate (first, last, or collect_list) and
+          // the sort includes more than what the group by requires we cannot drop the sort. For
+          // example if the group by is on a single key "a", but the ordering is on "a" and "b",
+          // then we have to keep the sort, so that the rows are ordered to take "b" into account
+          // before the aggregate works on it.
+          val shouldRemoveSort = if (GpuSortAggregateExecMeta.hasOrderSensitiveAgg(agg)) {
+            val sortedOrder = plan.wrapped.asInstanceOf[SortExec].sortOrder
+            val groupByRequiredOrdering = agg.requiredChildOrdering.head
+            sortedOrder == groupByRequiredOrdering
           } else {
-            // But if this includes an order-sensitive aggregate (first, last, or collect_list) and
-            // the sort includes more than what the group by requires we cannot drop the sort. For
-            // example if the group by is on a single key "a", but the ordering is on "a" and "b",
-            // then we have to keep the sort, so that the rows are ordered to take "b" into account
-            // before the aggregate works on it.
-            val shouldRemoveSort = if (GpuSortAggregateExecMeta.hasOrderSensitiveAgg(agg)) {
-              val sortedOrder = plan.wrapped.asInstanceOf[SortExec].sortOrder
-              val groupByRequiredOrdering = agg.requiredChildOrdering.head
-              sortedOrder == groupByRequiredOrdering
-            } else {
-              true
-            }
+            true
+          }
 
-            if (shouldRemoveSort) {
-              plan.shouldBeRemoved("replacing sort aggregate with hash aggregate")
-            }
+          if (shouldRemoveSort) {
+            plan.shouldBeRemoved("replacing sort aggregate with hash aggregate")
           }
         }
       }

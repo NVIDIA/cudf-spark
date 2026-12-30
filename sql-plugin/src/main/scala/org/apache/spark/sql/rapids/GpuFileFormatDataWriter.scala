@@ -16,6 +16,8 @@
 
 package org.apache.spark.sql.rapids
 
+import java.util.Optional
+
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.util.hashing.{MurmurHash3 => ScalaMurmur3Hash}
@@ -549,11 +551,31 @@ class GpuDynamicPartitionDataSingleWriter(
     }
   }
 
-  private def computeColumnRunDiff(col: ColumnView, numRows: Int): CudfColumnVector = {
+  private def compareAdjacentRows(col: ColumnView, numRows: Int): CudfColumnVector = {
     withResource(col.splitAsViews(numRows - 1)) { prevViews =>
       withResource(col.splitAsViews(1)) { currViews =>
         prevViews(0).binaryOp(BinaryOp.NULL_NOT_EQUALS, currViews(1), DType.BOOL8)
       }
+    }
+  }
+
+  private def computeColumnRunDiff(col: ColumnView, numRows: Int): CudfColumnVector = {
+    if (col.getNullCount == numRows) {
+      withResource(Scalar.fromBool(false)) { falseScalar =>
+        CudfColumnVector.fromScalar(falseScalar, numRows - 1)
+      }
+    } else if (col.getType == DType.LIST) {
+      // BinaryType is represented as LIST<UINT8>, which cuDF binaryOp does not accept directly.
+      // Viewing the raw bytes and offsets as STRING compares byte-for-byte with NULL == NULL.
+      withResource(col.getChildColumnView(0)) { dataCol =>
+        withResource(new ColumnView(DType.STRING, col.getRowCount,
+          Optional.of[java.lang.Long](col.getNullCount),
+          dataCol.getData, col.getValid, col.getOffsets)) { strView =>
+          compareAdjacentRows(strView, numRows)
+        }
+      }
+    } else {
+      compareAdjacentRows(col, numRows)
     }
   }
 

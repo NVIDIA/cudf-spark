@@ -1282,3 +1282,56 @@ def test_parquet_write_partitioned_hash_optimize_sort(spark_tmp_path, max_concur
         lambda spark, path: spark.read.parquet(path),
         data_path,
         conf=conf)
+
+
+@ignore_order
+@allow_non_gpu('SortExec', 'SortOrder', 'AttributeReference')
+@pytest.mark.parametrize('max_concurrent_writers', [0, 100])
+def test_parquet_write_binary_partition_column(spark_tmp_path, max_concurrent_writers):
+    # BinaryType partition columns are stored as LIST<UINT8> in cuDF, so single-writer contiguous
+    # run splitting must handle LIST columns (including empty bytes and nulls).
+    from pyspark.sql.types import BinaryType, IntegerType, StructField, StructType
+    schema = StructType([
+        StructField('bin', BinaryType(), True),
+        StructField('v', IntegerType(), True),
+    ])
+    conf = {
+        'spark.sql.maxConcurrentOutputFileWriters': str(max_concurrent_writers),
+    }
+
+    def do_write_mixed(spark, path):
+        rows = [
+            (b'aa', 1), (b'bb', 2), (b'aa', 3),
+            (b'cc', 4), (b'dd', 5), (b'cc', 6),
+            (None, 7), (None, 8),
+        ]
+        spark.createDataFrame(rows, schema).coalesce(1) \
+            .write.mode('overwrite').partitionBy('bin').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write_mixed,
+        lambda spark, path: spark.read.parquet(path),
+        spark_tmp_path + '/PARQUET_BINARY_PART_MIXED',
+        conf=conf)
+
+    def do_write_empty_bytes(spark, path):
+        rows = [(b'', 1), (b'aa', 2), (b'', 3)]
+        spark.createDataFrame(rows, schema).coalesce(1) \
+            .write.mode('overwrite').partitionBy('bin').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write_empty_bytes,
+        lambda spark, path: spark.read.parquet(path),
+        spark_tmp_path + '/PARQUET_BINARY_PART_EMPTY',
+        conf=conf)
+
+    def do_write_all_null(spark, path):
+        rows = [(None, 1), (None, 2), (None, 3)]
+        spark.createDataFrame(rows, schema).coalesce(1) \
+            .write.mode('overwrite').partitionBy('bin').parquet(path)
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        do_write_all_null,
+        lambda spark, path: spark.read.parquet(path),
+        spark_tmp_path + '/PARQUET_BINARY_PART_NULL',
+        conf=conf)
