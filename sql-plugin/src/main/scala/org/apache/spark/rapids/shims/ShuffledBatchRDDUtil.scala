@@ -56,6 +56,9 @@ object ShuffledBatchRDDUtil {
 
       case spec: CoalescedMapperPartitionSpec =>
         tracker.getMapLocation(dependency, spec.startMapIndex, spec.endMapIndex)
+
+      case other =>
+        throw new UnsupportedOperationException(s"Unsupported shuffle partition spec: $other")
     }
   }
 
@@ -147,6 +150,8 @@ object ShuffledBatchRDDUtil {
           0,
           numReducers)
         (reader, getPartitionSize(blocksByAddress))
+      case other =>
+        throw new UnsupportedOperationException(s"Unsupported shuffle partition spec: $other")
     }
   }
 }
