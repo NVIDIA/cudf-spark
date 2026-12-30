@@ -19,16 +19,34 @@ package com.nvidia.spark.rapids.gsm.store
 import java.io.File
 import java.nio.file.Files
 
+import java.util.concurrent.ConcurrentLinkedQueue
+
 import org.apache.spark.network.shuffle.ExecutorDiskUtils
+import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 
 /** .cdata paths in the executor's registered dirs, unlink, and app removal. */
-class GsmFileManagerSuite extends AnyFunSuite {
+class GsmFileManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
 
   private val SubDirs = 64
 
+  /** Temporary dirs a test made, deleted after it. */
+  private val tempRoots = new ConcurrentLinkedQueue[File]()
+
+  override def afterEach(): Unit = {
+    try {
+      Iterator.continually(tempRoots.poll()).takeWhile(_ != null).foreach(deleteRecursively)
+    } finally super.afterEach()
+  }
+
+  private def deleteRecursively(f: File): Unit = {
+    Option(f.listFiles()).foreach(_.foreach(deleteRecursively))
+    f.delete()
+  }
+
   private def localDirs(): Array[String] = {
     val root = Files.createTempDirectory("gsm-file-manager-suite").toFile
+    tempRoots.add(root)
     (0 until 2).map(i => new File(root, s"local$i").getAbsolutePath).toArray
   }
 

@@ -116,8 +116,8 @@ public class GsmDiskSink implements Closeable {
     /** Per-file append queues (perFileQueue only). A queue is removed when it empties. */
     private final ConcurrentHashMap<File, FileQueue> fileQueues = new ConcurrentHashMap<>();
 
-    /** Set first in {@code #close}. A file queue refuses appends once it is set, so close can
-     *  find and fail every append that will not run. */
+    /** Set first in {@code #close}. {@code #submitAppend} fails an append once it is set, so
+     *  close can find and fail every append that will not run. */
     private volatile boolean closed;
 
     /** Read-held by {@code #submitAppend} across its {@code closed} check and pool submit;
@@ -201,15 +201,20 @@ public class GsmDiskSink implements Closeable {
     public void submitAppend(File file, HostMemoryBuffer[] blocks, int[] lens, int n,
                              DrainListener listener) {
         AppendTask task = new AppendTask(file, blocks, lens, n, listener);
+        boolean rejected;
         closeLock.readLock().lock();
         try {
-            if (closed) {
-                task.reject(new RejectedExecutionException("[GSM] disk sink closed"));
-                return;
+            rejected = closed;
+            if (!rejected) {
+                enqueue(file, task);
             }
-            enqueue(file, task);
         } finally {
             closeLock.readLock().unlock();
+        }
+
+        // Outside the lock, so a listener that calls close does not wait on its own read lock.
+        if (rejected) {
+            task.reject(new RejectedExecutionException("[GSM] disk sink closed"));
         }
     }
 
@@ -289,7 +294,26 @@ public class GsmDiskSink implements Closeable {
         if (!start) {
             return;
         }
-        pool.submit(() -> drainFile(file, q));
+
+        // execute, not submit: shutdownNow then returns the DrainFile, so close can fail the
+        // appends on its queue even if the queue is no longer in fileQueues.
+        pool.execute(new DrainFile(file, q));
+    }
+
+    /** Pool task that runs one file queue ({@code #drainFile}). */
+    private final class DrainFile implements Runnable {
+        private final File file;
+        private final FileQueue q;
+
+        DrainFile(File file, FileQueue q) {
+            this.file = file;
+            this.q = q;
+        }
+
+        @Override
+        public void run() {
+            drainFile(file, q);
+        }
     }
 
     /** Run {@code file}'s queued appends in order until the queue is empty, then remove it. */
@@ -302,8 +326,9 @@ public class GsmDiskSink implements Closeable {
                     q.running = false;
 
                     // A submitter that took this queue before the remove still adds to it and
-                    // starts a drainFile for it, alongside one for a new queue of the same
-                    // file. The file's write lock still serializes their writes.
+                    // starts a DrainFile for it, alongside one for a new queue of the same
+                    // file. The file's write lock still serializes their writes, and close
+                    // reaches the queue through that DrainFile.
                     fileQueues.remove(file, q);
                     return;
                 }
@@ -543,7 +568,11 @@ public class GsmDiskSink implements Closeable {
     /** Stop the drain pool, fail every append that will not run, and close the open files.
      *  Every append's listener hears exactly one outcome. Each drain thread frees its directIO
      *  staging buffer as it exits, which for a thread still running past the wait is after
-     *  close returns. */
+     *  close returns.
+     *
+     *  @throws java.lang.RuntimeException the first exception a listener threw from
+     *      {@code onFailed}, with later ones suppressed, after every append is failed and the
+     *      files are closed */
     @Override
     public void close() {
         closeLock.writeLock().lock();
@@ -570,20 +599,16 @@ public class GsmDiskSink implements Closeable {
         // lock, so a drainFile still running either took it already or never will.
         RejectedExecutionException cause =
             new RejectedExecutionException("[GSM] disk sink closed");
+        Throwable failure = null;
         for (Runnable r : dropped) {
             if (r instanceof AppendTask) {
-                ((AppendTask) r).reject(cause);
+                failure = reject((AppendTask) r, cause, failure);
+            } else if (r instanceof DrainFile) {
+                failure = rejectQueued(((DrainFile) r).q, cause, failure);
             }
         }
         for (FileQueue q : fileQueues.values()) {
-            List<Runnable> left;
-            synchronized (q) {
-                left = new ArrayList<>(q.tasks);
-                q.tasks.clear();
-            }
-            for (Runnable r : left) {
-                ((AppendTask) r).reject(cause);
-            }
+            failure = rejectQueued(q, cause, failure);
         }
         fileQueues.clear();
         for (OpenFile of : channelCache.values()) {
@@ -593,5 +618,43 @@ public class GsmDiskSink implements Closeable {
             }
         }
         channelCache.clear();
+        if (failure instanceof RuntimeException) {
+            throw (RuntimeException) failure;
+        }
+        if (failure instanceof Error) {
+            throw (Error) failure;
+        }
+        if (failure != null) {
+            throw new IllegalStateException("[GSM] a drain listener failed during close",
+                failure);
+        }
+    }
+
+    /** Fail every append on {@code q}. Returns {@code failure} with any listener exception
+     *  added (see {@code #reject}). */
+    private static Throwable rejectQueued(FileQueue q, Throwable cause, Throwable failure) {
+        List<Runnable> left;
+        synchronized (q) {
+            left = new ArrayList<>(q.tasks);
+            q.tasks.clear();
+        }
+        for (Runnable r : left) {
+            failure = reject((AppendTask) r, cause, failure);
+        }
+        return failure;
+    }
+
+    /** Fail {@code task}. A listener exception becomes the returned failure, or is suppressed
+     *  into {@code failure}, so close still fails the other appends and closes the files. */
+    private static Throwable reject(AppendTask task, Throwable cause, Throwable failure) {
+        try {
+            task.reject(cause);
+        } catch (Throwable t) {
+            if (failure == null) {
+                return t;
+            }
+            failure.addSuppressed(t);
+        }
+        return failure;
     }
 }
