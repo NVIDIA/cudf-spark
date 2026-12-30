@@ -137,7 +137,7 @@ abstract class FileSourceScanExecMetaBase(plan: FileSourceScanExec,
       wrapped.relation.partitionSchema,
       wrapped.relation.dataSchema,
       wrapped.relation.bucketSpec,
-      GpuFileSourceScanExec.convertFileFormat(wrapped.relation, conf),
+      GpuFileSourceScanExec.convertFileFormat(this),
       options)(sparkSession)
 
     GpuFileSourceScanExec(

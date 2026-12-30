@@ -871,6 +871,8 @@ class RapidsConf(rawConf: Map[String, String]) {
 
   lazy val maxNumAvroFilesParallel: Int = get(AVRO_MULTITHREAD_READ_MAX_NUM_FILES_PARALLEL)
 
+  lazy val isDeltaRowTrackingReadEnabled: Boolean = get(ENABLE_DELTA_ROW_TRACKING_READ)
+
   lazy val isDeltaWriteEnabled: Boolean = get(ENABLE_DELTA_WRITE)
 
   lazy val isIcebergEnabled: Boolean = get(ENABLE_ICEBERG)
