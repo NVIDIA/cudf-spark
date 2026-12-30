@@ -90,7 +90,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
     val parquetInfo = ParquetFileInfoWithBlockMeta(
       filePath = new Path("/test/file.parquet"),
       blocks = blocks,
-      partValues = InternalRow.empty,
+      constantValues = InternalRow.empty,
       schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
       readSchema = StructType(Seq.empty),
       dateRebaseMode = null,
@@ -197,7 +197,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
       val parquetInfo = ParquetFileInfoWithBlockMeta(
         filePath = new Path("/test/file.parquet"),
         blocks = blocks,
-        partValues = InternalRow.empty,
+        constantValues = InternalRow.empty,
         schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
         readSchema = StructType(Seq.empty),
         dateRebaseMode = null,
@@ -248,7 +248,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
     val parquetInfo = ParquetFileInfoWithBlockMeta(
       filePath = new Path("/test/file.parquet"),
       blocks = blocks,
-      partValues = InternalRow.empty,
+      constantValues = InternalRow.empty,
       schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
       readSchema = StructType(Seq.empty),
       dateRebaseMode = null,
@@ -328,7 +328,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
       val parquetInfo = ParquetFileInfoWithBlockMeta(
         filePath = new Path("/test/file.parquet"),
         blocks = blocks,
-        partValues = InternalRow.empty,
+        constantValues = InternalRow.empty,
         schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
         readSchema = StructType(Seq.empty),
         dateRebaseMode = null,
@@ -418,7 +418,7 @@ class GpuPostProcessorRetrySuite extends RmmSparkRetrySuiteBase {
       val parquetInfo = ParquetFileInfoWithBlockMeta(
         filePath = new Path("/test/file.parquet"),
         blocks = blocks,
-        partValues = InternalRow.empty,
+        constantValues = InternalRow.empty,
         schema = ShimUtils.getParquetUnshader().unshade(parquetSchema),
         readSchema = StructType(Seq.empty),
         dateRebaseMode = null,

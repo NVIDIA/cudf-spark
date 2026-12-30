@@ -22,7 +22,7 @@ import java.util.function.LongFunction
 import scala.collection.JavaConverters._
 
 import ai.rapids.cudf.HostColumnVector
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.{GpuTypeShims, ShimUnaryExecNode}
 import org.apache.arrow.vector.{BaseFixedWidthVector, BaseVariableWidthVector, BigIntVector,
@@ -93,12 +93,12 @@ object HostColumnarToGpu extends Logging {
   /** Copies the host pieces of a column to the GPU and concatenates them there. */
   def concatenateOnDevice(
       pieces: java.util.List[HostColumnVector]): ai.rapids.cudf.ColumnVector = {
+    require(pieces != null && !pieces.isEmpty, "pieces cannot be null or empty")
     if (pieces.size() == 1) {
       pieces.get(0).copyToDevice()
     } else {
-      withResource(pieces.asScala.toSeq.safeMap(_.copyToDevice())) { onDevice =>
-        ai.rapids.cudf.ColumnVector.concatenate(onDevice: _*)
-      }
+      HostColumnarBatchWithRowRange.concatenateOnDevice(
+        pieces.toArray(new Array[HostColumnVector](pieces.size())))
     }
   }
 
@@ -257,6 +257,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
 
   var batchBuilder: GpuColumnVector.GpuColumnarBatchBuilderBase = _
   var totalRows = 0
+  private val dataTypes = GpuColumnVector.extractTypes(schema)
 
   // Arrow vectors of these types are copied in bulk, see HostColumnarToGpu.arrowBulkCopy
   private def arrowTypesSupported(schema: StructType): Boolean = {
@@ -325,37 +326,39 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   override def hasAnyToConcat: Boolean = totalRows > 0
 
   // Pulling the host batches of a GPU batch is CPU work, such as decoding a file, so next()
-  // can give up the semaphore while it does that, and concatAllAndPutOnGPU acquires it again.
-  // hasNext leaves it alone, as operators above may call it while they still use the GPU.
+  // can give up the semaphore until the host batch is ready to transfer. hasNext leaves it
+  // alone, as operators above may call it while they still use the GPU.
   // Off by default: the released task keeps its device memory, which the GPU concurrency
   // does not account for.
   override def next(): ColumnarBatch = {
-    if (releaseSemaphoreWhilePulling) {
+    if (hasPendingCoalesceBatches) {
+      GpuSemaphore.acquireIfNecessary(TaskContext.get())
+    } else if (releaseSemaphoreWhilePulling) {
       GpuSemaphore.releaseIfNecessary(TaskContext.get())
     }
     super.next()
   }
 
-  override def concatAllAndPutOnGPU(): ColumnarBatch = {
-    // About to place data back on the GPU
-    GpuSemaphore.acquireIfNecessary(TaskContext.get())
-
-    val ret = RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch]{
-      batchBuilder.tryBuild(totalRows)
+  private def buildHostBatch(): HostColumnarBatchWithRowRange = {
+    val hostPieces = RmmRapidsRetryIterator.withRetryNoSplit {
+      batchBuilder.buildHostColumnPieces()
     }
-    val maxDeviceMemory = GpuColumnVector.getTotalDeviceMemoryUsed(ret)
-
-    // refine the estimate for number of rows based on this batch
-    batchRowLimit = GpuBatchUtils.estimateRowCount(goal.targetSizeBytes, maxDeviceMemory,
-      ret.numRows())
-    ret
+    val hostBatch = HostColumnarBatchWithRowRange.fromOwnedPieces(hostPieces, totalRows, dataTypes)
+    closeOnExcept(hostBatch) { batch =>
+      GpuSemaphore.acquireIfNecessary(TaskContext.get())
+      batch
+    }
   }
 
-  override val supportsRetryIterator: Boolean = false
+  override def concatAllAndPutOnGPU(): ColumnarBatch = {
+    RmmRapidsRetryIterator.withRetryNoSplit(buildHostBatch())(_.copyToGpu())
+  }
 
   override def getCoalesceRetryIterator: Iterator[ColumnarBatch] = {
-    throw new UnsupportedOperationException(
-      "HostColumnarToGpu iterator does not support retry iterators")
+    RmmRapidsRetryIterator.withRetry(
+        buildHostBatch(), HostColumnarBatchWithRowRange.splitInHalf _) { batch =>
+      batch.copyToGpu()
+    }
   }
 
   override def cleanupConcatIsDone(): Unit = {
