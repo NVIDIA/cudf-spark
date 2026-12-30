@@ -23,11 +23,13 @@ package com.nvidia.spark.rapids
 import java.lang.reflect.Modifier
 import java.util.Optional
 
+import scala.collection.mutable
+
 import ai.rapids.cudf.{ColumnVector, ColumnView, DType, Scalar, Table, VariantOperationResult,
   VariantUtils}
 import ai.rapids.cudf.ast.{AstExpression, BinaryOperation, BinaryOperator, ColumnReference,
   Literal}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 
 /**
  * Adapts Spark's physical Variant layout to cuDF and scopes ownership of raw extraction results.
@@ -66,6 +68,20 @@ private[rapids] object GpuVariantExtraction {
       }
     }
 
+  /** The required APIs plus the extraction of several paths, which combined expressions use. */
+  def hasMultiFieldApis(loadClass: String => Class[_]): Boolean =
+    hasRequiredApis(loadClass) && {
+      try {
+        val result = loadClass("ai.rapids.cudf.VariantOperationResult")
+        val extract = loadClass("ai.rapids.cudf.VariantUtils").getMethod(
+          "getVariantFieldValuesWithStatus", classOf[ColumnView], classOf[Array[String]])
+        extract.getReturnType.getComponentType == result &&
+          Modifier.isStatic(extract.getModifiers)
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: LinkageError => false
+      }
+    }
+
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {
       val utils = loadClass("ai.rapids.cudf.VariantUtils")
@@ -99,14 +115,35 @@ private[rapids] object GpuVariantExtraction {
     }
   }
 
+  /** A check below whose answer depends only on the input batch, or on a prefix of the path. */
+  private[rapids] sealed trait BatchCheck
+  private[rapids] case class ExceedsSizeLimit(sizeLimit: Long) extends BatchCheck
+  private[rapids] case object InvalidMetadataHeader extends BatchCheck
+  /** The root has the prefix `$`. */
+  private[rapids] case class UnrecognizedPrimitiveAt(prefix: String, typeIds: Seq[Int])
+    extends BatchCheck
+
+  /** The answers of these checks, so that extractions from the same batch ask each one once. */
+  private[rapids] final class BatchChecks {
+    private val answers = mutable.HashMap.empty[BatchCheck, Boolean]
+
+    def once(check: BatchCheck)(answer: => Boolean): Boolean =
+      answers.getOrElseUpdate(check, answer)
+
+    /** The checks answered so far, for tests. */
+    def answered: collection.Set[BatchCheck] = answers.keySet
+  }
+
   /**
    * The extraction result for one batch, together with the normalized cuDF Variant view it was
-   * computed from, so that the checks below reuse that view instead of rebuilding it.
+   * computed from, so that the checks below reuse that view instead of rebuilding it, and the
+   * answers of those checks that other extractions from the same view share.
    */
   final class Extraction private[GpuVariantExtraction] (
       result: VariantOperationResult,
       cudfVariant: ColumnView,
-      val path: String) {
+      val path: String,
+      private[rapids] val checks: BatchChecks) {
     def getValue: ColumnVector = result.getValue
     def getStatus: ColumnVector = result.getStatus
     def rowCount: Long = cudfVariant.getRowCount
@@ -122,8 +159,9 @@ private[rapids] object GpuVariantExtraction {
      * costs a fallback.
      */
     def failsVariantConstructor(sizeLimit: Long = SparkVariantSizeLimit): Boolean = {
-      exceedsSizeLimit(cudfVariant, sizeLimit) ||
-        (!path.startsWith("$.") && hasInvalidMetadataHeader(cudfVariant))
+      checks.once(ExceedsSizeLimit(sizeLimit))(exceedsSizeLimit(cudfVariant, sizeLimit)) ||
+        (!path.startsWith("$.") &&
+          checks.once(InvalidMetadataHeader)(hasInvalidMetadataHeader(cudfVariant)))
     }
 
     /**
@@ -163,7 +201,11 @@ private[rapids] object GpuVariantExtraction {
       unrecognizedIds.nonEmpty && (pathPrefixes(path) match {
         // A path the shared parser cannot split falls back rather than skipping the prefixes.
         case None => true
-        case Some(prefixes) => root || prefixes.exists(atPrefix)
+        case Some(prefixes) =>
+          checks.once(UnrecognizedPrimitiveAt("$", unrecognizedIds))(root) ||
+            prefixes.exists { prefix =>
+              checks.once(UnrecognizedPrimitiveAt(prefix, unrecognizedIds))(atPrefix(prefix))
+            }
       })
     }
   }
@@ -202,10 +244,121 @@ private[rapids] object GpuVariantExtraction {
       path: String)(f: Extraction => T): T = {
     withCudfVariantView(variantStruct) { cudfVariant =>
       withResource(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, path)) { result =>
-        f(new Extraction(result, cudfVariant, path))
+        f(new Extraction(result, cudfVariant, path, new BatchChecks))
       }
     }
   }
+
+  /**
+   * Extracts each path of `planner` from one batch, in the calls that it gives, and passes each
+   * result to `f` in path order. As above, `f` borrows the result columns, which are closed when
+   * it returns. Callers check `supportsLayout` first.
+   *
+   * @param extract makes one call, given the cuDF Variant view and the paths of the call
+   */
+  def withRawExtractions(
+      variantStruct: ColumnView,
+      planner: CallPlanner,
+      maxExtraBytesPerCall: Long,
+      extract: (ColumnView, Seq[String]) => Array[VariantOperationResult] = extractAll)(
+      f: Extraction => Unit): Unit = {
+    withCudfVariantView(variantStruct) { cudfVariant =>
+      val valueBytes = withResource(cudfVariant.getChildColumnView(1)) { value =>
+        withResource(value.getChildColumnView(0))(_.getRowCount)
+      }
+      val checks = new BatchChecks
+      planner.plan(cudfVariant.getRowCount, valueBytes, maxExtraBytesPerCall).foreach { call =>
+        consumeEach(extract(cudfVariant, call)) { (result, i) =>
+          f(new Extraction(result, cudfVariant, call(i), checks))
+        }
+      }
+    }
+  }
+
+  /** Extracts all of `paths`, at least one, in one native call. */
+  private[rapids] def extractAll(
+      cudfVariant: ColumnView,
+      paths: Seq[String]): Array[VariantOperationResult] = paths match {
+    case Seq(path) => Array(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, path))
+    case _ => VariantUtils.getVariantFieldValuesWithStatus(cudfVariant, paths.toArray)
+  }
+
+  /**
+   * Passes each element and its index to `f` in order, and closes it when `f` returns. After a
+   * failure, the elements not closed yet are closed too, and the first error is the one thrown,
+   * where `safeConsume` would throw the last one. Clears the array as it goes.
+   */
+  private[rapids] def consumeEach[R <: AutoCloseable](
+      results: Array[R])(f: (R, Int) => Unit): Unit = {
+    closeOnExcept(results) { _ =>
+      results.indices.foreach { i =>
+        f(results(i), i)
+        // Cleared before it is closed, so that a failing close is not repeated.
+        withResource(results(i)) { _ =>
+          results(i) = null.asInstanceOf[R]
+        }
+      }
+    }
+  }
+
+  // The device bytes that a call holds for each row and path besides the extracted values: the
+  // value's source offset, size and output offset, four bytes each, its status and its validity,
+  // rounded up. The scratch space of cuDF's copy is not included, because cuDF caps it at 96 MiB
+  // for a call, whatever the number of paths.
+  private val BytesPerRowAndPath = 14L
+
+  /**
+   * Groups `paths`, in order, into the native calls that extract them. The paths are distinct and
+   * come from `GpuVariantGet.parseSupportedPath`, so that no two of them read the same location.
+   * How they overlap is found once, here, and planning the calls of a batch compares no paths.
+   */
+  private[rapids] final class CallPlanner(paths: Seq[String]) {
+    private val pathArray = paths.toArray
+    require(pathArray.toSet.size == pathArray.length, "the paths must be distinct")
+
+    // For each path, the index of the last one before it that it is a prefix of, or that is a
+    // prefix of it; -1 if there is none.
+    private val lastOverlaps: Array[Int] = pathArray.indices.map { i =>
+      pathArray.lastIndexWhere(
+        other => isPrefix(other, pathArray(i)) || isPrefix(pathArray(i), other), i - 1)
+    }.toArray
+
+    /**
+     * Returns the paths of each call for one batch. A call takes its first path, and then the next
+     * ones while the estimate of their extra memory stays within `maxExtraBytes`.
+     *
+     * The estimate leaves out one copy of the input's `valueBytes`. In a well-formed value, the
+     * parts at paths of which none is a prefix of another are disjoint, so all of them together
+     * need no more than that copy, which is also the most that a single path can need. A path that
+     * is a prefix of another one in the call, or the other way round, copies bytes again, and is
+     * charged `valueBytes` for it.
+     */
+    def plan(rows: Long, valueBytes: Long, maxExtraBytes: Long): Seq[Seq[String]] = {
+      val calls = mutable.ArrayBuffer.empty[Seq[String]]
+      var start = 0
+      var extraBytes = 0L
+      (1 until pathArray.length).foreach { i =>
+        val copiesAgain = lastOverlaps(i) >= start
+        val pathBytes = BytesPerRowAndPath * rows + (if (copiesAgain) valueBytes else 0L)
+        if (pathBytes <= maxExtraBytes - extraBytes) {
+          extraBytes += pathBytes
+        } else {
+          calls += pathArray.slice(start, i).toSeq
+          start = i
+          extraBytes = 0L
+        }
+      }
+      if (pathArray.nonEmpty) {
+        calls += pathArray.drop(start).toSeq
+      }
+      calls.toList
+    }
+  }
+
+  /** Whether the steps of `prefix` begin `path`; `$.a` begins `$.a.b` and `$.a[0]`, not `$.ab`. */
+  private def isPrefix(prefix: String, path: String): Boolean =
+    path.length > prefix.length && path.startsWith(prefix) &&
+      (path.charAt(prefix.length) == '.' || path.charAt(prefix.length) == '[')
 
   /**
    * Spark's VariantUtil.SIZE_LIMIT as this JVM sees it: 128 MiB in Spark 4.0, and in 4.1 unless

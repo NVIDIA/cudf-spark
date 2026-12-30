@@ -1618,3 +1618,257 @@ def test_variant_null_checks_on_outer_join_nulls(spark_tmp_path):
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         do_it, exist_classes='GpuRowToColumnarExec,GpuProjectExec,GpuIsNull,GpuIsNotNull',
         conf=_variant_parquet_conf, require_non_empty=True)
+
+
+# try_variant_get expressions over the same Variant column are combined into one extraction when a
+# projection is bound. That happens after the plan is captured, so these tests compare the results
+# with combining on and off with the CPU; the unit tests check what is combined.
+_combined_params = [pytest.param('true', id='combined'), pytest.param('false', id='separate')]
+
+
+def _combined_conf(combined, extra=None):
+    conf = dict(_variant_parquet_conf)
+    conf['spark.cudf.sql.expression.combined.GpuVariantGet'] = combined
+    conf.update(extra or {})
+    return conf
+
+
+def _write_multi_field_variant_parquet(spark, path):
+    spark.sql("""
+      SELECT id, parse_json(json) AS v
+      FROM VALUES
+        (0, '{"a":{"b":1,"c":"x","d":{"e":2.5}},"k1":1,"k2":"two","k3":3.5,"k4":true,' ||
+            '"k5":12.345,"arr":[1,{"q":"r"}],"h":7}'),
+        (1, '{"a":{"b":-7,"c":"été","d":{"e":null}},"k1":300,"k2":"","k3":-2.25,"k4":false,' ||
+            '"k5":-1.5,"arr":[],"h":"oops"}'),
+        (2, '{"a":null,"k1":null,"k2":null,"h":null}'),
+        (3, '{}'),
+        (4, 'null'),
+        (5, NULL),
+        (6, '{"a":{"b":"9","c":7},"k1":"42","k2":2,"k3":"1.5","k4":"true",' ||
+            '"k5":"3.14159","arr":"no","h":12}'),
+        (7, '{"a":[1,2],"k1":2147483648,"k5":1e40,"arr":[[1]]}')
+      AS source(id, json)
+    """).write.mode('overwrite').parquet(path)
+
+
+# Without this, Spark adds isnotnull(v) to filters. These tests are not about that check.
+_no_inferred_null_checks = {'spark.sql.constraintPropagation.enabled': 'false'}
+
+
+# Paths that share a prefix, one path read as several types, an array path and a missing path.
+_multi_fields = [
+    "try_variant_get(v, '$.a.b', 'int') AS ab",
+    "try_variant_get(v, '$.a.c', 'string') AS ac",
+    "try_variant_get(v, '$.a.d.e', 'double') AS ade",
+    "try_variant_get(v, '$.k1', 'bigint') AS k1",
+    "try_variant_get(v, '$.k1', 'tinyint') AS k1_byte",
+    "try_variant_get(v, '$.k1', 'string') AS k1_string",
+    "try_variant_get(v, '$.k1', 'int') + 1 AS k1_plus_one",
+    "try_variant_get(v, '$.k2', 'string') AS k2",
+    "try_variant_get(v, '$.k3', 'double') AS k3",
+    "try_variant_get(v, '$.k4', 'boolean') AS k4",
+    "try_variant_get(v, '$.k5', 'decimal(10,2)') AS k5",
+    "try_variant_get(v, '$.h', 'int') AS h",
+    "try_variant_get(v, '$.arr[1].q', 'string') AS arr_q",
+    "try_variant_get(v, '$.missing', 'int') AS missing"]
+
+
+@incompat
+@pytest.mark.parametrize('combined,extra_bytes', [
+    pytest.param('true', None, id='one-call'), pytest.param('true', '0', id='call-per-path'),
+    pytest.param('false', None, id='separate')])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_combined_fields(spark_tmp_path, combined, extra_bytes):
+    data_path = spark_tmp_path + '/VARIANT_COMBINED_FIELDS_PARQUET'
+    _with_cpu_variant_session(lambda spark: _write_multi_field_variant_parquet(spark, data_path))
+
+    extra = {'spark.cudf.sql.variant.multiField.maxExtraBytesPerCall': extra_bytes} \
+        if extra_bytes else {}
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.read.parquet(data_path).selectExpr('id', *_multi_fields).orderBy('id'),
+        exist_classes='GpuProjectExec,GpuVariantGet', conf=_combined_conf(combined, extra),
+        require_non_empty=True)
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('decimal_path,uses_bridge', [
+    pytest.param('$.p.x', False, id='all-on-gpu'), pytest.param('$.q', True, id='one-on-cpu')])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_combined_fields_use_cpu_bridge_only_when_needed(
+        spark_tmp_path, combined, decimal_path, uses_bridge):
+    # Every row decodes for $.p.x and $.p.y. $.q is a string, which needs the bridge as a decimal.
+    data_path = spark_tmp_path + '/VARIANT_COMBINED_BRIDGE_PARQUET'
+    _with_cpu_variant_session(lambda spark: spark.sql("""
+      SELECT id, parse_json(json) AS v FROM VALUES
+        (0, '{"p":{"x":9.995,"y":1.25},"q":"1.5"}'),
+        (1, '{"p":{"x":-9.995,"y":-1.25},"q":"b"}'),
+        (2, NULL)
+      AS source(id, json)""").write.mode('overwrite').parquet(data_path))
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.read.parquet(data_path).selectExpr(
+            'id', f"try_variant_get(v, '{decimal_path}', 'decimal(9,2)') AS d",
+            "try_variant_get(v, '$.p.y', 'decimal(9,6)') AS y",
+            "try_variant_get(v, '$.q', 'string') AS q").orderBy('id'),
+        exist_classes='GpuProjectExec,GpuVariantGet',
+        conf=_combined_conf(combined, {'spark.cudf.sql.metrics.level': 'DEBUG'}),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_variant_bridge(gpu, uses_bridge))
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('tz,cast_strings,uses_bridge', [
+    pytest.param('America/Los_Angeles', 'true', False, id='LA'),
+    pytest.param('America/Los_Angeles', 'false', True, id='LA-cast-disabled'),
+    # The GPU does not parse strings in a zone whose offset is not a whole hour.
+    pytest.param('+05:30', 'true', True, id='unsupported-zone')])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_combined_timestamp_fields(
+        spark_tmp_path, combined, tz, cast_strings, uses_bridge):
+    data_path = spark_tmp_path + '/VARIANT_COMBINED_TIMESTAMP_PARQUET'
+    _with_cpu_variant_session(lambda spark: spark.sql("""
+      SELECT id, to_variant_object(named_struct('s', s, 'z', z, 't', t)) AS v FROM VALUES
+        (0, '2026-11-29 10:00:00', '2026-11-29T10:00:00Z', TIMESTAMP'2024-01-02 03:04:05'),
+        (1, '2026-03-08T02:30:00', '2026-11-29T10:00:00+05:30', TIMESTAMP'1969-12-31 23:59:59'),
+        (2, 'abc', '2026', NULL)
+      AS source(id, s, z, t) UNION ALL SELECT 3, CAST(NULL AS VARIANT)
+      """).write.mode('overwrite').parquet(data_path))
+
+    conf = _combined_conf(combined, {
+        'spark.cudf.sql.metrics.level': 'DEBUG',
+        'spark.sql.session.timeZone': tz,
+        'spark.cudf.sql.castStringToTimestamp.enabled': cast_strings})
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.read.parquet(data_path).selectExpr(
+            'id', "try_variant_get(v, '$.s', 'timestamp') AS s",
+            "try_variant_get(v, '$.z', 'timestamp') AS z",
+            "try_variant_get(v, '$.t', 'timestamp') AS t",
+            "try_variant_get(v, '$.s', 'string') AS s_string").orderBy('id'),
+        exist_classes='GpuProjectExec,GpuVariantGet', conf=conf, require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_variant_bridge(gpu, uses_bridge))
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_combined_conditionals(spark_tmp_path, combined):
+    data_path = spark_tmp_path + '/VARIANT_COMBINED_CONDITIONALS_PARQUET'
+    _with_cpu_variant_session(lambda spark: _write_multi_field_variant_parquet(spark, data_path))
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.read.parquet(data_path).selectExpr(
+            'id',
+            "CASE WHEN try_variant_get(v, '$.k4', 'boolean') "
+            "THEN try_variant_get(v, '$.k1', 'int') "
+            "ELSE try_variant_get(v, '$.a.b', 'int') END AS case_value",
+            "IF(try_variant_get(v, '$.k1', 'int') > 10, try_variant_get(v, '$.k2', 'string'), "
+            "try_variant_get(v, '$.a.c', 'string')) AS if_value",
+            "COALESCE(try_variant_get(v, '$.a.b', 'int'), try_variant_get(v, '$.k1', 'int'), "
+            "try_variant_get(v, '$.h', 'int')) AS coalesce_value",
+            "try_variant_get(v, '$.k3', 'double') AS k3").orderBy('id'),
+        exist_classes='GpuProjectExec,GpuVariantGet', conf=_combined_conf(combined),
+        require_non_empty=True)
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_combined_filter(spark_tmp_path, combined):
+    data_path = spark_tmp_path + '/VARIANT_COMBINED_FILTER_PARQUET'
+    _with_cpu_variant_session(lambda spark: _write_multi_field_variant_parquet(spark, data_path))
+
+    # The filter itself reads two fields.
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: spark.read.parquet(data_path)
+            .filter("try_variant_get(v, '$.k1', 'bigint') + "
+                    "try_variant_get(v, '$.h', 'bigint') > 5")
+            .selectExpr('id', "try_variant_get(v, '$.k1', 'int') AS k1",
+                        "try_variant_get(v, '$.a.c', 'string') AS ac").orderBy('id'),
+        exist_classes='GpuFilterExec,GpuProjectExec,GpuVariantGet',
+        conf=_combined_conf(combined, _no_inferred_null_checks), require_non_empty=True)
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('value,metadata,error', [
+    pytest.param(b'', b'\x01\x00\x00', 'MALFORMED_VARIANT', id='empty-value'),
+    pytest.param(b'\x03\x01\x00\x02\x0c\x01', b'\x02\x00\x00', 'MALFORMED_VARIANT',
+                 id='bad-metadata-version'),
+    pytest.param(b'\x44' + b'\x00' * 8, b'\x01\x00\x00', 'UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT',
+                 id='unknown-primitive-17')])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_combined_malformed_input_preserves_error(combined, value, metadata, error):
+    from pyspark.sql.types import VariantVal
+
+    def do_it(spark, require_gpu=False):
+        # A valid row first, in the same partition and so in the same batch.
+        rows = [(VariantVal(b'\x03\x01\x00\x02\x0c\x01', b'\x01\x00\x00'),),
+                (VariantVal(value, metadata),)]
+        df = spark.createDataFrame(
+            spark.sparkContext.parallelize(rows, 1), 'v variant').selectExpr(
+                "try_variant_get(v, '$[0]', 'bigint') AS x",
+                "try_variant_get(v, '$[0].a', 'string') AS y",
+                "try_variant_get(v, '$[1]', 'int') AS z")
+        if require_gpu:
+            spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.assertContains(
+                df._jdf, 'GpuVariantGet')
+        return df.collect()
+
+    conf = _combined_conf(combined, {'spark.sql.adaptive.enabled': 'false',
+                                     'spark.cudf.sql.incompatibleOps.enabled': 'true'})
+    assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
+    assert_spark_exception(
+        lambda: with_gpu_session(lambda spark: do_it(spark, require_gpu=True), conf=conf), error)
+
+
+_guarded_malformed_conditions = [
+    pytest.param("{a} > 0 AND {x} IS NULL", id='and'),
+    pytest.param("{a} <= 0 OR {x} IS NULL", id='or'),
+    pytest.param("{a} > 0 AND {x} IS NULL AND {y} IS NULL", id='and-chain'),
+    pytest.param("{a} <= 0 OR {x} IS NOT NULL OR {y} IS NULL", id='or-chain'),
+    pytest.param("{a} > 0 AND ({x} IS NOT NULL OR {y} IS NULL)", id='or-in-and'),
+    pytest.param("{a} <= 0 OR ({x} IS NULL AND {y} IS NULL)", id='and-in-or')]
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@ignore_order(local=True)
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('condition', _guarded_malformed_conditions)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_combined_keeps_and_or_operands_lazy(combined, condition):
+    from pyspark.sql.types import VariantVal
+
+    # Keys "a" and "b". $.b is an empty object, or a primitive with type ID 17, which Spark rejects
+    # when a path steps into it.
+    metadata = b'\x01\x02\x00\x01\x02ab'
+
+    def row(a, b):
+        offsets = bytes([0, 2, 2 + len(b)])
+        return VariantVal(b'\x02\x02\x00\x01' + offsets + bytes([12, a & 0xff]) + b, metadata)
+
+    unknown_primitive = b'\x44' + b'\x00' * 8
+    rows = [(0, row(5, b'\x02\x00\x00')), (1, row(-1, unknown_primitive)),
+            (2, row(0, unknown_primitive))]
+    # Spark evaluates the later operands only for row 0. Each expression in them appears once,
+    # because Spark evaluates one that is repeated for every row.
+    a = "try_variant_get(v, '$.a', 'int')"
+    condition = condition.format(a=a, x="try_variant_get(v, '$.b.x', 'int')",
+                                 y="try_variant_get(v, '$.b.y', 'string')")
+
+    def table(spark):
+        return spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), 'id int, v variant')
+
+    conf = _combined_conf(combined, {'spark.sql.adaptive.enabled': 'false'})
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: table(spark).selectExpr(
+            'id', f'{condition} AS c', f'{a} AS a', "try_variant_get(v, '$.a', 'string') AS s"),
+        exist_classes='GpuProjectExec,GpuVariantGet', conf=conf, require_non_empty=True)
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: table(spark).filter(condition).selectExpr('id'),
+        exist_classes='GpuFilterExec,GpuVariantGet',
+        conf={**conf, **_no_inferred_null_checks}, require_non_empty=True)

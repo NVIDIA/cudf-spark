@@ -866,9 +866,16 @@ class GpuVariantGetSuite extends AnyFunSuite {
   }
 
   test("supported Variant paths") {
-    Seq("$.field", "$._field", "$.a1.b_2", "$.items[0].name", "$[0]", "$[0][01]",
-      "$[2147483647]").foreach { path =>
-      assert(GpuVariantGet.parseSupportedPath(path).contains(path))
+    Seq("$.field", "$._field", "$.a1.b_2", "$.items[0].name", "$[0]", "$[0][1]", "$[10][100]",
+      "$.a00.b01", "$[2147483647]").foreach { path =>
+      withClue(path)(assert(GpuVariantGet.parseSupportedPath(path).contains(path)))
+    }
+  }
+
+  test("leading zeros of array indexes are removed from Variant paths") {
+    Seq("$[00]" -> "$[0]", "$[000][01].a01" -> "$[0][1].a01", "$.a[010][100]" -> "$.a[10][100]",
+      "$[00000000002147483647]" -> "$[2147483647]").foreach { case (path, canonical) =>
+      withClue(path)(assert(GpuVariantGet.parseSupportedPath(path).contains(canonical)))
     }
   }
 

@@ -199,7 +199,13 @@ case class GpuMultiGetJsonObject(json: Expression,
   override def children: Seq[Expression] = Seq(json)
 }
 
-class GetJsonObjectCombiner(private val exp: GpuGetJsonObject) extends GpuExpressionCombiner {
+/**
+ * Combines get_json_object expressions that read the same JSON column.
+ *
+ * @param conf the conf of the query that the expressions belong to
+ */
+class GetJsonObjectCombiner(private val exp: GpuGetJsonObject, conf: SQLConf)
+  extends GpuExpressionCombiner {
   private var outputLocation = 0
   /**
    * A mapping between an expression and where in the output struct of
@@ -210,18 +216,23 @@ class GetJsonObjectCombiner(private val exp: GpuGetJsonObject) extends GpuExpres
 
   override def toString: String = s"GetJsonObjCombiner $toCombine"
 
-  override def hashCode: Int = {
+  // We don't support multi-get with the save path for verify yet
+  private def canCombine: Boolean = exp.savePathForVerify.isEmpty
+
+  override def hashCode: Int = if (canCombine) {
     // We already know that we are GetJsonObject, and what we can combine is based
     // on the json column being the same.
     "GetJsonObject".hashCode + (exp.json.semanticHash() * 17)
+  } else {
+    System.identityHashCode(this)
   }
 
+  /**
+   * A combiner that cannot be combined equals only itself.
+   */
   override def equals(o: Any): Boolean = o match {
-    case other: GetJsonObjectCombiner =>
-      exp.json.semanticEquals(other.exp.json) &&
-        // We don't support multi-get with the save path for verify yet
-        exp.savePathForVerify.isEmpty &&
-        other.exp.savePathForVerify.isEmpty
+    case other: GetJsonObjectCombiner => (this eq other) ||
+        (canCombine && other.canCombine && exp.json.semanticEquals(other.exp.json))
     case _ => false
   }
 
@@ -264,7 +275,6 @@ class GetJsonObjectCombiner(private val exp: GpuGetJsonObject) extends GpuExpres
         (StructField(fieldName(id), e.dataType, e.nullable), parsedPath)
     }
     val dt = StructType(fieldsNPaths.map(_._1))
-    val conf = SQLConf.get
     val targetBatchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
     GpuMultiGetJsonObject(json, fieldsNPaths.map(_._2), dt)(targetBatchSize)
   }
@@ -418,8 +428,6 @@ case class GpuGetJsonObject(
     }
   }
 
-  @transient
-  private lazy val combiner = new GetJsonObjectCombiner(this)
-
-  override def getCombiner(): GpuExpressionCombiner = combiner
+  override def getCombiner(conf: SQLConf): GpuExpressionCombiner =
+    new GetJsonObjectCombiner(this, conf)
 }

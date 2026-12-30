@@ -490,6 +490,16 @@ raises its error. Any row requiring the bridge sends the entire input batch thro
 evaluation, even when the surrounding plan contains `GpuVariantGet`. Temporary extraction and
 decoding columns are released before CPU conversion.
 
+When a projection or a filter evaluates several `try_variant_get` expressions over the same Variant
+column, the GPU extracts their fields together. An expression in a conditional branch, or in the
+right operand of an `AND` or `OR`, is combined this way only if the operator evaluates it for every
+row anyway, because otherwise Spark may skip it. By default Spark puts `isnotnull(v) AND` in front
+of most filters on a Variant column `v`, so the expressions of such a filter are not combined. Each
+combined expression returns the same values as on its own, and only the expressions that need the
+bridge for a batch use it. When several of them fail on the same batch, a different one of their
+errors may be raised. Set `spark.cudf.sql.expression.combined.GpuVariantGet=false` to turn this
+off.
+
 Native decimal decoding truncates during rescaling, so GPU conversion uses a decimal128
 intermediate with precision 38 and scale `min(targetScale + 1, 38)` to preserve rounding.
 Values outside that intermediate range fall back even if the final target could hold them;
