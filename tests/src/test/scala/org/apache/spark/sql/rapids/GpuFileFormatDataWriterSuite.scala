@@ -722,6 +722,54 @@ class GpuFileFormatDataWriterSuite extends AnyFunSuite with BeforeAndAfterEach {
     }
   }
 
+  test("dynamic partition data writer retries a non-floating partition split") {
+    resetMocks()
+    val batch = buildBatchWithPartitionedCol(2, 2, 1, 1)
+    withColumnarBatchesVerifyClosed(Seq(batch)) {
+      when(mockJobDescription.customPartitionLocations)
+        .thenReturn(Map.empty[TablePartitionSpec, String])
+      var attempts = 0
+      val writer = spy(new GpuDynamicPartitionDataSingleWriter(
+          mockJobDescription, mockTaskAttemptContext, mockCommitter, None) {
+        override protected def copyToHostAsBatch(
+            input: Table, colTypes: Array[DataType]): ColumnarBatch = {
+          attempts += 1
+          if (attempts == 1) {
+            throw new GpuRetryOOM("retry during non-floating partition key scan")
+          }
+          super.copyToHostAsBatch(input, colTypes)
+        }
+      })
+      val writes = ArrayBuffer.empty[(Int, Seq[String])]
+      doAnswer { invocation =>
+        val part = invocation.getArgument[Option[InternalRow]](0).get.getInt(0)
+        val output = mock[ColumnarOutputWriter]
+        doAnswer { write =>
+          val input = write.getArgument[SpillableColumnarBatch](0)
+          val rowCount = input.numRows()
+          withResource(input) { _ =>
+            withResource(input.getColumnarBatch()) { cb =>
+              withResource(GpuColumnVector.extractBases(cb).head.copyToHost()) { host =>
+                writes += ((part, (0 until cb.numRows()).map(i => host.getJavaString(i))))
+              }
+            }
+          }
+          Long.box(rowCount)
+        }.when(output).writeSpillableAndClose(any())
+        output
+      }.when(writer).newWriter(any(), any(), any())
+      try {
+        writer.writeWithIterator(Iterator(batch))
+        writer.commit()
+        assert(attempts == 2)
+        assert(writes.toSeq == Seq((2, Seq("2", "2")), (1, Seq("1", "1"))))
+        verify(writer, times(2)).newWriter(any(), any(), any())
+      } finally {
+        writer.releaseResources()
+      }
+    }
+  }
+
   Seq(FloatType, DoubleType).foreach { dataType =>
     test(s"dynamic partition data writer retries a $dataType partition split") {
       resetMocks()

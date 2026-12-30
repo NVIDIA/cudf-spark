@@ -641,14 +641,19 @@ class GpuDynamicPartitionDataSingleWriter(
     if (batch.numRows() == 0) {
       return withResource(batch)(_ => Array.empty[SplitPack])
     }
-    if (hasFloatingPartition) {
-      val input = closeOnExcept(batch) { _ =>
-        SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-      }
-      return withRetryNoSplit(input) { scb =>
+    val input = closeOnExcept(batch) { _ =>
+      SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+    }
+    withRetryNoSplit(input) { scb =>
+      if (hasFloatingPartition) {
         splitFloatingPartitionBatchAndClose(scb.getColumnarBatch())
+      } else {
+        splitNonFloatingPartitionBatchAndClose(scb.getColumnarBatch())
       }
     }
+  }
+
+  private def splitNonFloatingPartitionBatchAndClose(batch: ColumnarBatch): Array[SplitPack] = {
     val (keysCb, dataCb) = withResource(batch) { _ =>
       closeOnExcept(getDataColumnsAsBatch(batch)) { data =>
         (getKeysBatch(batch), data)
@@ -667,15 +672,9 @@ class GpuDynamicPartitionDataSingleWriter(
       }
     }
     val splits = closeOnExcept(keyHostCb) { _ =>
-      val scbOutput = closeOnExcept(dataCb)( _ =>
-        SpillableColumnarBatch(dataCb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
-      withRetryNoSplit(scbOutput) { scb =>
-        withResource(scb.getColumnarBatch()) { outCb =>
-          withResource(GpuColumnVector.from(outCb)) { outputColumnsTbl =>
-            withResource(outputColumnsTbl) { _ =>
-              outputColumnsTbl.contiguousSplit(splitIds: _*)
-            }
-          }
+      withResource(dataCb) { _ =>
+        withResource(GpuColumnVector.from(dataCb)) { outputColumnsTbl =>
+          outputColumnsTbl.contiguousSplit(splitIds: _*)
         }
       }
     }
