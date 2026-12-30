@@ -20,7 +20,7 @@ from data_gen import *
 from marks import allow_non_gpu
 from pyspark.sql.types import *
 import pyspark.sql.functions as f
-from spark_session import is_before_spark_340
+from spark_session import is_before_spark_340, is_databricks_version
 
 # mark this test as ci_1 for mvn verify sanity check in pre-merge CI
 pytestmark = pytest.mark.premerge_ci_1
@@ -213,6 +213,8 @@ orderable_gens_sort = [byte_gen, short_gen, int_gen, long_gen, float_gen, double
 @pytest.mark.parametrize('data_gen', orderable_gens_sort, ids=idfn)
 @allow_non_gpu(*non_utc_allow)
 def test_multi_orderby(data_gen):
+    if data_gen.data_type == ArrayType(BooleanType()) and is_databricks_version(18, 3):
+        pytest.skip("Intermittent incorrect sort order on DBR 18.3: https://github.com/NVIDIA/cudf-spark/issues/17374")
     # Disable AQE temporarily until https://github.com/NVIDIA/spark-rapids/issues/14319 is resolved.
     assert_gpu_and_cpu_are_equal_collect(
             lambda spark : binary_op_df(spark, data_gen).orderBy(f.col('a'), f.col('b').desc()),
