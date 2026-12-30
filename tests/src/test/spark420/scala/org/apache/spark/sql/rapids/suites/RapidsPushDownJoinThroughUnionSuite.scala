@@ -15,7 +15,7 @@
  */
 
 /*** spark-rapids-shim-json-lines
-{"spark":["420"],"carryForward":"none"}
+{"spark":["420"],"carryForward":"all"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
@@ -29,10 +29,12 @@ import org.apache.spark.sql.execution.joins.BaseJoinExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.{GpuBroadcastHashJoinExec,
   GpuBroadcastNestedLoopJoinExecBase, GpuJoinExec}
-import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
+import org.apache.spark.sql.rapids.utils.{RapidsSQLTestsTrait, SharedSuite, SuiteTestSettings}
 
 class RapidsPushDownJoinThroughUnionSuite
-  extends PushDownJoinThroughUnionSuite with RapidsSQLTestsTrait {
+    extends PushDownJoinThroughUnionSuite with RapidsSQLTestsTrait with SharedSuite {
+  override protected def suiteSettings = RapidsPushDownJoinThroughUnionSuite
+
   override protected def checkAnswer(df: => DataFrame, expectedAnswer: Seq[Row]): Unit = {
     lazy val result = df
     super.checkAnswer(result, expectedAnswer)
@@ -77,3 +79,6 @@ class RapidsPushDownJoinThroughUnionSuite
     }
   }
 }
+
+object RapidsPushDownJoinThroughUnionSuite
+    extends SuiteTestSettings[RapidsPushDownJoinThroughUnionSuite](strictGpuValidation = true)

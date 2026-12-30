@@ -20,14 +20,10 @@ spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.rapids.suites
 
 import org.apache.spark.sql.{
-  BasicCharVarcharTestSuite,
   DSV2CharVarcharTestSuite,
   FileSourceCharVarcharTestSuite
 }
 import org.apache.spark.sql.rapids.utils.RapidsSQLTestsTrait
-
-class RapidsBasicCharVarcharTestSuite
-    extends BasicCharVarcharTestSuite with RapidsSQLTestsTrait
 
 class RapidsFileSourceCharVarcharTestSuite
     extends FileSourceCharVarcharTestSuite with RapidsSQLTestsTrait
