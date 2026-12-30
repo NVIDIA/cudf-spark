@@ -19,7 +19,7 @@
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.shuffle
 
-import com.nvidia.spark.rapids.{FQSuiteName, ShimLoader}
+import com.nvidia.spark.rapids.ShimLoader
 import com.nvidia.spark.rapids.spark500.{RapidsPipelinedShuffleManager, RapidsShuffleManager}
 import org.mockito.Mockito.{verify, when}
 import org.scalatest.funsuite.AnyFunSuite
@@ -29,9 +29,11 @@ import org.apache.spark.{Dependency, HashPartitioner, Partition, PipelinedShuffl
   ShuffleDependency, SparkConf, SparkContext, TaskContext}
 import org.apache.spark.rdd.ShuffledRDD
 import org.apache.spark.shuffle.streaming.StreamingShuffleHandle
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
-class RapidsPipelinedShuffleManagerSuite extends AnyFunSuite with FQSuiteName {
+class RapidsPipelinedShuffleManagerSuite extends AnyFunSuite {
   test("Spark routes by dependency and runs a blocking shuffle after a pipelined round trip") {
+    TrampolineUtil.cleanupAnyExistingSession()
     val conf = new SparkConf(false)
       .setMaster("local[4]") // Two writers and two readers must run concurrently.
       .setAppName("dual-shuffle-managers")
