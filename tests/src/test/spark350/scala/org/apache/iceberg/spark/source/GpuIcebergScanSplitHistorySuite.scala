@@ -23,16 +23,22 @@ package org.apache.iceberg.spark.source
 import java.io.File
 import java.time.Duration
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+
+import scala.collection.JavaConverters._
 
 import com.nvidia.spark.history.{DimMatch, DimValue, MetricQuery, MetricStores}
 import com.nvidia.spark.rapids.RapidsConf
+import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.perf.ScanExpansionRatio
+import com.nvidia.spark.rapids.shims.GpuBatchScanExec
 import org.scalatest.concurrent.Eventually._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 /**
@@ -90,6 +96,48 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
     eventually(timeout(10.seconds), interval(100.millis))(assert(recorded(sql) == 2))
   }
 
+  test("a learned split takes precedence over adaptive packing and Iceberg split sizes") {
+    // Keep nine files so a split bounded by two-way parallelism can fit multiple files.
+    val sql = "SELECT id, p FROM local.db.t WHERE p < 3"
+    val adaptive = RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED.legacyKey
+    withSqlConf("spark.sql.files.maxPartitionBytes" -> "32768") {
+      assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
+      val nativeParts = onCpu(partitions(sql))
+      assert(partitions(sql) == nativeParts)
+      val expected = onCpu(rows(sql))
+      withSqlConf(adaptive -> "true") {
+        val adaptiveParts = partitions(sql)
+        assert(adaptiveParts > nativeParts)
+        assert(rows(sql) == expected)
+        // Keep the same Spark cap. Only a history hit can group these small files together.
+        eventually(timeout(10.seconds), interval(100.millis)) {
+          assert(partitions(sql) < adaptiveParts)
+        }
+        val learnedParts = partitions(sql)
+        def explicit = spark.read.option("split-size", "16384").table("local.db.t")
+          .where("p < 3").select("id", "p")
+        assert(onCpu(explicit.rdd.getNumPartitions) > learnedParts)
+        assert(explicit.rdd.getNumPartitions == learnedParts)
+        withSqlConf(adaptive -> "false") {
+          val scan = explicit.queryExecution.sparkPlan
+            .collectFirst { case b: BatchScanExec => b.scan }.get
+          val gpu = new GpuSparkBatchQueryScan(scan, new RapidsConf(spark.sessionState.conf), false)
+          val calls = new AtomicInteger()
+          val batch = new GpuSparkBatch(gpu) {
+            override lazy val cpuBatch: Batch =
+              new CountingIcebergBatch(GpuSparkScanAccess.taskGroups(scan), calls)
+          }
+          assert(!batch.planner.usesIcebergGrouping())
+          assert(calls.get() == 0)
+          assert(batch.cpuPartitions.length == learnedParts)
+          assert(calls.get() == 1)
+          assert(explicit.rdd.getNumPartitions == learnedParts)
+          assert(rows(sql) == expected)
+        }
+      }
+    }
+  }
+
   test("a regrouped GPU Iceberg scan returns the same rows as the CPU") {
     val sql = "SELECT id, p, pad FROM local.db.t WHERE p < 3"
     assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
@@ -102,12 +150,64 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
     assert(rows(sql) == onCpu(rows(sql)))
   }
 
-  test("a GPU Iceberg scan with delete files keeps Iceberg's groups and the CPU's rows") {
-    // That regroup declines delete files is checked in GpuSparkBatchRegroupSuite.
-    val sql = "SELECT id, p, pad FROM local.db.mor WHERE p < 3"
-    assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
-    val icebergParts = onCpu(partitions(sql))
-    assert(rows(sql) == onCpu(rows(sql)))
-    assert(partitions(sql) == icebergParts)
+  for (table <- Seq("t", "mor")) {
+    test(s"GPU reads multiple files per group and matches CPU rows for local.db.$table") {
+      withSqlConf(RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED.key -> "true",
+          "spark.sql.files.minPartitionNum" -> "1",
+          "spark.sql.files.maxPartitionBytes" -> "134217728",
+          "spark.sql.files.openCostInBytes" -> "4096") {
+        // Make Iceberg assign one file per group. Use a fresh projection for a history miss.
+        def read = spark.read.option("file-open-cost", "134217728")
+          .table(s"local.db.$table").select("id", "pad")
+        val (nativeParts, expected) = onCpu {
+          val df = read
+          (df.rdd.getNumPartitions, df.collect().toSeq.sortBy(_.getLong(0)))
+        }
+        val df = read
+        val gpu = df.queryExecution.executedPlan.collectFirst {
+          case b: GpuBatchScanExec => b.scan.asInstanceOf[GpuSparkBatchQueryScan]
+        }.get
+        val parts = gpu.toBatch.cpuPartitions
+        assert(parts.length < nativeParts)
+        val tasks = parts.map(p => GpuSparkScanAccess.taskGroup(p).tasks().asScala.toSeq
+          .map(_.asFileScanTask()))
+        assert(tasks.exists(_.map(t => ShimUtils.locationOf(t.file())).distinct.size > 1))
+        if (table == "mor") {
+          assert(tasks.exists(_.exists(!_.deletes().isEmpty)))
+          assert(expected.nonEmpty && expected.forall(_.getLong(0) % 7 != 0))
+        }
+        assert(df.collect().toSeq.sortBy(_.getLong(0)) == expected)
+      }
+    }
   }
+
+  test("adaptive packing preserves deletes and CPU rows without training scan history") {
+    val sql = "SELECT id, p, pad FROM local.db.mor WHERE p < 3"
+    // Iceberg packs the small files into one group. Force the GPU to separate them.
+    withSqlConf(RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED.key -> "true",
+        "spark.sql.files.maxPartitionBytes" -> "32768") {
+      assert(spark.sql(sql).queryExecution.executedPlan.toString.contains("GpuBatchScan"))
+      val icebergParts = onCpu(partitions(sql))
+      assert(partitions(sql) > icebergParts)
+      assert(rows(sql) == onCpu(rows(sql)))
+      val scan = spark.sql(sql).queryExecution.sparkPlan
+        .collectFirst { case b: BatchScanExec => b.scan }.get
+      val gpu = new GpuSparkBatchQueryScan(scan, new RapidsConf(spark.sessionState.conf), false)
+      assert(gpu.historyKey().isEmpty)
+      gpu.toBatch.planInputPartitions()
+      assert(!gpu.plannedForRecording)
+    }
+  }
+}
+
+/** The batch rebuilt with learned groups shares the original batch's planning counter. */
+private[source] final class CountingIcebergBatch(groups: java.util.List[_], calls: AtomicInteger)
+    extends Batch {
+  override def planInputPartitions(): Array[InputPartition] = {
+    calls.incrementAndGet()
+    Array.fill[InputPartition](groups.size())(new InputPartition {})
+  }
+
+  override def createReaderFactory(): PartitionReaderFactory =
+    throw new UnsupportedOperationException("planning only")
 }

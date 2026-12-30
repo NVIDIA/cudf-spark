@@ -133,6 +133,80 @@ Tables for which no `spark.cudf.iceberg.<…>.*` conf is set at any scope and
 no matching `TBLPROPERTIES` is configured behave exactly as if the cuDF plugin
 catalog wrapper were not in use.
 
+## Adaptive GPU split sizing
+
+The GPU reader can group Iceberg's Parquet ranges using Spark's file scan
+settings, with or without the catalog wrapper. Only batch query scans are
+eligible. Scans that require partition-key grouping or use input file
+expressions keep Iceberg's original groups.
+
+Adaptive GPU grouping is disabled by default. To enable it for all eligible
+tables in a Spark session, set
+`spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled=true`.
+The plugin also accepts `spark.rapids.sql.format.iceberg.read.adaptiveSplitSize.enabled`.
+
+The [precedence rules](#precedence) determine the options Iceberg receives.
+Once Iceberg has planned the scan, the GPU reader applies the first matching
+rule below, even if the read specifies `split-size` directly or through the
+catalog wrapper.
+
+| Condition | How the GPU reader groups tasks |
+| --- | --- |
+| Scan history provides a usable split | Let Iceberg split and pack tasks at the learned size |
+| Adaptive GPU grouping is enabled | Apply Spark's file scan target and packing rules to Parquet ranges without preferred locations |
+| Otherwise | Keep Iceberg's original groups |
+
+Iceberg's session setting `spark.sql.iceberg.read.adaptive-split-size.enabled`
+and table property `read.split.adaptive-size.enabled` affect Iceberg's original
+groups on runtimes that support them. Neither controls GPU regrouping.
+Disabling adaptive GPU grouping leaves scan history enabled if configured.
+
+Scans with delete files can use adaptive grouping. The reader preserves
+each range's deletes but excludes delete bytes and delete file open costs
+from sizing and packing. A single Puffin file can contain deletion vectors
+for many data files outside the scan. These scans skip history lookup and
+recording because history estimates expansion from data bytes alone.
+
+### How Spark's file scan target is calculated
+
+1. Add `spark.sql.files.openCostInBytes` to the full size of each distinct
+   selected data file. Count each file once, even if several ranges reference it.
+2. Divide the total by `spark.sql.files.minPartitionNum`. If unset, use
+   `spark.sql.leafNodeDefaultParallelism`, then the Spark context's default
+   parallelism.
+3. Raise the result to at least the open cost, then cap it at
+   `spark.sql.files.maxPartitionBytes`. If the result is zero, keep Iceberg's
+   original groups.
+
+For example, eight 60 MiB files with a 4 MiB open cost contribute 512 MiB.
+With a minimum of eight partitions and a 128 MiB cap, the target is 64 MiB.
+If a runtime filter leaves four files, the target drops to 32 MiB. Changing
+`spark.sql.shuffle.partitions` alone does not change this calculation.
+
+### How the GPU reader packs ranges
+
+The driver uses the ranges Iceberg selected after pruning. It joins adjacent
+ranges of the same file when Iceberg allows the merge, the partition spec,
+deletes and residual filter agree, and the merged range fits the target.
+A single range larger than the target stays in its own group.
+
+The driver processes ranges across files in decreasing order of data length.
+It starts a new group if the next range would exceed the target. After
+accepting a range, it charges one open cost for that range.
+
+On Spark 3.5 and later, if the group count exceeds `spark.sql.files.maxPartitionNum`,
+the driver packs the same ranges once more. It adds one open cost per range
+to the total data length, divides by the suggested maximum and rounds up to
+the next whole byte. This new target can exceed `spark.sql.files.maxPartitionBytes`.
+The final count can still exceed the suggested maximum.
+
+A runtime filter invalidates the groups and the driver repeats sizing and
+packing for the remaining files.
+
+The adaptive target can exceed the table's `read.split.target-size` or the
+read's `split-size`. To always keep Iceberg's original groups, leave both
+adaptive GPU grouping and `spark.cudf.sql.history.scanSplit.enabled` disabled.
+
 ## Caveats
 
 - Suffixes other than the three listed above are rejected with an

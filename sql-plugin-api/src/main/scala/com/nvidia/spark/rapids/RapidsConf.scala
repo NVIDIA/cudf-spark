@@ -879,6 +879,9 @@ class RapidsConf(rawConf: Map[String, String]) {
 
   lazy val isIcebergReadEnabled: Boolean = get(ENABLE_ICEBERG_READ)
 
+  lazy val isIcebergAdaptiveSplitSizeEnabled: Boolean =
+    get(ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED)
+
   lazy val isIcebergV3Enabled: Boolean = get(ENABLE_ICEBERG_V3)
 
   lazy val validateIcebergDeletionVectorCrc: Boolean =

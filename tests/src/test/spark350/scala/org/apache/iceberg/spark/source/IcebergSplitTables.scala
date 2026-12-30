@@ -49,6 +49,15 @@ trait IcebergSplitTables extends BeforeAndAfterAll { self: Suite =>
   /** Runs the table setup; a GPU suite runs it on the CPU. */
   protected def setUp(body: => Unit): Unit = body
 
+  protected def withSqlConf[T](pairs: (String, String)*)(body: => T): T = {
+    val old = pairs.map { case (k, _) => k -> spark.conf.getOption(k) }
+    pairs.foreach { case (k, v) => spark.conf.set(k, v) }
+    try body finally old.foreach {
+      case (k, Some(v)) => spark.conf.set(k, v)
+      case (k, None) => spark.conf.unset(k)
+    }
+  }
+
   override def beforeAll(): Unit = {
     super.beforeAll()
     TrampolineUtil.cleanupAnyExistingSession()
