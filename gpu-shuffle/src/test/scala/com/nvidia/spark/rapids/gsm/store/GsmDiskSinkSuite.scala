@@ -197,7 +197,7 @@ class GsmDiskSinkSuite extends AnyFunSuite with BeforeAndAfterEach {
         assert(all.forall(_._2.written.get == 1))
 
         val spans = all.map { case (i, l) => (l.offset.get, 100 + i, i) }.sortBy(_._1)
-        spans.sliding(2).foreach { case Seq(a, b) => assert(a._1 + a._2 <= b._1) }
+        spans.sliding(2).foreach { w => assert(w.head._1 + w.head._2 <= w.last._1) }
         assert(file.length() === spans.map(_._2.toLong).sum)
         spans.foreach { case (off, len, i) =>
           assert(readAt(file, off, len).forall(_ == i.toByte))
