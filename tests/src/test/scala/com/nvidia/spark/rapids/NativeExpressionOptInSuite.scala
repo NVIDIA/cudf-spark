@@ -383,4 +383,84 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       }
     }, conf = nativeConf(nativeEnabled = true))
   }
+
+  testSparkResultsAreEqualWithCapture(
+    "Tiered Project shares native (a + b) across (a + b) + c and (a + b) - c",
+    spark => {
+      val rows = Seq(
+        Row(0, 10L, 20L, 3L, BigDecimal("100.25"), BigDecimal("50.75"), BigDecimal("10.50")),
+        Row(1, -15L, 40L, -7L, BigDecimal("-999.99"), BigDecimal("123.45"), BigDecimal("0.05")),
+        Row(2, null, 5L, 2L, null, BigDecimal("1.00"), BigDecimal("2.00")),
+        Row(3, 8L, null, 4L, BigDecimal("3.50"), null, BigDecimal("1.25")),
+        Row(4, 8L, 9L, null, BigDecimal("3.50"), BigDecimal("4.50"), null))
+      val dt = DecimalType(38, 2)
+      val schema = StructType(Seq(
+        StructField("id", IntegerType, nullable = false),
+        StructField("a", LongType), StructField("b", LongType), StructField("c", LongType),
+        StructField("da", dt), StructField("db", dt), StructField("dc", dt)))
+      spark.createDataFrame(spark.sparkContext.parallelize(rows, 2), schema)
+    },
+    conf = nativeConf(nativeEnabled = true, extra = Map(
+      RapidsConf.ENABLE_PROJECT_AST.key -> "true",
+      RapidsConf.ENABLE_PROJECT_AST_JIT.key -> "true")),
+    repart = 2, sort = true)(
+    _.selectExpr("id", "(a + b) + c", "(a + b) - c", "(da + db) + dc", "(da + db) - dc",
+      "(CASE WHEN a > b THEN a ELSE b END) + c", "(CASE WHEN a > b THEN a ELSE b END) - c",
+      "abs(a + b)")) { (_, plan) =>
+      val proj = collect(plan) {
+        case p: GpuProjectExec if p.projectList.size == 8 => p
+      }.head
+      for (legacy <- Seq(false, true); jit <- Seq(false, true)) {
+        val addSubTiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+          proj.projectList.slice(1, 3), proj.child.output, proj.conf,
+          enableAst = legacy, enableAstJit = jit).exprTiers
+        assertResult(2)(addSubTiers.size)
+        assertResult(1)(collectExpressions[GpuNativeArithmetic](addSubTiers.head).size)
+        assertResult(2)(collectExpressions[GpuNativeArithmetic](addSubTiers.last).size)
+        assertResult(false)(collectExpressions[GpuNativeArithmetic](addSubTiers.last)
+          .exists(_.child.isInstanceOf[GpuBoundReference]))
+        assert(collectExpressions[GpuProjectAstExpressionBase](addSubTiers.flatten).isEmpty)
+
+        val tiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+          proj.projectList, proj.child.output, proj.conf,
+          enableAst = legacy, enableAstJit = jit).exprTiers
+        assert(tiers.size >= 2)
+        assertResult(8)(collectExpressions[GpuNativeArithmetic](tiers.flatten).size)
+        assertResult(1)(collectExpressions[GpuNativeCaseWhen](tiers.flatten).size)
+        assertResult(false)(collectExpressions[GpuNativeArithmetic](tiers.flatten)
+          .exists(_.child.isInstanceOf[GpuBoundReference]))
+        assertResult(if (jit) 1 else 0)(
+          collectExpressions[GpuAstJitExpression](tiers.flatten).size)
+      }
+    }
+
+  testSparkResultsAreEqualWithCapture(
+    "Tiered Project preserves ANSI CASE WHEN short-circuiting with shared native branches",
+    spark => {
+      import spark.implicits._
+      Seq(Long.MaxValue, 200L, 2L, -5L).toDF("x")
+    },
+    conf = nativeConf(nativeEnabled = true, ansiEnabled = true, extra = Map(
+      RapidsConf.ENABLE_PROJECT_AST.key -> "true",
+      RapidsConf.ENABLE_PROJECT_AST_JIT.key -> "true")),
+    repart = 2, sort = true)(
+    _.selectExpr("x",
+      "CASE WHEN x > 256 THEN x ELSE x + 1L END",
+      "CASE WHEN x > 128 THEN x ELSE x + 1L END")) { (_, plan) =>
+      val proj = collect(plan) {
+        case p: GpuProjectExec if p.projectList.size == 3 => p
+      }.head
+      val plainTiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+        proj.projectList, proj.child.output, proj.conf).exprTiers
+      assertResult(1)(plainTiers.size)
+      assertResult(2)(collectExpressions[GpuNativeArithmetic](plainTiers.head).size)
+
+      val jitTiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+        proj.projectList, proj.child.output, proj.conf,
+        enableAst = true, enableAstJit = true).exprTiers
+      assert(collectExpressions[GpuNativeArithmetic](jitTiers.dropRight(1).flatten).isEmpty)
+      assertResult(2)(collectExpressions[GpuNativeArithmetic](jitTiers.last).size)
+      assertResult(true)(collectExpressions[GpuCaseWhen](jitTiers.last).forall(_.hasSideEffects))
+      assert(collectExpressions[GpuNativeCaseWhen](jitTiers.flatten).isEmpty)
+    }
 }

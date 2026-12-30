@@ -36,7 +36,7 @@ sealed trait GpuNativeExpression extends ShimUnaryExpression with GpuExpression 
     case rnd: GpuRoundBase => rnd.ansiEnabled || rnd.hasSideEffects
     case _ => child.hasSideEffects
   }
-  override def disableTieredProjectCombine: Boolean = true
+  override def disableTieredProjectCombine: Boolean = child.disableTieredProjectCombine
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = child match {
     case _: GpuBoundReference => child.columnarEval(batch)
     case _ => op.eval(child, batch)
