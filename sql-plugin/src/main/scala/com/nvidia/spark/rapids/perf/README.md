@@ -81,15 +81,18 @@ an executed plan's RDD, so running the same Dataset again records it once.
 
 **Iceberg scans.** Only batch query scans without partition-key grouping, delete files or input
 file expressions participate in split history. Scans with deletes can still use adaptive
-grouping, which accounts for both data and delete files. Runtime filters can change the tasks
-between planning calls. The planner uses the latest history key and selected data bytes for
-both lookup and recording. This byte count excludes Spark's file open cost.
+grouping. The reader preserves delete associations and sizes groups using data files alone.
+Runtime filters can change the tasks between planning calls. The planner uses the latest
+history key and selected data bytes for both lookup and recording. This byte count excludes
+Spark's file open cost.
 
 The planner uses a learned split whenever one is available. If history is disabled or
 has no usable split, the planner applies [Spark's file scan sizing and packing](../../../../../../../../../docs/additional-functionality/iceberg-per-table-scan-options.md#adaptive-gpu-split-sizing)
 to eligible Parquet scans without preferred locations only when
 `spark.cudf.sql.format.iceberg.read.adaptiveSplitSize.enabled` is `true` (default `false`).
-Otherwise it keeps Iceberg's original groups.
+Otherwise it keeps Iceberg's original groups. When those groups already match the selected
+policy, the driver can report partitioning without creating input partitions. A different
+learned target requires only one call to plan input partitions, using the new groups.
 
 This order also applies when the read specifies `split-size` directly or through the
 catalog wrapper's `read-split-target-size` setting. These options affect Iceberg's initial

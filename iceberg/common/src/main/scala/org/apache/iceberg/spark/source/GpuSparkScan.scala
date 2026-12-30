@@ -27,7 +27,7 @@ import com.nvidia.spark.rapids.perf.{ExecutionEndCallbacks, PlanKey, RegistersFo
   ScanContext, ScanHistoryKey, ScanSplitHeuristic, SplitTotals}
 import org.apache.iceberg.{MetadataColumns, ScanTaskGroup}
 import org.apache.iceberg.spark.GpuSparkReadConf
-import org.apache.iceberg.spark.source.grouping.TaskGroupPlanner
+import org.apache.iceberg.spark.source.grouping.SparkAdaptiveGroupingPolicy
 import org.apache.iceberg.types.Types
 
 import org.apache.spark.SparkContext
@@ -74,10 +74,12 @@ abstract class GpuSparkScan(val cpuScan: Scan,
   override def estimateStatistics(): Statistics = GpuSparkScanAccess.estimateStatistics(cpuScan)
 
   override def toBatch: Batch = {
-    new GpuSparkBatch(GpuSparkScanAccess.toBatch(cpuScan), this)
+    new GpuSparkBatch(this)
   }
 
-  @transient private[source] lazy val taskGroupPlanner = new TaskGroupPlanner(this)
+  // Reuse the scan's settings across batches, even when runtime filters change the files.
+  @transient private[source] lazy val adaptiveSettings =
+    new SparkAdaptiveGroupingPolicy.Settings(GpuSparkScanAccess.sparkSession(cpuScan))
 
   /** Preserve the original file boundaries for input file expressions. */
   @transient private[source] lazy val sizable: Boolean =

@@ -25,21 +25,24 @@ import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.RapidsConf
 import com.nvidia.spark.rapids.perf.PlanKey
+import com.nvidia.spark.rapids.shims.PartitionedFileUtilsShim
 import org.apache.commons.lang3.SerializationUtils
 import org.apache.iceberg.{BaseFileScanTask, BaseScanTaskGroup, ContentFile, DataFile, DataFiles,
   DeleteFile, FileFormat, FileMetadata, FileScanTask, PartitionSpec, PartitionSpecParser, ScanTask,
   ScanTaskGroup, Schema, SchemaParser}
 import org.apache.iceberg.expressions.{Expression, Expressions => IcebergExpressions,
   ResidualEvaluator}
-import org.apache.iceberg.spark.source.{GpuSparkBatchQueryScan, GpuSparkInputPartition,
-  GpuSparkScan, GpuSparkScanAccess, IcebergPlanKey, IcebergSplitTables}
+import org.apache.iceberg.spark.source.{GpuSparkBatch, GpuSparkBatchQueryScan,
+  GpuSparkInputPartition, GpuSparkScan, GpuSparkScanAccess, IcebergPlanKey, IcebergSplitTables}
 import org.apache.iceberg.types.Types
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory, Scan}
+import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 /**
@@ -151,12 +154,22 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     GpuSparkScanAccess.regroupPartitions(template, groups.asJava)
   }
 
-  private def policy(limit: Long, openCost: Long = 0L, parallelism: Int = 1) =
+  private def settings(limit: Long, openCost: Long, parallelism: Int) =
     withSqlConf("spark.sql.files.maxPartitionBytes" -> limit.toString,
         "spark.sql.files.openCostInBytes" -> openCost.toString,
         "spark.sql.files.minPartitionNum" -> parallelism.toString) {
-      new SparkAdaptiveGroupingPolicy(spark)
+      new SparkAdaptiveGroupingPolicy.Settings(spark)
     }
+
+  private def batchOf(parts: Array[InputPartition]): Batch = new Batch {
+    override def planInputPartitions(): Array[InputPartition] = parts
+    override def createReaderFactory(): PartitionReaderFactory = fail("unexpected read")
+  }
+
+  private def plan(limit: Long, openCost: Long = 0L, parallelism: Int = 1)
+      (parts: Array[InputPartition]): Array[InputPartition] =
+    new SparkAdaptiveGroupingPolicy(batchOf(parts), settings(limit, openCost, parallelism))
+      .planInputPartitions()
 
   private def packed(parts: Array[InputPartition]) =
     groupsOf(parts).map(_.tasks().asScala.map(_.asFileScanTask()).toSeq)
@@ -165,13 +178,14 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     val tasks = ranges(dataFile("ranges"))
     // One 304-byte file plus 20 bytes of open cost at parallelism two gives 162 bytes.
     // Charging the full file for each of its three ranges would merge all three.
-    val adaptive = SerializationUtils.clone(policy(1000, openCost = 20, parallelism = 2))
-    val parts = adaptive.regroup(input(tasks))
+    val adaptive = SerializationUtils.clone(settings(1000, openCost = 20, parallelism = 2))
+    val parts = new SparkAdaptiveGroupingPolicy(batchOf(input(tasks)), adaptive)
+      .planInputPartitions()
     assert(parts.length == 3)
     assert(cpuTasks(parts) == tasks)
     // A single selected range still contributes the whole file: (304 + 100) / 2 = 202.
     val partial = input(Seq(tasks.head, wholeFile("other", 100)))
-    assert(policy(1000, parallelism = 2).regroup(partial).length == 1)
+    assert(plan(1000, parallelism = 2)(partial).length == 1)
     val shipped = SerializationUtils.clone(parts.head)
     assert(GpuSparkScanAccess.table(shipped).name() == GpuSparkScanAccess.table(template).name())
     assert(GpuSparkScanAccess.isCaseSensitive(shipped) ==
@@ -183,7 +197,7 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     val a = ranges(dataFile("a"))
     val b = ranges(dataFile("b"))
     val original = a.zip(b).flatMap { case (left, right) => Seq(right, left) }
-    val parts = policy(600).regroup(input(original))
+    val parts = plan(600)(input(original))
     assert(parts.length == 1)
     val merged = cpuTasks(parts)
     assert(merged.map(t => (t.file(), t.start(), t.length())) ==
@@ -214,11 +228,14 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     val withDelete = ranges(file, deletes = Array(deleteFile(10)))(1)
     for (tasks <- Seq(Seq(original.head, original.last), Seq(lower, upper),
         Seq(original.head, withDelete))) {
-      assert(cpuTasks(policy(500).regroup(input(tasks))).toSet == tasks.toSet)
+      assert(cpuTasks(plan(500)(input(tasks))).toSet == tasks.toSet)
     }
-    assert(packed(policy(50).regroup(input(original))).map(_.size) == Seq(1, 1, 1))
+    assert(packed(plan(50)(input(original))).map(_.size) == Seq(1, 1, 1))
     val largeDelete = ranges(file, deletes = Array(deleteFile(220))).take(2)
-    assert(cpuTasks(policy(400).regroup(input(largeDelete))).size == 2)
+    assert(cpuTasks(plan(199)(input(largeDelete))).size == 2)
+    val merged = cpuTasks(plan(200)(input(largeDelete)))
+    assert(merged.size == 1 && merged.head.length() == 200)
+    assert(merged.head.deletes() == largeDelete.head.deletes())
   }
 
   private def deleteFile(size: Long): DeleteFile =
@@ -228,35 +245,55 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
 
   test("next-fit decreasing uses stable ties and never backfills earlier groups") {
     val files = Seq(30L, 70L, 20L, 60L).map(size => wholeFile(s"size-$size", size))
-    val groups = packed(policy(100).regroup(input(files)))
+    val groups = packed(plan(100)(input(files)))
     assert(groups.map(_.map(_.length())) == Seq(Seq(70L), Seq(60L, 30L), Seq(20L)))
     val sorted = Seq("a", "b", "c").map(name => wholeFile(name, 100))
-    assert(packed(policy(200).regroup(input(sorted.reverse))) == sorted.grouped(2).toSeq)
+    assert(packed(plan(200)(input(sorted.reverse))) == sorted.grouped(2).toSeq)
   }
 
-  test("apply open cost after accepting a range and include each associated delete") {
-    val files = Seq(wholeFile("a", 100), wholeFile("b", 80))
-    assert(policy(200, 20).regroup(input(files)).length == 1)
-    assert(policy(199, 20).regroup(input(files)).length == 2)
-    val shared = deleteFile(10)
-    val withDelete = wholeFile("a", 100, Array(shared))
-    val other = wholeFile("b", 100)
-    // The first task weighs 110 bytes and opens two files, leaving exactly 100 bytes.
-    val tasks = Seq(other, withDelete)
-    assert(policy(249, 20).regroup(input(tasks)).length == 2)
-    assert(packed(policy(250, 20).regroup(input(tasks))) == Seq(Seq(withDelete, other)))
-    val sharedTasks = Seq(withDelete, wholeFile("b", 100, Array(shared)))
-    // Distinct files total 210 bytes. Charging the shared delete twice would fit both tasks.
-    assert(policy(1000).regroup(input(sharedTasks)).length == 2)
+  test("size, sort and pack data ranges independently of delete bytes and open costs") {
+    val shared = deleteFile(1000)
+    val a = wholeFile("a", 100)
+    val b = wholeFile("b", 80, Array(shared))
+    val files = input(Seq(b, a))
+    // Charge one open cost for the first range before testing the second for fit.
+    assert(packed(plan(200, 20)(files)) == Seq(Seq(a, b)))
+    assert(plan(199, 20)(files).length == 2)
+    // Two data files total 180 bytes. Including even one delete would raise the target
+    // above 180 at parallelism two and allow the two ranges to share a partition.
+    val both = input(Seq(wholeFile("a", 100, Array(shared)), b))
+    assert(plan(1000, parallelism = 2)(both).length == 2)
+    assert(plan(200, 20)(both).length == 1)
+  }
+
+  test("maxPartitionNum repacks the same nine files as Spark Parquet") {
+    val mb = 1024 * kb
+    val limit = 4 * mb
+    val tasks = (1 to 9).map(i => wholeFile(s"file-$i", mb))
+    val partitions = input(tasks)
+    val files = tasks.map { task =>
+      PartitionedFileUtilsShim.newPartitionedFile(InternalRow.empty, locationOf(task.file()),
+        task.start(), task.length())
+    }
+    def check(expected: Seq[Int]): Unit = {
+      val parquet = FilePartition.getFilePartitions(spark, files, limit)
+      assert(parquet.map(_.files.length) == expected)
+      assert(packed(plan(limit, limit)(partitions)).map(_.size) == expected)
+    }
+    withSqlConf("spark.sql.files.openCostInBytes" -> limit.toString) {
+      check(Seq.fill(9)(1))
+      withSqlConf("spark.sql.files.maxPartitionNum" -> "9")(check(Seq.fill(9)(1)))
+      withSqlConf("spark.sql.files.maxPartitionNum" -> "2")(check(Seq(5, 4)))
+    }
   }
 
   test("respect the open cost floor, maximum partition size and zero target fallback") {
     val tasks = input(ranges(dataFile("a")))
-    assert(cpuTasks(policy(1000, 200, 1000).regroup(tasks)).map(_.length()) == Seq(200L, 100L))
-    assert(cpuTasks(policy(200).regroup(tasks)).map(_.length()) == Seq(200L, 100L))
-    assert(policy(1000, 0, 1000).regroup(tasks) eq tasks)
+    assert(cpuTasks(plan(1000, 200, 1000)(tasks)).map(_.length()) == Seq(200L, 100L))
+    assert(cpuTasks(plan(200)(tasks)).map(_.length()) == Seq(200L, 100L))
+    assert(plan(1000, 0, 1000)(tasks) eq tasks)
     val empty = Array.empty[InputPartition]
-    assert(policy(1000).regroup(empty) eq empty)
+    assert(plan(1000)(empty) eq empty)
   }
 
   test("runtime filtering invalidates the planned batch and recomputes the adaptive target") {
@@ -389,8 +426,25 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
     val scan = scanOf(spark.read.option("locality", "true").table("local.db.t"))
     val original = partitionsOf(scan)
     assert(original.exists(_.preferredLocations().nonEmpty))
-    assert(policy(1000).regroup(original) eq original)
-    assert(new IcebergGroupingPolicy().regroup(original) eq original)
+    assert(plan(1000)(original) eq original)
+  }
+
+  test("native partition reporting defers materialization until execution") {
+    val scan = scanOf(spark.table("local.db.t"))
+    var created = 0
+    val gpu = new GpuSparkBatchQueryScan(scan, new RapidsConf(Map.empty[String, String]), false) {
+      override lazy val toBatch: GpuSparkBatch = new GpuSparkBatch(this) {
+        override lazy val cpuBatch: Batch = {
+          created += 1
+          GpuSparkScanAccess.toBatch(scan)
+        }
+      }
+    }
+    val count = gpu.outputPartitioning().numPartitions()
+    assert(count == gpu.taskGroups().size)
+    assert(created == 0)
+    assert(gpu.toBatch.cpuPartitions.length == count)
+    assert(created == 1)
   }
 
   test("the planner returns the original batch partitions when regrouping fails") {
@@ -404,11 +458,18 @@ class GpuSparkBatchRegroupSuite extends AnyFunSuite with IcebergSplitTables {
         throw new IllegalStateException("cannot read locations")
       }
     })
-    val batch = new Batch {
-      override def planInputPartitions(): Array[InputPartition] = original
-      override def createReaderFactory(): PartitionReaderFactory = fail("unexpected read")
+    var calls = 0
+    val batch = new GpuSparkBatch(gpu) {
+      override lazy val cpuBatch: Batch = new Batch {
+        override def planInputPartitions(): Array[InputPartition] = {
+          calls += 1
+          original
+        }
+        override def createReaderFactory(): PartitionReaderFactory = fail("unexpected read")
+      }
     }
-    assert(gpu.taskGroupPlanner.planInputPartitions(batch) eq original)
+    assert(batch.cpuPartitions eq original)
+    assert(calls == 1)
     assert(attempted)
   }
 

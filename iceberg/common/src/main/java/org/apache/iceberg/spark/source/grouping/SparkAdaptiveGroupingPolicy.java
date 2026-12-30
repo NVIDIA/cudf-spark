@@ -27,7 +27,6 @@ import com.nvidia.spark.rapids.iceberg.ShimUtils;
 import com.nvidia.spark.rapids.perf.ScanSplitHeuristic;
 import org.apache.iceberg.BaseScanTaskGroup;
 import org.apache.iceberg.DataFile;
-import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.MergeableScanTask;
@@ -36,6 +35,7 @@ import org.apache.iceberg.ScanTaskGroup;
 import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.spark.source.GpuSparkScanAccess;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.connector.read.Batch;
 import org.apache.spark.sql.connector.read.InputPartition;
 import org.apache.spark.sql.internal.SQLConf;
 import org.slf4j.Logger;
@@ -44,32 +44,68 @@ import org.slf4j.LoggerFactory;
 /**
  * Groups the Parquet ranges selected by Iceberg using Spark's file scan sizing and packing.
  *
- * <p>The policy retains only the scan settings. Each call sizes the files that survived
- * pruning, joins compatible ranges of the same file and packs ranges across files. Iceberg
- * has already chosen the range boundaries, so an oversized range stays in its own group.
+ * <p>Iceberg has already chosen the range boundaries. The policy can join compatible ranges
+ * of the same file and pack ranges across files, but cannot subdivide an oversized range.
  */
-final class SparkAdaptiveGroupingPolicy implements TaskGroupingPolicy, Serializable {
-  private static final long serialVersionUID = 1L;
+public final class SparkAdaptiveGroupingPolicy implements TaskGroupingPolicy {
   private static final Logger LOG = LoggerFactory.getLogger(SparkAdaptiveGroupingPolicy.class);
+  private final Batch batch;
+  private final Settings settings;
 
-  private final long maxPartitionBytes;
-  private final long openCostBytes;
-  private final long minPartitionNum;
+  /** Spark file scan settings shared by all batches of a scan. */
+  public static final class Settings implements Serializable {
+    private static final long serialVersionUID = 1L;
+    private static final String MAX_PARTITION_NUM = "spark.sql.files.maxPartitionNum";
+
+    /** Upper bound on the initial target, before rescaling. */
+    private final long maxPartitionBytes;
+    /** Cost of opening a data file, expressed in bytes. */
+    private final long openCostBytes;
+    /** Suggested minimum or the session's default scan parallelism. */
+    private final long minPartitionNum;
+    /** Suggested maximum, or Integer.MAX_VALUE when rescaling is disabled. */
+    private final int maxPartitionNum;
+
+    /**
+     * Captures the settings without retaining the session.
+     *
+     * @param spark session that created the scan
+     */
+    public Settings(SparkSession spark) {
+      SQLConf conf = spark.sessionState().conf();
+      maxPartitionBytes = conf.filesMaxPartitionBytes();
+      openCostBytes = conf.filesOpenCostInBytes();
+      minPartitionNum = ScanSplitHeuristic.minPartitionNum(spark);
+      // Spark registered this optional setting in 3.5. Ignore unknown keys on older releases.
+      String max = conf.isModifiable(MAX_PARTITION_NUM)
+          ? conf.getConfString(MAX_PARTITION_NUM, null) : null;
+      maxPartitionNum = max == null ? Integer.MAX_VALUE : Integer.parseInt(max.trim());
+    }
+  }
 
   /**
-   * Captures Spark's file scan settings once without retaining the session.
+   * Binds a batch to the scan's file settings.
    *
-   * @param spark session that created the scan
+   * @param batch Iceberg batch for the current filters
+   * @param settings file scan settings for the session
    */
-  SparkAdaptiveGroupingPolicy(SparkSession spark) {
-    SQLConf conf = spark.sessionState().conf();
-    this.maxPartitionBytes = conf.filesMaxPartitionBytes();
-    this.openCostBytes = conf.filesOpenCostInBytes();
-    this.minPartitionNum = ScanSplitHeuristic.minPartitionNum(spark);
+  SparkAdaptiveGroupingPolicy(Batch batch, Settings settings) {
+    this.batch = batch;
+    this.settings = settings;
   }
 
   @Override
-  public InputPartition[] regroup(InputPartition[] partitions) {
+  public InputPartition[] planInputPartitions() {
+    InputPartition[] partitions = batch.planInputPartitions();
+    try {
+      return regroup(partitions);
+    } catch (RuntimeException e) {
+      TaskGroupPlanner.logFailure(e);
+      return partitions;
+    }
+  }
+
+  private InputPartition[] regroup(InputPartition[] partitions) {
     if (partitions.length == 0) {
       return partitions;
     }
@@ -93,28 +129,34 @@ final class SparkAdaptiveGroupingPolicy implements TaskGroupingPolicy, Serializa
         }
         ranges.add(range);
 
-        // Spark sizes the scan before splitting files. Count each physical file once, even
-        // when several ranges refer to it or several data files share a delete file.
+        // Size each selected data file once. Delete files can be shared across ranges
+        // and a Puffin file may contain deletion vectors for many unrelated data files.
         if (files.add(ShimUtils.locationOf(file))) {
-          totalBytes += file.fileSizeInBytes() + openCostBytes;
-        }
-        for (DeleteFile delete : range.deletes()) {
-          if (files.add(ShimUtils.locationOf(delete))) {
-            totalBytes += delete.fileSizeInBytes() + openCostBytes;
-          }
+          totalBytes += file.fileSizeInBytes() + settings.openCostBytes;
         }
       }
     }
 
-    long targetBytes = Math.min(maxPartitionBytes, Math.max(openCostBytes,
-        totalBytes / minPartitionNum));
+    long targetBytes = Math.min(settings.maxPartitionBytes, Math.max(settings.openCostBytes,
+        totalBytes / settings.minPartitionNum));
     if (ranges.isEmpty() || targetBytes <= 0) {
       return partitions;
     }
 
     int originalCount = ranges.size();
     coalesceRanges(ranges, targetBytes, GpuSparkScanAccess.isCaseSensitive(partitions[0]));
+    // Stable sorting preserves path and offset order for equal-sized ranges on both passes.
+    ranges.sort(Comparator.comparingLong(FileScanTask::length).reversed());
     List<ScanTaskGroup<ScanTask>> groups = packRanges(ranges, targetBytes);
+    if (groups.size() > settings.maxPartitionNum) {
+      // Like Spark FilePartition, retry once with a larger target, keeping the same ranges.
+      long packedBytes = 0L;
+      for (FileScanTask range : ranges) {
+        packedBytes = Math.addExact(packedBytes, range.length() + settings.openCostBytes);
+      }
+      targetBytes = 1 + (packedBytes - 1) / settings.maxPartitionNum;
+      groups = packRanges(ranges, targetBytes);
+    }
     LOG.debug("GPU Iceberg scan grouped {} ranges into {} ranges and {} partitions, target={}",
         originalCount, ranges.size(), groups.size(), targetBytes);
     return GpuSparkScanAccess.regroupPartitions(partitions[0], groups);
@@ -144,8 +186,8 @@ final class SparkAdaptiveGroupingPolicy implements TaskGroupingPolicy, Serializa
   private static boolean canCoalesce(
       FileScanTask left, FileScanTask right, long targetBytes, boolean caseSensitive) {
     // Iceberg's merge keeps the left task's metadata. Both ranges must have the same
-    // residual and deletes, and the shared delete bytes count only once in the merged task.
-    return left.sizeBytes() <= targetBytes - right.length()
+    // residual and deletes even though only the data ranges contribute to the target.
+    return left.length() <= targetBytes - right.length()
         && left.start() + left.length() == right.start()
         && left instanceof MergeableScanTask
         && ((MergeableScanTask<?>) left).canMerge(right)
@@ -158,22 +200,19 @@ final class SparkAdaptiveGroupingPolicy implements TaskGroupingPolicy, Serializa
 
   /** Spark FilePartition uses next-fit decreasing, with no backfilling of earlier groups. */
   private List<ScanTaskGroup<ScanTask>> packRanges(List<FileScanTask> ranges, long targetBytes) {
-    // The stable sort preserves path and offset order for equal-sized ranges.
-    ranges.sort(Comparator.comparingLong(FileScanTask::sizeBytes).reversed());
-
     List<ScanTaskGroup<ScanTask>> groups = new ArrayList<>();
     List<ScanTask> group = new ArrayList<>();
     long groupBytes = 0L;
     for (FileScanTask range : ranges) {
-      long rangeBytes = range.sizeBytes();
+      long rangeBytes = range.length();
       if (!group.isEmpty() && rangeBytes > targetBytes - groupBytes) {
         groups.add(new BaseScanTaskGroup<>(group));
         group = new ArrayList<>();
         groupBytes = 0L;
       }
       group.add(range);
-      // Charge the incoming data and delete files' open costs only after testing the fit.
-      groupBytes += rangeBytes + range.filesCount() * openCostBytes;
+      // Spark charges one open cost per data range after checking whether it fits.
+      groupBytes += rangeBytes + settings.openCostBytes;
     }
     if (!group.isEmpty()) {
       groups.add(new BaseScanTaskGroup<>(group));

@@ -23,16 +23,22 @@ package org.apache.iceberg.spark.source
 import java.io.File
 import java.time.Duration
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+
+import scala.collection.JavaConverters._
 
 import com.nvidia.spark.history.{DimMatch, DimValue, MetricQuery, MetricStores}
 import com.nvidia.spark.rapids.RapidsConf
+import com.nvidia.spark.rapids.iceberg.ShimUtils
 import com.nvidia.spark.rapids.perf.ScanExpansionRatio
+import com.nvidia.spark.rapids.shims.GpuBatchScanExec
 import org.scalatest.concurrent.Eventually._
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 
 /**
@@ -108,12 +114,24 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
           assert(partitions(sql) < adaptiveParts)
         }
         val learnedParts = partitions(sql)
-        def explicitParts: Int = spark.read.option("split-size", "16384").table("local.db.t")
-          .where("p < 3").select("id", "p").rdd.getNumPartitions
-        assert(onCpu(explicitParts) > learnedParts)
-        assert(explicitParts == learnedParts)
+        def explicit = spark.read.option("split-size", "16384").table("local.db.t")
+          .where("p < 3").select("id", "p")
+        assert(onCpu(explicit.rdd.getNumPartitions) > learnedParts)
+        assert(explicit.rdd.getNumPartitions == learnedParts)
         withSqlConf(adaptive -> "false") {
-          assert(explicitParts == learnedParts)
+          val scan = explicit.queryExecution.sparkPlan
+            .collectFirst { case b: BatchScanExec => b.scan }.get
+          val gpu = new GpuSparkBatchQueryScan(scan, new RapidsConf(spark.sessionState.conf), false)
+          val calls = new AtomicInteger()
+          val batch = new GpuSparkBatch(gpu) {
+            override lazy val cpuBatch: Batch =
+              new CountingIcebergBatch(GpuSparkScanAccess.taskGroups(scan), calls)
+          }
+          assert(!batch.planner.usesIcebergGrouping())
+          assert(calls.get() == 0)
+          assert(batch.cpuPartitions.length == learnedParts)
+          assert(calls.get() == 1)
+          assert(explicit.rdd.getNumPartitions == learnedParts)
           assert(rows(sql) == expected)
         }
       }
@@ -130,6 +148,37 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
       assert(partitions(sql) != icebergParts, s"not regrouped: $icebergParts partitions")
     }
     assert(rows(sql) == onCpu(rows(sql)))
+  }
+
+  for (table <- Seq("t", "mor")) {
+    test(s"GPU reads multiple files per group and matches CPU rows for local.db.$table") {
+      withSqlConf(RapidsConf.ICEBERG_READ_ADAPTIVE_SPLIT_SIZE_ENABLED.key -> "true",
+          "spark.sql.files.minPartitionNum" -> "1",
+          "spark.sql.files.maxPartitionBytes" -> "134217728",
+          "spark.sql.files.openCostInBytes" -> "4096") {
+        // Make Iceberg assign one file per group. Use a fresh projection for a history miss.
+        def read = spark.read.option("file-open-cost", "134217728")
+          .table(s"local.db.$table").select("id", "pad")
+        val (nativeParts, expected) = onCpu {
+          val df = read
+          (df.rdd.getNumPartitions, df.collect().toSeq.sortBy(_.getLong(0)))
+        }
+        val df = read
+        val gpu = df.queryExecution.executedPlan.collectFirst {
+          case b: GpuBatchScanExec => b.scan.asInstanceOf[GpuSparkBatchQueryScan]
+        }.get
+        val parts = gpu.toBatch.cpuPartitions
+        assert(parts.length < nativeParts)
+        val tasks = parts.map(p => GpuSparkScanAccess.taskGroup(p).tasks().asScala.toSeq
+          .map(_.asFileScanTask()))
+        assert(tasks.exists(_.map(t => ShimUtils.locationOf(t.file())).distinct.size > 1))
+        if (table == "mor") {
+          assert(tasks.exists(_.exists(!_.deletes().isEmpty)))
+          assert(expected.nonEmpty && expected.forall(_.getLong(0) % 7 != 0))
+        }
+        assert(df.collect().toSeq.sortBy(_.getLong(0)) == expected)
+      }
+    }
   }
 
   test("adaptive packing preserves deletes and CPU rows without training scan history") {
@@ -149,4 +198,16 @@ class GpuIcebergScanSplitHistorySuite extends AnyFunSuite with IcebergSplitTable
       assert(!gpu.plannedForRecording)
     }
   }
+}
+
+/** The batch rebuilt with learned groups shares the original batch's planning counter. */
+private[source] final class CountingIcebergBatch(groups: java.util.List[_], calls: AtomicInteger)
+    extends Batch {
+  override def planInputPartitions(): Array[InputPartition] = {
+    calls.incrementAndGet()
+    Array.fill[InputPartition](groups.size())(new InputPartition {})
+  }
+
+  override def createReaderFactory(): PartitionReaderFactory =
+    throw new UnsupportedOperationException("planning only")
 }

@@ -16,12 +16,24 @@
 
 package org.apache.iceberg.spark.source.grouping;
 
+import org.apache.iceberg.spark.source.GpuSparkBatch;
 import org.apache.spark.sql.connector.read.InputPartition;
 
 /** Keeps Iceberg's original groups when neither history nor adaptive packing applies. */
 final class IcebergGroupingPolicy implements TaskGroupingPolicy {
+  private final GpuSparkBatch batch;
+
+  /**
+   * Defer creating the Iceberg batch until the reader needs input partitions.
+   *
+   * @param batch GPU batch for the current filters
+   */
+  IcebergGroupingPolicy(GpuSparkBatch batch) {
+    this.batch = batch;
+  }
+
   @Override
-  public InputPartition[] regroup(InputPartition[] partitions) {
-    return partitions;
+  public InputPartition[] planInputPartitions() {
+    return batch.cpuBatch().planInputPartitions();
   }
 }

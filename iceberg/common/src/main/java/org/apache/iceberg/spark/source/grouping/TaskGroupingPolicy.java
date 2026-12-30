@@ -18,14 +18,9 @@ package org.apache.iceberg.spark.source.grouping;
 
 import org.apache.spark.sql.connector.read.InputPartition;
 
-/** Regroups the partitions of a single Iceberg batch before Spark schedules the GPU reads. */
+/** Plans the input partitions of one Iceberg batch after runtime filtering. */
 @FunctionalInterface
 interface TaskGroupingPolicy {
-  /**
-   * Groups the selected ranges into input partitions for GPU readers.
-   *
-   * @param partitions Iceberg's original partitions after runtime filtering
-   * @return replacement partitions, or the input array to preserve Iceberg's groups
-   */
-  InputPartition[] regroup(InputPartition[] partitions);
+  /** @return input partitions for the GPU reader to wrap */
+  InputPartition[] planInputPartitions();
 }

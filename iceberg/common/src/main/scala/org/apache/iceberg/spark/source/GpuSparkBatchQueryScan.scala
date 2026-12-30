@@ -51,20 +51,22 @@ class GpuSparkBatchQueryScan(
 
   override def toBatch: GpuSparkBatch = synchronized {
     plannedBatch.getOrElse {
-      val batch = new GpuSparkBatch(GpuSparkScanAccess.toBatch(cpuScan), this)
+      val batch = new GpuSparkBatch(this)
       plannedBatch = Some(batch)
       batch
     }
   }
 
   override def outputPartitioning(): Partitioning = {
-    if (sizable) new UnknownPartitioning(toBatch.cpuPartitions.length)
-    else super.outputPartitioning()
+    val batch = toBatch
+    if (batch.planner.usesIcebergGrouping()) super.outputPartitioning()
+    else new UnknownPartitioning(batch.cpuPartitions.length)
   }
 
   override def taskGroups(): Seq[_ <: ScanTaskGroup[_]] = {
-    if (sizable) toBatch.cpuPartitions.toSeq.map(p => GpuSparkScanAccess.taskGroup(p))
-    else super.taskGroups()
+    val batch = toBatch
+    if (batch.planner.usesIcebergGrouping()) super.taskGroups()
+    else batch.cpuPartitions.toSeq.map(p => GpuSparkScanAccess.taskGroup(p))
   }
 
   override def filter(predicates: Array[Predicate]): Unit = synchronized {

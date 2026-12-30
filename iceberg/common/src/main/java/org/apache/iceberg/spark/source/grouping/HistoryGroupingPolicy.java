@@ -44,10 +44,12 @@ final class HistoryGroupingPolicy implements TaskGroupingPolicy {
   }
 
   @Override
-  public InputPartition[] regroup(InputPartition[] partitions) {
-    if (targetBytes == GpuSparkScanAccess.splitSize(scan)) {
-      return partitions;
+  public InputPartition[] planInputPartitions() {
+    try {
+      return GpuSparkScanAccess.planInputPartitions(scan, batch, targetBytes);
+    } catch (RuntimeException e) {
+      TaskGroupPlanner.logFailure(e);
+      return batch.planInputPartitions();
     }
-    return GpuSparkScanAccess.planInputPartitions(scan, batch, targetBytes);
   }
 }

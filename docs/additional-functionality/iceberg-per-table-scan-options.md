@@ -161,14 +161,16 @@ and table property `read.split.adaptive-size.enabled` affect Iceberg's original
 groups on runtimes that support them. Neither controls GPU regrouping.
 Disabling adaptive GPU grouping leaves scan history enabled if configured.
 
-Scans with delete files can use adaptive grouping. They skip history lookup
-and recording because history estimates expansion from data bytes alone.
+Scans with delete files can use adaptive grouping. The reader preserves
+each range's deletes but excludes delete bytes and delete file open costs
+from sizing and packing. A single Puffin file can contain deletion vectors
+for many data files outside the scan. These scans skip history lookup and
+recording because history estimates expansion from data bytes alone.
 
 ### How Spark's file scan target is calculated
 
 1. Add `spark.sql.files.openCostInBytes` to the full size of each distinct
-   selected data and delete file. Count each file once, even if several
-   ranges reference it.
+   selected data file. Count each file once, even if several ranges reference it.
 2. Divide the total by `spark.sql.files.minPartitionNum`. If unset, use
    `spark.sql.leafNodeDefaultParallelism`, then the Spark context's default
    parallelism.
@@ -188,11 +190,18 @@ ranges of the same file when Iceberg allows the merge, the partition spec,
 deletes and residual filter agree, and the merged range fits the target.
 A single range larger than the target stays in its own group.
 
-The driver then processes ranges in decreasing size order across files. It
-starts a new group if the next range, including its delete bytes, would exceed
-the target. After accepting a range, it charges the open cost for its data
-file and each attached delete file. A runtime filter invalidates the groups
-and the driver repeats sizing and packing for the remaining files.
+The driver processes ranges across files in decreasing order of data length.
+It starts a new group if the next range would exceed the target. After
+accepting a range, it charges one open cost for that range.
+
+On Spark 3.5 and later, if the group count exceeds `spark.sql.files.maxPartitionNum`,
+the driver packs the same ranges once more. It adds one open cost per range
+to the total data length, divides by the suggested maximum and rounds up to
+the next whole byte. This new target can exceed `spark.sql.files.maxPartitionBytes`.
+The final count can still exceed the suggested maximum.
+
+A runtime filter invalidates the groups and the driver repeats sizing and
+packing for the remaining files.
 
 The adaptive target can exceed the table's `read.split.target-size` or the
 read's `split-size`. To always keep Iceberg's original groups, leave both

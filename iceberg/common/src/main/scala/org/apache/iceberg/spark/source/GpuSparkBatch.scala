@@ -19,15 +19,16 @@ package org.apache.iceberg.spark.source
 import java.util.Objects
 
 import org.apache.iceberg.SchemaParser
+import org.apache.iceberg.spark.source.grouping.TaskGroupPlanner
 
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory}
 import org.apache.spark.util.SerializableConfiguration
 
-class GpuSparkBatch(
-    val cpuBatch: Batch,
-    val parentScan: GpuSparkScan,
-) extends Batch  {
+class GpuSparkBatch(val parentScan: GpuSparkScan) extends Batch {
+  @transient lazy val cpuBatch: Batch = GpuSparkScanAccess.toBatch(parentScan.cpuScan)
+  @transient private[source] lazy val planner = new TaskGroupPlanner(this)
+
   override def createReaderFactory(): PartitionReaderFactory = {
     new GpuReaderFactory(
       parentScan.metrics,
@@ -39,7 +40,7 @@ class GpuSparkBatch(
 
   // Spark can ask for the partition count before scheduling the batch. Share the same groups.
   @transient private[source] lazy val cpuPartitions: Array[InputPartition] =
-    parentScan.taskGroupPlanner.planInputPartitions(cpuBatch)
+    planner.planInputPartitions()
 
   override def planInputPartitions(): Array[InputPartition] = {
     val expectedSchema = GpuSparkScanAccess.expectedSchema(cpuBatch)
