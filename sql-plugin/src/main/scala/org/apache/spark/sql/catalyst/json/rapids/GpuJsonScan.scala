@@ -308,7 +308,7 @@ case class GpuJsonPartitionReaderFactory(
     val reader = new JsonPartitionReader(conf, partFile,
       dataSchema, readDataSchema, parsedOptions, maxReaderBatchSizeRows, maxReaderBatchSizeBytes,
       metrics)
-    ColumnarPartitionReaderWithPartitionValues.newReader(partFile, reader, partitionSchema,
+    ColumnarPartitionReaderWithConstantValues.newReader(partFile, reader, partitionSchema,
       maxGpuColumnSizeBytes)
   }
 }

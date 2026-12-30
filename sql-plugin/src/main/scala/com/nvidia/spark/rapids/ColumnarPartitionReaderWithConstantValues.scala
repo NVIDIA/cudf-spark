@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -24,14 +24,13 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 
 /**
- * A wrapper reader that always appends partition values to the ColumnarBatch produced by the input
- * reader `fileReader`. Each scalar value is splatted to a column with the same number of
- * rows as the batch returned by the reader.
+ * Appends constant columns to each batch from `fileReader`. Each scalar value is repeated
+ * for every row in the batch.
  */
-class ColumnarPartitionReaderWithPartitionValues(
+class ColumnarPartitionReaderWithConstantValues(
     fileReader: PartitionReader[ColumnarBatch],
-    partitionValues: InternalRow,
-    partitionSchema: StructType,
+    constantValues: InternalRow,
+    constantSchema: StructType,
     maxGpuColumnSizeBytes: Long) extends PartitionReader[ColumnarBatch] {
   override def next(): Boolean = {
     outputIter.hasNext || fileReader.next()
@@ -39,14 +38,14 @@ class ColumnarPartitionReaderWithPartitionValues(
   private var outputIter: Iterator[ColumnarBatch] = Iterator.empty
 
   override def get(): ColumnarBatch = {
-    if (partitionSchema.isEmpty) {
+    if (constantSchema.isEmpty) {
       fileReader.get()
     } else if (outputIter.hasNext) {
       outputIter.next()
     } else {
       val fileBatch: ColumnarBatch = fileReader.get()
-      outputIter = BatchWithPartitionDataUtils.addPartitionValuesToBatch(fileBatch,
-        Array(fileBatch.numRows), Array(partitionValues), partitionSchema, maxGpuColumnSizeBytes)
+      outputIter = BatchWithConstantDataUtils.addConstantValuesToBatch(fileBatch,
+        Array(fileBatch.numRows), Array(constantValues), constantSchema, maxGpuColumnSizeBytes)
       outputIter.next()
     }
   }
@@ -56,12 +55,12 @@ class ColumnarPartitionReaderWithPartitionValues(
   }
 }
 
-object ColumnarPartitionReaderWithPartitionValues {
+object ColumnarPartitionReaderWithConstantValues {
   def newReader(partFile: PartitionedFile,
       baseReader: PartitionReader[ColumnarBatch],
-      partitionSchema: StructType,
+      constantSchema: StructType,
       maxGpuColumnSizeBytes: Long): PartitionReader[ColumnarBatch] = {
-    new ColumnarPartitionReaderWithPartitionValues(baseReader, partFile.partitionValues,
-      partitionSchema, maxGpuColumnSizeBytes)
+    new ColumnarPartitionReaderWithConstantValues(baseReader, partFile.partitionValues,
+      constantSchema, maxGpuColumnSizeBytes)
   }
 }

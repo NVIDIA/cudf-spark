@@ -28,7 +28,7 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRow
 import com.nvidia.spark.rapids.ScalableTaskCompletion.onTaskCompletion
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.LazilyGeneratedOrdering
@@ -76,6 +76,44 @@ object GpuSortExec {
     // that want the targetSize to be 0, we set it to something more reasonable
     math.max(16 * 1024, batchSize)
   }
+
+  private[rapids] def execute(
+      plan: GpuSortExec,
+      writeTrackers: Option[Seq[GpuWriteJobStatsTracker]]): RDD[ColumnarBatch] = {
+    val sorter = new GpuSorter(plan.gpuSortOrder, plan.output, plan.allMetrics)
+    val sortTime = plan.gpuLongMetric(SORT_TIME)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val outputBatch = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val outputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val outOfCore = plan.sortType == OutOfCoreSort
+    val outOfCoreTargetSize = if (outOfCore) targetSize(plan.conf) else 0L
+    val singleBatch = plan.sortType == FullSortSingleBatch
+    val trackers = writeTrackers.getOrElse(Nil)
+    val rdd = plan.child.executeColumnar()
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, _, cbIter: Iterator[ColumnarBatch]) => {
+      val taskTrackers = trackers.map(_.newTaskInstance().asInstanceOf[GpuWriteTaskStatsTracker])
+      val finalIter = if (outOfCore) {
+        val iter = GpuOutOfCoreSortIterator(cbIter, sorter,
+          outOfCoreTargetSize, opTime, sortTime, outputBatch, outputRows)
+        onTaskCompletion(iter.close())
+        iter
+      } else {
+        GpuSortEachBatchIterator(cbIter, sorter, singleBatch,
+          opTime, sortTime, outputBatch, outputRows)
+      }
+      if (taskTrackers.nonEmpty) {
+        finalIter.map { cb =>
+          taskTrackers.foreach { tc =>
+            tc.setSortTime(sortTime.value)
+            tc.setSortOpTime(opTime.value)
+          }
+          cb
+        }
+      } else {
+        finalIter
+      }
+    })
+  }
 }
 
 case class GpuSortExec(
@@ -119,44 +157,8 @@ case class GpuSortExec(
       OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
       SORT_TIME -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_SORT_TIME))
 
-  private lazy val targetSize = GpuSortExec.targetSize(conf)
-
-  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    val sorter = new GpuSorter(gpuSortOrder, output, allMetrics)
-
-    val sortTime = gpuLongMetric(SORT_TIME)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val outputBatch = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val outputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val outOfCore = sortType == OutOfCoreSort
-    val singleBatch = sortType == FullSortSingleBatch
-    child.executeColumnar().mapPartitions { cbIter =>
-      val taskTrackers = writeTrackers.map { tcs =>
-        tcs.map(_.newTaskInstance().asInstanceOf[GpuWriteTaskStatsTracker])
-      }
-      val finalIter = if (outOfCore) {
-        val iter = GpuOutOfCoreSortIterator(cbIter, sorter,
-          targetSize, opTime, sortTime, outputBatch, outputRows)
-        onTaskCompletion(iter.close())
-        iter
-      } else {
-        GpuSortEachBatchIterator(cbIter, sorter, singleBatch,
-          opTime, sortTime, outputBatch, outputRows)
-      }
-      if (taskTrackers.exists(_.nonEmpty)) {
-        finalIter.map { cb =>
-          taskTrackers.get.foreach { tc =>
-            tc.setSortTime(sortTime.value)
-            tc.setSortOpTime(opTime.value)
-          }
-          cb
-        }
-      } else {
-        finalIter
-      }
-
-    }
-  }
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
+    GpuSortExec.execute(this, writeTrackers)
 }
 
 case class GpuSortEachBatchIterator(
