@@ -497,6 +497,151 @@ def test_delta_write_explicit_stats_columns_physical_name_collision(spark_tmp_pa
     with_cpu_session(check, conf=conf)
 
 
+@allow_non_gpu("CreateTableExec", "ExecutedCommandExec", *delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not (is_oss_delta_lake_33_to_43() or is_databricks173_or_later()),
+    reason="Explicit statistics columns require OSS Delta 3.3+ or DBR 17.3+")
+def test_delta_write_explicit_stats_columns_type_widening(spark_tmp_path):
+    data_path = spark_tmp_path + "/EXPLICIT_STATS_TYPE_WIDENING"
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+    })
+
+    def write(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` (first BIGINT, a INT) USING DELTA TBLPROPERTIES ("
+            "'delta.enableDeletionVectors' = 'false', "
+            "'delta.dataSkippingStatsColumns' = 'a', "
+            "'delta.dataSkippingNumIndexedCols' = '1')").collect()
+        (spark.range(5)
+         .selectExpr("id AS first", "CAST(id AS SMALLINT) AS a")
+         .coalesce(1).write.format("delta").mode("append").save(path))
+
+    def check_plan(callback, plans):
+        assert len(plans) > 0, "No execution plans captured for widening explicit stats write"
+        assert any(callback.contains(plan, "GpuRapidsDeltaWriteExec") for plan in plans), \
+            "Widening explicit stats write did not execute GpuRapidsDeltaWriteExec"
+        assert not any(callback.didFallBack(plan, "RapidsDeltaWriteExec") for plan in plans), \
+            "Widening explicit stats write fell back to CPU RapidsDeltaWriteExec"
+
+    assert_gpu_and_cpu_writes_are_equal_collect(
+        write, read_delta_path, data_path, conf=conf,
+        required_gpu_classes=["GpuRapidsDeltaWriteExec"],
+        plan_assertion=check_plan)
+
+    def check(spark):
+        assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path)
+        logs = read_delta_logs(spark, data_path + "/GPU/_delta_log/*.json")
+        stats = [
+            json.loads(action["add"]["stats"])
+            for actions in logs.values()
+            for action in actions
+            if "add" in action
+        ]
+        assert len(stats) == 1
+        assert stats[0]["numRecords"] == 5
+        assert stats[0]["minValues"] == {"a": 0}
+        assert stats[0]["maxValues"] == {"a": 4}
+        assert stats[0]["nullCount"] == {"a": 0}
+
+    with_cpu_session(check, conf=conf)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order(local=True)
+@pytest.mark.skipif(
+    not (is_oss_delta_lake_33_to_43() or is_databricks173_or_later()),
+    reason="Explicit statistics columns require OSS Delta 3.3+ or DBR 17.3+")
+def test_delta_write_explicit_stats_columns_leftover_physical_name(spark_tmp_path):
+    data_path = spark_tmp_path + "/EXPLICIT_STATS_LEFTOVER_PHYSICAL_NAME"
+    conf = copy_and_update(_delta_confs, {
+        "spark.databricks.delta.optimizeWrite.enabled": "false",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+    })
+
+    def init_table(spark, path):
+        spark.sql(
+            f"CREATE TABLE delta.`{path}` (first BIGINT, a BIGINT) USING DELTA TBLPROPERTIES ("
+            "'delta.dataSkippingStatsColumns' = 'a', "
+            "'delta.dataSkippingNumIndexedCols' = '1')").collect()
+        log_uri = path + "/_delta_log/00000000000000000000.json"
+        logs = read_delta_logs(spark, log_uri)
+        assert len(logs) == 1
+        actions = next(iter(logs.values()))
+        patched = False
+        for action in actions:
+            if "metaData" in action:
+                schema = json.loads(action["metaData"]["schemaString"])
+                for field in schema["fields"]:
+                    if field["name"] == "a":
+                        field.setdefault("metadata", {})[
+                            "delta.columnMapping.physicalName"] = "col-leftover"
+                        patched = True
+                action["metaData"]["schemaString"] = json.dumps(schema, separators=(",", ":"))
+        assert patched
+        rewritten = "\n".join(
+            json.dumps(action, separators=(",", ":")) for action in actions) + "\n"
+        jvm = spark.sparkContext._jvm
+        hadoop_path = jvm.org.apache.hadoop.fs.Path(log_uri)
+        fs = hadoop_path.getFileSystem(spark.sparkContext._jsc.hadoopConfiguration())
+        output = fs.create(hadoop_path, True)
+        try:
+            output.write(bytearray(rewritten, "utf-8"))
+        finally:
+            output.close()
+        if is_databricks_runtime():
+            jvm.com.databricks.sql.transaction.tahoe.DeltaLog.clearCache()
+        else:
+            jvm.org.apache.spark.sql.delta.DeltaLog.clearCache()
+
+    def setup(spark):
+        init_table(spark, data_path + "/CPU")
+        init_table(spark, data_path + "/GPU")
+
+    with_cpu_session(setup, conf=conf)
+
+    def append(spark, path):
+        (spark.range(5)
+         .selectExpr("id + 100L AS first", "id AS a")
+         .coalesce(1).write.format("delta").mode("append").save(path))
+
+    with_cpu_session(lambda spark: append(spark, data_path + "/CPU"), conf=conf)
+    assert_rapids_delta_write(
+        lambda spark: append(spark, data_path + "/GPU"),
+        conf=conf,
+        require_non_empty=True,
+        required_gpu_classes=["GpuRapidsDeltaWriteExec"],
+        forbidden_cpu_fallback_classes=["RapidsDeltaWriteExec"])
+
+    def check(spark):
+        assert_gpu_and_cpu_delta_logs_equivalent(spark, data_path)
+        logs = read_delta_logs(spark, data_path + "/GPU/_delta_log/*.json")
+        stats = [
+            json.loads(action["add"]["stats"])
+            for actions in logs.values()
+            for action in actions
+            if "add" in action
+        ]
+        assert len(stats) == 1
+        file_stats = stats[0]
+        assert file_stats["numRecords"] == 5
+        assert list(file_stats["minValues"].values()) == [0]
+        assert list(file_stats["maxValues"].values()) == [4]
+        assert list(file_stats["nullCount"].values()) == [0]
+        cpu_filtered = spark.sql(
+            f"SELECT COUNT(*) FROM delta.`{data_path}/CPU` WHERE a = 3").collect()
+        gpu_filtered = spark.sql(
+            f"SELECT COUNT(*) FROM delta.`{data_path}/GPU` WHERE a = 3").collect()
+        assert cpu_filtered == [(1,)]
+        assert gpu_filtered == [(1,)]
+
+    with_cpu_session(check, conf=conf)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order(local=True)

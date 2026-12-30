@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids.delta
 
+import org.apache.spark.sql.delta.NoMapping
 import org.apache.spark.sql.delta.actions.Metadata
 import org.apache.spark.sql.delta.stats.StatisticsCollection
 import org.apache.spark.sql.types.StructType
@@ -35,8 +36,10 @@ object GpuStatsColumnSelection {
     spec.deltaStatsColumnNamesOpt match {
       case Some(columnNames) =>
         val paths = columnNames.map(_.nameParts)
+        val usePhysicalNames = metadata.columnMappingMode != NoMapping
         GpuStatsColumnSelection(
-          GpuStatsColumnSelectionSupport.selectPhysicalSchema(metadata.schema, paths), -1)
+          GpuStatsColumnSelectionSupport.selectPhysicalSchema(
+            metadata.schema, paths, usePhysicalNames), -1)
       case None =>
         GpuStatsColumnSelection(indexedColumnSchema, spec.numIndexedColsOpt.get)
     }

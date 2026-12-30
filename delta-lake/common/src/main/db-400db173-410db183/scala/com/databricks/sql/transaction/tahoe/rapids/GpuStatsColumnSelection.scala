@@ -16,6 +16,7 @@
 
 package com.databricks.sql.transaction.tahoe.rapids
 
+import com.databricks.sql.transaction.tahoe.NoMapping
 import com.databricks.sql.transaction.tahoe.actions.Metadata
 import com.databricks.sql.transaction.tahoe.stats.StatisticsCollection
 import com.nvidia.spark.rapids.delta.GpuStatsColumnSelectionSupport
@@ -38,8 +39,10 @@ object GpuStatsColumnSelection {
     spec.deltaStatsColumnNamesOpt match {
       case Some(columnNames) =>
         val paths = columnNames.map(_.nameParts)
+        val usePhysicalNames = metadata.columnMappingMode != NoMapping
         GpuStatsColumnSelection(
-          GpuStatsColumnSelectionSupport.selectPhysicalSchema(metadata.dataSchema, paths), -1)
+          GpuStatsColumnSelectionSupport.selectPhysicalSchema(
+            metadata.dataSchema, paths, usePhysicalNames), -1)
       case None =>
         GpuStatsColumnSelection(indexedColumnSchema, spec.numIndexedColsOpt.get)
     }

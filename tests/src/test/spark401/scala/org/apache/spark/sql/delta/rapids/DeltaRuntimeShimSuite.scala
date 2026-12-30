@@ -185,6 +185,38 @@ class DeltaRuntimeShimSuite extends SparkQueryCompareTestSuite {
     assert(countSelection.numIndexedCols === 7)
   }
 
+  test("explicit stats columns keep logical names when column mapping is none") {
+    def field(
+        logicalName: String,
+        physicalName: String,
+        dataType: DataType = LongType): StructField = {
+      val metadata = new MetadataBuilder()
+        .putString("delta.columnMapping.physicalName", physicalName)
+        .build()
+      StructField(logicalName, dataType, metadata = metadata)
+    }
+
+    val nestedSchema = StructType(Seq(
+      field("low", "col-stale-low"),
+      field("high", "col-stale-high")))
+    val tableSchema = StructType(Seq(
+      field("first", "col-stale-first"),
+      field("a", "col-stale-a"),
+      field("nested", "col-stale-nested", nestedSchema)))
+    val deltaMetadata = Metadata(
+      schemaString = tableSchema.json,
+      configuration = Map(
+        "delta.columnMapping.mode" -> "none",
+        "delta.dataSkippingStatsColumns" -> "a,nested"))
+
+    val selection = GpuStatsColumnSelection.fromMetadata(deltaMetadata, tableSchema)
+
+    assert(selection.tableDataSchema.fieldNames === Array("a", "nested"))
+    val selectedNested = selection.tableDataSchema("nested").dataType.asInstanceOf[StructType]
+    assert(selectedNested.fieldNames === Array("low", "high"))
+    assert(selection.numIndexedCols === -1)
+  }
+
   test("Delta 4.2 runtime shim selection covers supported Spark versions") {
     Seq("4.0.1", "4.1.1").foreach { sparkVersion =>
       val shimClassName = DeltaRuntimeShim.getDelta42PlusShimClassName("4.2.0", sparkVersion)

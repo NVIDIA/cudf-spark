@@ -141,4 +141,41 @@ class GpuStatsColumnSelectionSuite extends AnyFunSuite {
     assert(countSelection.tableDataSchema === indexedColumnSchema)
     assert(countSelection.numIndexedCols === 7)
   }
+
+  test("explicit stats columns keep logical names when column mapping is none") {
+    val nestedSchema = StructType(Seq(
+      mappedField("low", "col-stale-low"),
+      mappedField("high", "col-stale-high")))
+    val tableSchema = StructType(Seq(
+      mappedField("first", "col-stale-first"),
+      mappedField("a", "col-stale-a"),
+      mappedField("nested", "col-stale-nested", nestedSchema)))
+
+    val wholeMetadata = Metadata(
+      schemaString = tableSchema.json,
+      configuration = Map(
+        "delta.columnMapping.mode" -> "none",
+        "delta.dataSkippingStatsColumns" -> "a,nested",
+        "delta.dataSkippingNumIndexedCols" -> "1"))
+
+    val wholeSelection = GpuStatsColumnSelection.fromMetadata(wholeMetadata, tableSchema)
+
+    assert(wholeSelection.tableDataSchema.fieldNames === Array("a", "nested"))
+    val selectedNested = wholeSelection.tableDataSchema("nested").dataType.asInstanceOf[StructType]
+    assert(selectedNested.fieldNames === Array("low", "high"))
+    assert(wholeSelection.numIndexedCols === -1)
+
+    val leafMetadata = Metadata(
+      schemaString = tableSchema.json,
+      configuration = Map(
+        "delta.dataSkippingStatsColumns" -> "nested.low",
+        "delta.dataSkippingNumIndexedCols" -> "1"))
+
+    val leafSelection = GpuStatsColumnSelection.fromMetadata(leafMetadata, tableSchema)
+
+    assert(leafSelection.tableDataSchema.fieldNames === Array("nested"))
+    val selectedLeaf = leafSelection.tableDataSchema("nested").dataType.asInstanceOf[StructType]
+    assert(selectedLeaf.fieldNames === Array("low"))
+    assert(leafSelection.numIndexedCols === -1)
+  }
 }

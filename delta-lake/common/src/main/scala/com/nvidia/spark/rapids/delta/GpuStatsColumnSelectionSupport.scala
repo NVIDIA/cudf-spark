@@ -29,10 +29,12 @@ import org.apache.spark.sql.types.{DataType, StructField, StructType}
 object GpuStatsColumnSelectionSupport {
   def selectPhysicalSchema(
       schema: StructType,
-      paths: Seq[Seq[String]]): StructType = {
+      paths: Seq[Seq[String]],
+      usePhysicalNames: Boolean): StructType = {
     // Match logical names case-insensitively before mapping selected fields to physical names.
     // This follows https://github.com/delta-io/delta/pull/8317 and Databricks Runtime
-    // StatisticsCollection, avoiding physical-name collisions after column renames.
+    // StatisticsCollection. Supported OSS Delta releases predate that fix, so this deliberately
+    // avoids their physical-name collision bug after column renames.
     val pathsByField = paths.filter(_.nonEmpty).groupBy(_.head.toLowerCase(Locale.ROOT))
     StructType(schema.flatMap { field =>
       pathsByField.get(field.name.toLowerCase(Locale.ROOT)).flatMap { matchingPaths =>
@@ -40,11 +42,11 @@ object GpuStatsColumnSelectionSupport {
         val selectedType = field.dataType match {
           case dataType if remainingPaths.forall(_.isEmpty) =>
             Some(dataType match {
-              case nested: StructType => mapPhysicalNames(nested)
+              case nested: StructType if usePhysicalNames => mapPhysicalNames(nested)
               case other => other
             })
           case nested: StructType =>
-            val selectedNested = selectPhysicalSchema(nested, remainingPaths)
+            val selectedNested = selectPhysicalSchema(nested, remainingPaths, usePhysicalNames)
             if (selectedNested.nonEmpty) {
               Some(selectedNested)
             } else {
@@ -53,7 +55,7 @@ object GpuStatsColumnSelectionSupport {
           case _ =>
             None
         }
-        selectedType.map(dataType => copyWithPhysicalName(field, dataType))
+        selectedType.map(dataType => copySelectedField(field, dataType, usePhysicalNames))
       }
     })
   }
@@ -64,13 +66,19 @@ object GpuStatsColumnSelectionSupport {
         case nested: StructType => mapPhysicalNames(nested)
         case other => other
       }
-      copyWithPhysicalName(field, dataType)
+      copySelectedField(field, dataType, usePhysicalNames = true)
     })
   }
 
-  private def copyWithPhysicalName(field: StructField, dataType: DataType): StructField = {
-    field.copy(
-      name = ShimDeltaColumnMapping.getPhysicalName(field),
-      dataType = dataType)
+  private def copySelectedField(
+      field: StructField,
+      dataType: DataType,
+      usePhysicalNames: Boolean): StructField = {
+    val name = if (usePhysicalNames) {
+      ShimDeltaColumnMapping.getPhysicalName(field)
+    } else {
+      field.name
+    }
+    field.copy(name = name, dataType = dataType)
   }
 }
