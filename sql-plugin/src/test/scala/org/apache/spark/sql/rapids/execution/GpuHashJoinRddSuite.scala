@@ -84,9 +84,10 @@ class GpuHashJoinRddSuite extends AnyFunSuite with BeforeAndAfterAll {
   private val lv = AttributeReference("lv", IntegerType, nullable = true)()
   private val rk = AttributeReference("rk", IntegerType, nullable = true)()
   private val rv = AttributeReference("rv", IntegerType, nullable = true)()
+  private val rvExtra = AttributeReference("rv_extra", IntegerType, nullable = true)()
   private val existsAttr = AttributeReference("exists", BooleanType, nullable = false)()
   private val leftAttrs = Seq(lk, lv)
-  private val rightAttrs = Seq(rk, rv)
+  private val rightAttrs = Seq(rv, rk, rvExtra)
   private val joinCond = GpuGreaterThan(lv, rv)
 
   override def beforeAll(): Unit = {
@@ -120,7 +121,7 @@ class GpuHashJoinRddSuite extends AnyFunSuite with BeforeAndAfterAll {
       enableReplaceObject(true)
       override def replaceObject(o: AnyRef): AnyRef = o match {
         case p: SparkPlan
-            if !allowed.exists(_ eq p) && !allowedCanonical.contains(p.canonicalized) =>
+            if !allowed.exists(_ eq p) && !allowedCanonical.contains(p) =>
           fail(s"Task closure captured unexpected SparkPlan: ${p.getClass.getName}")
         case _: SQLConf => fail("Task closure captured SQLConf")
         case other => super.replaceObject(other)
@@ -196,11 +197,41 @@ class GpuHashJoinRddSuite extends AnyFunSuite with BeforeAndAfterAll {
         assert(rdd.scope.isEmpty)
         checkRdd[MapPartitionsRDD[_, _]](rdd)
         val cfg = GpuHashJoin.extractJoinConfig(join)
-        val bKeys = if (side == GpuBuildLeft) Seq(lk) else Seq(rk)
-        assert(cfg.boundBuildKeys.size == 1 && cfg.boundStreamKeys.size == 1)
-        assert(cfg.boundConditionLeftRight.isDefined == cond.isDefined)
-        assert(cfg.filterOutNull ==
-          GpuHashJoin.buildSideNeedsNullFilter(jt, cfg.compareNullsEqual, side, bKeys))
+        val (buildOrd, streamOrd, expStreamOut) =
+          if (side == GpuBuildLeft) (0, 1, rightAttrs) else (1, 0, leftAttrs)
+        assert(cfg.joinType == jt && cfg.buildSide == side)
+        assert(!cfg.compareNullsEqual && !cfg.filterOutNull)
+        assert(cfg.leftOutputSize == leftAttrs.size && cfg.rightOutputSize == rightAttrs.size)
+        assert(cfg.streamedOutput == expStreamOut)
+        assert(cfg.boundBuildKeys.map(_.asInstanceOf[GpuBoundReference].ordinal) == Seq(buildOrd))
+        assert(cfg.boundStreamKeys.map(_.asInstanceOf[GpuBoundReference].ordinal) == Seq(streamOrd))
+        assert(cfg.condition == cond)
+        assert(cfg.boundConditionLeftRight.map(_.collect {
+          case b: GpuBoundReference => b.ordinal
+        }) == cond.map(_ => Seq(1, 2)))
+      }
+    }
+
+    val structType = StructType(Seq(StructField("f", IntegerType, nullable = true)))
+    val lsk = AttributeReference("lsk", structType, nullable = true)()
+    val rsk = AttributeReference("rsk", structType, nullable = true)()
+    val structCases = Seq(
+      (Inner, GpuBuildRight, true, true),
+      (RightOuter, GpuBuildRight, true, false),
+      (LeftOuter, GpuBuildLeft, true, false),
+      (FullOuter, GpuBuildRight, false, false))
+    for ((jt, side, expNullsEq, expFilterNull) <- structCases) {
+      withConf() { _ =>
+        val (l, r) = if (side == GpuBuildRight) {
+          (NonSerializablePlan(sc, Seq(lsk)), mockBroadcast(Seq(rsk)))
+        } else {
+          (mockBroadcast(Seq(lsk)), NonSerializablePlan(sc, Seq(rsk)))
+        }
+        val join = TestBroadcastHashJoinExec(Seq(lsk), Seq(rsk), jt, side, None, l, r, false)
+        checkRdd[MapPartitionsRDD[_, _]](join.internalDoExecuteColumnar())
+        val cfg = GpuHashJoin.extractJoinConfig(join)
+        assert(cfg.compareNullsEqual == expNullsEq)
+        assert(cfg.filterOutNull == expFilterNull)
       }
     }
 
