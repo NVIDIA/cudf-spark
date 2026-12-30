@@ -22,7 +22,8 @@ package org.apache.spark.sql.rapids.catalyst.expressions
 import scala.annotation.tailrec
 import scala.collection.mutable
 
-import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCoalesce, GpuCpuBridgeExpression, GpuExpression, GpuIf, GpuLeafExpression, GpuUnevaluable, RapidsConf}
+import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCoalesce, GpuCpuBridgeExpression,
+  GpuExpression, GpuIf, GpuLeafExpression, GpuNativeExpression, GpuUnevaluable, RapidsConf}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, LeafExpression, PlanExpression}
@@ -125,6 +126,7 @@ class GpuEquivalentExpressions {
    */
   private def childrenToRecurse(expr: Expression): Seq[Expression] = expr match {
     case _: CodegenFallback => Nil
+    case n: GpuNativeExpression => childrenToRecurse(n.child)
     case bridge: GpuCpuBridgeExpression =>
       // Skip the CPU expressions we don't want to try and combine them
       bridge.gpuInputs
@@ -168,6 +170,7 @@ class GpuEquivalentExpressions {
    */
   private def commonChildrenToRecurse(expr: Expression): Seq[Seq[Expression]] = expr match {
     case _: CodegenFallback => Nil
+    case n: GpuNativeExpression => commonChildrenToRecurse(n.child)
     case i: GpuIf =>
       if (hasSideEffects(i.trueExpr) || hasSideEffects(i.falseExpr)) {
         Seq(Seq(i.trueExpr, i.falseExpr))
@@ -286,7 +289,9 @@ object GpuEquivalentExpressions {
       case _ =>
         substitutionMap.get(GpuExpressionEquals(expr)) match {
           case Some(attr) => attr
-          case None => expr.mapChildren(replaceWithSemanticCommonRef(_, substitutionMap))
+          case None =>
+            GpuNativeExpression.mapOperandChildren(expr)(
+              replaceWithSemanticCommonRef(_, substitutionMap))
         }
     }
   }
@@ -302,7 +307,8 @@ object GpuEquivalentExpressions {
       case _ =>
         substitutionMap.get(expr) match {
           case Some(attr) => attr
-          case None => expr.mapChildren(replaceWithCommonRef(_, substitutionMap))
+          case None =>
+            GpuNativeExpression.mapOperandChildren(expr)(replaceWithCommonRef(_, substitutionMap))
         }
     }
   }
@@ -422,13 +428,13 @@ object GpuEquivalentExpressions {
     if (filtered.isEmpty) {
       exprs
     } else {
-      exprs.map { expr =>
-        expr.transform {
+      def replaceCombinables(e: Expression): Expression =
+        GpuNativeExpression.mapOperandChildren(e match {
           case c: GpuCombinable if filtered.contains(c.getCombiner()) =>
-            val replacement = filtered(c.getCombiner()).getReplacementExpression(c)
-            replacement.getOrElse(c)
-        }
-      }
+            filtered(c.getCombiner()).getReplacementExpression(c).getOrElse(c)
+          case other => other
+        })(replaceCombinables)
+      exprs.map(replaceCombinables)
     }
   }
 

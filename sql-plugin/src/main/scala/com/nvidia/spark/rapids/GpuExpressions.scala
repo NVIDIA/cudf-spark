@@ -239,7 +239,6 @@ trait GpuExpression extends Expression {
   /** Hooks for expressions and generators that can execute natively through `cudf_spark_lib`. */
   def selfSupportsNative: Boolean = false
   def nativeFallbackReason: Option[String] = None
-  def allowNativeTieredProjectCombine: Boolean = false
   def nativeHasSideEffects: Boolean = hasSideEffects
   def nativeColumnarEval(batch: ColumnarBatch): GpuColumnVector =
     throw new IllegalStateException(s"Cannot evaluate ${getClass.getSimpleName} natively")

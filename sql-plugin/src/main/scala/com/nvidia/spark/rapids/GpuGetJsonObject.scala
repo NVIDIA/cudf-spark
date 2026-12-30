@@ -144,7 +144,6 @@ case class GpuMultiGetJsonObject(json: Expression,
   override def prettyName: String = "multi_get_json_object"
 
   override def selfSupportsNative: Boolean = true
-  override def allowNativeTieredProjectCombine: Boolean = true
   override def nativeColumnarEval(batch: ColumnarBatch): GpuColumnVector = {
     val arr = rawPaths.toArray
     val struct = withResource(withResource(json.columnarEval(batch)) { input =>

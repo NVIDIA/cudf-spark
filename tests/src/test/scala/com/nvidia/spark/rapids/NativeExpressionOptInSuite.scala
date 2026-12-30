@@ -100,6 +100,28 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       else assert(children.count(_.isInstanceOf[GpuGetJsonObject]) == paths.size)
     }
   }
+  testSparkResultsAreEqualWithCapture("Nested native 16-path JSON and shared arithmetic tiering",
+      spark => {
+        import spark.implicits._
+        val row = (0 until 16).map(i => s""""f$i":"${"x" * i}"""").mkString("{", ",", "}")
+        Seq((row, 3L), ("""{"f0":"abcd","f15":"z"}""", -4L), (null, 5L), ("{bad", 0L))
+          .toDF("j", "x").repartition(2)
+      },
+      conf = nativeConf(true, extra = Map(RapidsConf.ENABLE_TIERED_PROJECT.key -> "true",
+        RapidsConf.ENABLE_COMBINED_EXPRESSIONS.key -> "true")),
+      repart = 0, sort = true)(df => df.selectExpr(
+        ((0 until 16).map(i => s"length(get_json_object(j, '$$.f$i')) * 2 AS c$i") ++
+          Seq("(x * 2L) + 1L AS s0", "(x * 2L) + 3L AS s1")): _*)) { (_, plan) =>
+    jsonExprs(plan)
+    val proj = collect(plan) { case p: GpuProjectExec => p }.head
+    for ((ast, jit) <- Seq((false, false), (true, false), (false, true))) {
+      val flat = GpuBindReferences.bindGpuReferencesTieredNoMetrics(proj.projectList,
+        proj.child.output, proj.conf, enableAst = ast, enableAstJit = jit).exprTiers.flatten
+      assertResult(1)(collectExpressions[GpuMultiGetJsonObject](flat).size)
+      assertResult(classOf[GpuMultiGetJsonObject] +: Seq.fill(17)(classOf[GpuMultiply]))(
+        collectExpressions[GpuNativeExpression](flat).map(_.child.getClass))
+    }
+  }
   test("Native JSON combined tiering, verification, per-expression toggles and EXPLAIN") {
     import GpuNativeExpressionPlanner._
     val (sqlConf, nKey) = (new SQLConf(), RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key)
@@ -242,6 +264,13 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
     testBothCpuGpuExpectedException[Exception](s"ANSI Multiply overflow ($suffix)", _ => true,
       longsDf, conf = nativeConf(nativeEnabled, ansiEnabled = true))(
       df => df.select(col("longs") * lit(4L)))
+
+    testSparkResultsAreEqual(s"ANSI conditional short-circuit tiering ($suffix)", longsDf,
+      conf = nativeConf(nativeEnabled, ansiEnabled = true), repart = 2, sort = true)(df =>
+      df.selectExpr("longs", "IF(more_longs < 0, round(longs, -19), 0L)",
+        "IF(more_longs < -1, round(longs, -19), 1L)",
+        "CASE WHEN more_longs < 0 THEN longs * 4L ELSE 2L END",
+        "CASE WHEN more_longs < -1 THEN longs * 4L ELSE 3L END"))
   }
 
   testSparkResultsAreEqual("Native round returns null for a null scale", longsDf,
