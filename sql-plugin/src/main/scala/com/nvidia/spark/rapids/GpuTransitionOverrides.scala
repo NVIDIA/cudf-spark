@@ -342,14 +342,14 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
       case x@GpuShuffledHashJoinExec(
           _, _, _, buildSide, _,
           left: GpuShuffleCoalesceExec,
-          GpuCoalesceBatches(GpuShuffleCoalesceExec(rc, _), _), _, _)
+          GpuCoalesceBatches(GpuShuffleCoalesceExec(rc, _), _), _, _, _)
           if buildSide == GpuBuildRight && rapidsConf.shuffledHashJoinOptimizeShuffle =>
         x.withNewChildren(
           Seq(shuffledHashJoinOptimizeShuffle(left), shuffledHashJoinOptimizeShuffle(rc)))
       case x@GpuShuffledHashJoinExec(
           _, _, _, buildSide, _,
           GpuCoalesceBatches(GpuShuffleCoalesceExec(lc, _), _),
-          right: GpuShuffleCoalesceExec, _, _)
+          right: GpuShuffleCoalesceExec, _, _, _)
           if buildSide == GpuBuildLeft && rapidsConf.shuffledHashJoinOptimizeShuffle =>
         x.withNewChildren(
           Seq(shuffledHashJoinOptimizeShuffle(lc), shuffledHashJoinOptimizeShuffle(right)))
@@ -986,6 +986,9 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         updatedPlan = updateScansForInputAndOrder(updatedPlan)
         if (rapidsConf.isFileScanPrunePartitionEnabled) {
           updatedPlan = prunePartitionForFileSourceScan(updatedPlan)
+        }
+        if (RapidsConf.JOIN_OPTIMIZE_COLUMN_GATHER.get(plan.conf)) {
+          updatedPlan = JoinOutputAnalysis.prune(updatedPlan)
         }
         updatedPlan = insertColumnarFromGpu(updatedPlan)
         updatedPlan = insertCoalesce(updatedPlan)

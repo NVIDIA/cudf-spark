@@ -66,5 +66,7 @@ case class GpuBroadcastHashJoinExec(
     override val condition: Option[Expression],
     left: SparkPlan,
     right: SparkPlan,
-    isNullAwareAntiJoin: Boolean) extends GpuBroadcastHashJoinExecBase(
+    isNullAwareAntiJoin: Boolean,
+    override val gatherOutputColumns: JoinOutputColumns = JoinOutputColumns())
+    extends GpuBroadcastHashJoinExecBase(
       leftKeys, rightKeys, joinType, buildSide, condition, left, right, isNullAwareAntiJoin)

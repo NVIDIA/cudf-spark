@@ -43,7 +43,8 @@ case class GpuDriverlessBroadcastHashJoinExec(
     override val condition: Option[Expression],
     left: SparkPlan,
     right: SparkPlan,
-    @transient fallbackBroadcast: GpuBroadcastExchangeExec)
+    @transient fallbackBroadcast: GpuBroadcastExchangeExec,
+    override val gatherOutputColumns: JoinOutputColumns = JoinOutputColumns())
     extends GpuBroadcastHashJoinExecBase(
       leftKeys, rightKeys, joinType, buildSide, condition, left, right, false) {
 
@@ -96,6 +97,7 @@ case class GpuDriverlessBroadcastHashJoinExec(
     val streamTime = gpuLongMetric(STREAM_TIME)
     val joinTime = gpuLongMetric(JOIN_TIME)
     val joinOptions = RapidsConf.getJoinOptions(conf, RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf))
+      .copy(outputColumns = gatherOutputColumns)
     val build = exchange.executeDriverlessBroadcastBuild(schema, output, localMetrics, conf)
     new GpuDriverlessBroadcastJoinRDD[ColumnarBatch, ColumnarBatch, ColumnarBatch](
       stream, build, (input, openBuild) => {
@@ -176,7 +178,7 @@ object GpuDriverlessBroadcastHashJoinExec extends Logging {
                 logInfo(s"Driverless broadcast planned for join ${join.id}")
                 val driverless = GpuDriverlessBroadcastHashJoinExec(
                   join.leftKeys, join.rightKeys, join.joinType,
-                  join.buildSide, join.condition, left, right, exchange)
+                  join.buildSide, join.condition, left, right, exchange, join.gatherOutputColumns)
                 // Mark the scan before EXPLAIN or the SQL UI caches its metadata.
                 prefetchStreamScan(driverless.streamedPlan)
                 driverless
