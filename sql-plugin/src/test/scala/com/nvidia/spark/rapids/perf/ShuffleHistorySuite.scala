@@ -16,6 +16,7 @@
 
 package com.nvidia.spark.rapids.perf
 
+import java.nio.file.Files
 import java.time.Duration
 
 import com.nvidia.spark.history.{MetricStores, Observation}
@@ -24,14 +25,17 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkContext
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{SparkSession, SQLContext}
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.catalyst.plans.physical.{RoundRobinPartitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, RangeExec, SparkPlan, SQLExecution}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
+import org.apache.spark.sql.sources.BaseRelation
+import org.apache.spark.sql.types.{LongType, StructField, StructType}
 
 class ShuffleHistorySuite extends AnyFunSuite {
   private val static = ShuffleEstimates(1024, 1, 4096)
@@ -195,6 +199,83 @@ class ShuffleHistorySuite extends AnyFunSuite {
       assert(cpu.execute().count() == 1)
       val sizes = TrampolineUtil.completedPartitionSizes(dep).get
       assert(sizes.length == 4 && sizes.count(_ > 0) == 1)
+    }
+  }
+
+  test("Parquet file-backed V1 and DSv2 queries record and look up shuffle history") {
+    val dirA = Files.createTempDirectory("shuffle-history-parquet-a")
+    val dirB = Files.createTempDirectory("shuffle-history-parquet-b")
+    try {
+      withHistory { (sc, store) =>
+        val spark = SparkSession.active
+        spark.range(0L, 20L, 1L, 2).selectExpr("id % 3 AS k", "id AS v")
+          .write.mode("overwrite").parquet(dirA.toString)
+        spark.range(0L, 20L, 1L, 2).selectExpr("id % 3 AS k", "id AS v")
+          .write.mode("overwrite").parquet(dirB.toString)
+
+        def parquetExchange(path: String, minVal: Long): GpuShuffleExchangeExec = {
+          val qe = spark.read.parquet(path).where(s"v > $minVal").select("k").queryExecution
+          val gpu = shuffle(qe.sparkPlan, 4)
+          gpu.setLogicalLink(qe.optimizedPlan)
+          gpu
+        }
+
+        Seq(("parquet", 41L), ("", 42L)).foreach { item =>
+          val v1List = item._1
+          val execId = item._2
+          val prev = spark.conf.getOption("spark.sql.sources.useV1SourceList")
+          spark.conf.set("spark.sql.sources.useV1SourceList", v1List)
+          try {
+            store.stored.clear()
+            store.lookupCalls.clear()
+            val run1 = parquetExchange(dirA.toString, 2L)
+            val stage = new GpuTaskMetrics
+            stage.register(sc)
+            val peak1 = stage.trackStagePeak(sc)
+            val peak2 = stage.trackStagePeak(sc)
+            assert(peak1 eq peak2)
+            sc.setLocalProperty(SQLExecution.EXECUTION_ID_KEY, execId.toString)
+            ShuffleHistory.plan(sc, run1, Some(stage))(Some(Array(20L, 30L, 10L, 20L)))
+            sc.setLocalProperty(SQLExecution.EXECUTION_ID_KEY, null)
+            stage.recordFootprint(640L)
+            assert(peak1.value == 640L)
+            run1.metrics("shuffleBytesWritten").add(80L)
+            ExecutionEndCallbacks.listener.onOtherEvent(SparkListenerSQLExecutionEnd(execId, 0L))
+            assert(store.stored.size == 4)
+
+            val run2 = parquetExchange(dirA.toString, 2L)
+            assert(ShuffleHistory.estimates(run2, static) == ShuffleEstimates(80L, 1.5, 640L))
+            assert(ShuffleHistory.estimates(parquetExchange(dirA.toString, 5L), static) == static)
+            assert(ShuffleHistory.estimates(parquetExchange(dirB.toString, 2L), static) == static)
+
+            val scanPlan = spark.read.parquet(dirA.toString).queryExecution.sparkPlan
+            val scanLeaf = scanPlan.collectLeaves().head
+            val scanExchange1 = shuffle(scanLeaf, 4)
+            store.lookupCalls.clear()
+            assert(ShuffleHistory.estimates(scanExchange1, static) == static)
+            assert(store.lookupCalls.size == 4)
+          } finally {
+            prev match {
+              case Some(v) => spark.conf.set("spark.sql.sources.useV1SourceList", v)
+              case None => spark.conf.unset("spark.sql.sources.useV1SourceList")
+            }
+          }
+        }
+
+        val unsupportedRel = new BaseRelation {
+          override def sqlContext: SQLContext = spark.sqlContext
+          override def schema: StructType = StructType(Seq(StructField("k", LongType)))
+        }
+        val unsupportedLogical = LogicalRelation(unsupportedRel)
+        val unsupportedGpu = shuffle(RangeExec(Range(0L, 4L, 1L, Some(1))), 4)
+        unsupportedGpu.setLogicalLink(unsupportedLogical)
+        store.lookupCalls.clear()
+        assert(ShuffleHistory.estimates(unsupportedGpu, static) == static)
+        assert(store.lookupCalls.isEmpty)
+      }
+    } finally {
+      org.apache.commons.io.FileUtils.deleteQuietly(dirA.toFile)
+      org.apache.commons.io.FileUtils.deleteQuietly(dirB.toFile)
     }
   }
 }

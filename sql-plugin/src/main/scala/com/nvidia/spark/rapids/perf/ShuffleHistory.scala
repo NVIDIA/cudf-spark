@@ -30,6 +30,12 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.physical.{RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation, FileScan, FileTable}
+import org.apache.spark.sql.execution.datasources.v2.csv.CSVScan
+import org.apache.spark.sql.execution.datasources.v2.json.JsonScan
+import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
+import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
 import org.apache.spark.sql.execution.metric.SQLShuffleWriteMetricsReporter
 import org.apache.spark.sql.rapids.GpuTaskMetrics
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
@@ -86,11 +92,100 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
       case xs: Seq[_] =>
         put(s"seq:${xs.size}")
         xs.foreach(add)
+      case l: LogicalRelation =>
+        l.relation match {
+          case fs: HadoopFsRelation =>
+            val table = l.catalogTable.map(_.identifier.unquotedString)
+            val roots = fs.location.rootPaths.map(PlanKey.normalizedPath).distinct.sorted
+            if (table.isEmpty && roots.isEmpty) {
+              throw new IllegalArgumentException("Empty HadoopFsRelation rootPaths")
+            }
+            put(l.getClass.getName)
+            add(table)
+            add(l.isStreaming)
+            add(l.output)
+            put(fs.getClass.getName)
+            put(fs.location.getClass.getName)
+            add(roots)
+            put(fs.fileFormat.getClass.getName)
+            put(fs.dataSchema.json)
+            put(fs.partitionSchema.json)
+            add(fs.bucketSpec)
+            add(fs.options.toSeq.sortBy(_._1))
+          case _ =>
+            throw new IllegalArgumentException("Unsupported LogicalRelation")
+        }
+      case r: DataSourceV2Relation =>
+        r.table match {
+          case ft: FileTable =>
+            val table = r.identifier.map { id =>
+              r.catalog.map(_.name() + ".").getOrElse("") + id.toString
+            }
+            val roots = ft.fileIndex.rootPaths.map(PlanKey.normalizedPath).distinct.sorted
+            if (table.isEmpty && roots.isEmpty) {
+              throw new IllegalArgumentException("Empty DataSourceV2Relation FileTable roots")
+            }
+            put(r.getClass.getName)
+            add(table)
+            put(ft.getClass.getName)
+            put(ft.formatName)
+            put(ft.fileIndex.getClass.getName)
+            add(roots)
+            put(ft.dataSchema.json)
+            put(ft.fileIndex.partitionSchema.json)
+            val optMap = r.options.asCaseSensitiveMap()
+            val optKeys = optMap.keySet().toArray(new Array[String](0)).sorted
+            add(optKeys.toList.map(k => (k, optMap.get(k))))
+            add(r.output.map(QueryPlan.normalizeExpressions(_, r.output)))
+          case _ =>
+            throw new IllegalArgumentException("Unsupported DataSourceV2Relation")
+        }
+      case v2: DataSourceV2ScanRelation =>
+        v2.scan match {
+          case fs: FileScan =>
+            val scanParts = fs match {
+              case p: ParquetScan if p.pushedAggregate.isEmpty => (p.pushedFilters.toSeq, p.options)
+              case o: OrcScan if o.pushedAggregate.isEmpty => (o.pushedFilters.toSeq, o.options)
+              case c: CSVScan => (c.pushedFilters.toSeq, c.options)
+              case j: JsonScan => (j.pushedFilters.toSeq, j.options)
+              case h: HistorySizedFileScan => (h.pushedFilters.toSeq, v2.relation.options)
+              case _ => throw new IllegalArgumentException("Unsupported DataSourceV2 FileScan")
+            }
+            val table = v2.relation.identifier.map { id =>
+              v2.relation.catalog.map(_.name() + ".").getOrElse("") + id.toString
+            }
+            val scanKey = PlanKey.forFileScan(
+              table,
+              fs.fileIndex.rootPaths,
+              fs.readSchema(),
+              PlanKey.fileIndexFilters(fs.fileIndex, fs.partitionFilters, fs.dataFilters),
+              scanParts._1).getOrElse {
+              throw new IllegalArgumentException("Unkeyed DataSourceV2 FileScan")
+            }
+            put(v2.getClass.getName)
+            put(fs.getClass.getName)
+            put(fs.fileIndex.getClass.getName)
+            add((scanKey.plan, scanKey.literals))
+            add(fs.fileIndex.rootPaths.map(PlanKey.normalizedPath).distinct.sorted)
+            put(fs.dataSchema.json)
+            put(fs.readDataSchema.json)
+            put(fs.readPartitionSchema.json)
+            val optMap = scanParts._2.asCaseSensitiveMap()
+            val optKeys = optMap.keySet().toArray(new Array[String](0)).sorted
+            add(optKeys.toList.map(k => (k, optMap.get(k))))
+            add(v2.output.map(QueryPlan.normalizeExpressions(_, v2.output)))
+            add(v2.keyGroupedPartitioning.map { exprs =>
+              exprs.map(QueryPlan.normalizeExpressions(_, v2.output))
+            })
+          case _ =>
+            throw new IllegalArgumentException("Unsupported DataSourceV2ScanRelation")
+        }
       case p: Product =>
         put(p.getClass.getName)
         p.productIterator.foreach(add)
       case _: Number | _: Boolean | _: String | _: UTF8String => put(v.getClass.getName + ":" + v)
-      case _ => throw new IllegalArgumentException("Unsupported shuffle key field")
+      case _ => throw new IllegalArgumentException(
+        s"Unsupported shuffle key field: ${v.getClass.getName}")
     }
     add(value)
     ByteBuffer.wrap(digest.digest())
@@ -110,7 +205,9 @@ object ShuffleHistory extends HistoryHeuristic with Logging {
       measures.map(m => key + ("measure" -> DimValue.of(m)))
     }
   } catch {
-    case t: Throwable if MetricHistory.isContained(t) => None
+    case t: Throwable if MetricHistory.isContained(t) =>
+      logDebug("Shuffle history key unavailable; keeping static estimates", t)
+      None
   }
 
   // Readings expose only a Double and timestamp. Bind the tuple with an exactly representable

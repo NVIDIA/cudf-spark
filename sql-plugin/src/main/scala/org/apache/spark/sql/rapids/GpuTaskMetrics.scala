@@ -75,11 +75,13 @@ class GpuTaskMetrics extends Serializable with Logging {
   private var stagePeak: Option[MaxLongAccumulator] = None
 
   /** Unlike gpuMaxTaskFootprint (a sum on the driver), merge successful tasks by maximum. */
-  def trackStagePeak(sc: SparkContext): MaxLongAccumulator = {
-    val peak = new MaxLongAccumulator
-    sc.register(peak)
-    stagePeak = Some(peak)
-    peak
+  def trackStagePeak(sc: SparkContext): MaxLongAccumulator = synchronized {
+    stagePeak.getOrElse {
+      val peak = new MaxLongAccumulator
+      sc.register(peak)
+      stagePeak = Some(peak)
+      peak
+    }
   }
 
   // Disk write savings from SpillablePartialFileHandle
