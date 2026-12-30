@@ -37,9 +37,23 @@ public final class GsmPools {
 
     /** A fixed pool of {@code threads} daemon threads named {@code threadName-1..N}. */
     public static ThreadPoolExecutor newFixed(int threads, String threadName) {
+        return newFixed(threads, threadName, null);
+    }
+
+    /** {@code #newFixed(int, String)}, where each thread runs {@code onThreadExit}, if not
+     *  null, as its last step before it exits. */
+    public static ThreadPoolExecutor newFixed(int threads, String threadName,
+                                              Runnable onThreadExit) {
         AtomicInteger threadId = new AtomicInteger();
         return new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS,
             new LinkedBlockingQueue<Runnable>(),
-            r -> newThread(threadName + "-" + threadId.incrementAndGet(), r));
+            r -> newThread(threadName + "-" + threadId.incrementAndGet(),
+                onThreadExit == null ? r : () -> {
+                    try {
+                        r.run();
+                    } finally {
+                        onThreadExit.run();
+                    }
+                }));
     }
 }
