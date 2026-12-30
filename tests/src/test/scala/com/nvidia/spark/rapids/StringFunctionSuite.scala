@@ -271,18 +271,22 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
       val path = dir.getCanonicalPath
       withCpuSparkSession { spark =>
         spark.range(0, 5, 1, 2).selectExpr("id",
+          "date_add(date '2020-01-01', cast(id as int)) AS day",
           "if(id <= 1, -2147483648, if(id = 2, 2, 1)) AS cnt").write.parquet(path)
       }
       val regex = "cast(id as string) rlike '^[1-9][0-9]*$'"
       def query(spark: SparkSession, predicate: String): DataFrame = {
-        // The filter removes id=0 and COALESCE skips the remaining minimum count on id=1.
+        // Spark decodes the DATE even when the filter runs on GPU. It removes id=0
+        // and COALESCE skips the remaining minimum count on id=1.
         spark.read.parquet(path).where(predicate).selectExpr(
-          "coalesce(if(id = 1, 'ok', null), substring_index('a_b_c', '_', cnt)) AS k")
+          "coalesce(if(day = date '2020-01-02', 'ok', null), " +
+            "substring_index('a_b_c', '_', cnt)) AS k")
           .groupBy("k").count()
       }
       val modes = Seq(("PERFILE", false, regex), ("PERFILE", true, regex),
         ("AUTO", false, regex), ("AUTO", true, regex), ("COALESCING", true, regex),
-        ("MULTITHREADED", true, regex), ("AUTO", true, "id > 0"))
+        ("MULTITHREADED", true, regex), ("AUTO", true, "id > 0"),
+        ("AUTO", true, "not (cast(id as string) rlike '^0')"))
       modes.foreach { case (reader, adaptive, predicate) =>
         val conf = minCountFilterConf
           .set("spark.sql.sources.useV1SourceList", "parquet")
@@ -310,7 +314,7 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
             assert(TestUtils.findOperator(executed, _.isInstanceOf[QueryStageExec]).nonEmpty)
           }
           if (predicate != regex) {
-            // Avoid a round trip to the GPU for a simple comparison.
+            // Avoid a GPU round trip for a comparison or a rewritten prefix test.
             assertRowPlan(plan)
           } else {
             val exchange = TestUtils.findOperator(plan, _.isInstanceOf[ShuffleExchangeExec])
@@ -675,6 +679,27 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
       ExecutionPlanCaptureCallback.assertContains(plan, "GpuHashAggregateExec")
       ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
     }, conf)
+  }
+
+  test("a regex replacement after a shuffle skips invalid groups when no row matches") {
+    Seq(false, true).foreach { adaptive =>
+      val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", adaptive.toString)
+        .set(RapidsConf.ENABLE_REGEXP.key, "true")
+        .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+          "ProjectExec,RangeExec,ShuffleExchangeExec,AQEShuffleReadExec,HashAggregateExec")
+      def query(spark: SparkSession): DataFrame = spark.range(0, 4, 1, 2)
+        .selectExpr("substring_index('a1-b2', '-', cast(id % 2 + 1 as int)) as k")
+        .repartition(2).selectExpr("length(regexp_replace(k, '(z)', '$2')) as v")
+        .groupBy().sum("v")
+      val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+      assert(expected == List(Row(14L)))
+      withGpuSparkSession(spark => {
+        val df = query(spark)
+        assert(df.collect().toList == expected)
+        ExecutionPlanCaptureCallback.assertNotContain(
+          df.queryExecution.executedPlan, "GpuRegExpReplaceWithBackref")
+      }, conf)
+    }
   }
 
   test("a limit stops before a later ANSI error even after a materialized shuffle") {
