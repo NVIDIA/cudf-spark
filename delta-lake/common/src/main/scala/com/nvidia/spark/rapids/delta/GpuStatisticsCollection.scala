@@ -286,17 +286,20 @@ object GpuStatisticsCollection {
     nextSlot += 1
 
     val views = GpuColumnVector.extractBases(batch).asInstanceOf[Array[ColumnView]]
+    val batchSchema = StructType((0 until batch.numCols).map { i =>
+      StructField(s"c$i", batch.column(i).dataType())
+    })
 
     // MIN
-    nextSlot = batchStatsToRow(schema, explodedDataSchema, batch.numRows, views, row,
+    nextSlot = batchStatsToRow(schema, explodedDataSchema, batch.numRows, views, batchSchema, row,
       Nil, nextSlot, GpuStatisticsCollection.computeMin, isForAllTypes = false)
 
     // MAX
-    nextSlot = batchStatsToRow(schema, explodedDataSchema, batch.numRows, views, row,
+    nextSlot = batchStatsToRow(schema, explodedDataSchema, batch.numRows, views, batchSchema, row,
       Nil, nextSlot, GpuStatisticsCollection.computeMax, isForAllTypes = false)
 
     // NULL_COUNT
-    nextSlot = batchStatsToRow(schema, explodedDataSchema, batch.numRows, views, row,
+    nextSlot = batchStatsToRow(schema, explodedDataSchema, batch.numRows, views, batchSchema, row,
       Nil, nextSlot, GpuStatisticsCollection.computeNullCount, isForAllTypes = true)
 
     require(nextSlot == row.numFields, s"Expected ${row.numFields} stats, only wrote $nextSlot")
@@ -307,13 +310,14 @@ object GpuStatisticsCollection {
       explodedDataSchema: Map[Seq[String], Int],
       batchNumRows: Int,
       views: Array[ColumnView],
+      batchSchema: StructType,
       row: InternalRow,
       parentFields: Seq[String],
       slot: Int,
       statFunc: (ColumnView, DataType, InternalRow, Int) => Unit,
       isForAllTypes: Boolean): Int = {
     withResource(ColumnView.makeStructView(views: _*)) { structView =>
-      structStatsToRow(explodedDataSchema, structView, schema, batchNumRows, row,
+      structStatsToRow(explodedDataSchema, structView, batchSchema, schema, batchNumRows, row,
         parentFields, slot, statFunc, isForAllTypes)
     }
   }
@@ -321,6 +325,7 @@ object GpuStatisticsCollection {
   private def structStatsToRow(
       explodedDataSchema: Map[Seq[String], Int],
       struct: ColumnView,
+      dataStructSchema: StructType,
       structSchema: StructType,
       batchNumRows: Int,
       row: InternalRow,
@@ -339,14 +344,20 @@ object GpuStatisticsCollection {
           // If the struct is not in the field index then there's no struct column view
           // to use. Send down null as a stand-in, since we may need to generate null count
           // metrics for struct field members that are missing.
+          val childDataStruct = dataFieldIndex.map { idx =>
+            dataStructSchema(idx).dataType.asInstanceOf[StructType]
+          }.orNull
           withResource(dataFieldIndex.map(struct.getChildColumnView).orNull) { c =>
-            nextSlot = structStatsToRow(explodedDataSchema, c, s, batchNumRows, row,
-              parentFields :+ field.name, nextSlot, statFunc, isForAllTypes)
+            nextSlot = structStatsToRow(explodedDataSchema, c, childDataStruct, s, batchNumRows,
+              row, parentFields :+ field.name, nextSlot, statFunc, isForAllTypes)
           }
         case dt if isForAllTypes || GpuSkippingEligibleDataType(dt) =>
           if (dataFieldIndex.isDefined) {
+            // Use the batch column's actual DataType so widening writes (e.g. SMALLINT into INT)
+            // match both the cuDF scalar type and the aggregate buffer slot type.
+            val dataType = dataStructSchema(dataFieldIndex.get).dataType
             withResource(struct.getChildColumnView(dataFieldIndex.get)) { c =>
-              statFunc(c, dt, row, nextSlot)
+              statFunc(c, dataType, row, nextSlot)
             }
             nextSlot += 1
           } else if (isForAllTypes) {

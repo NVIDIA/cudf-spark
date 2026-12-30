@@ -235,7 +235,7 @@ class ServerSidePlannedScanSuite extends AnyFunSuite {
           case r: GpuParquetPartitionReaderFactory =>
             assert(readerType == "PERFILE")
             assert(r.dataSchema == schema && r.readDataSchema == required)
-            assert(r.partitionSchema.isEmpty && r.filters.isEmpty)
+            assert(r.constantSchema.isEmpty && r.filters.isEmpty)
             r.broadcastedConf
           case r: GpuParquetMultiFilePartitionReaderFactory =>
             assert(readerType != "PERFILE")

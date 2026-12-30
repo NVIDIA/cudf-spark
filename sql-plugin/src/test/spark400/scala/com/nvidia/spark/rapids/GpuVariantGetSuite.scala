@@ -30,12 +30,13 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, Literal}
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, ExprId, Literal}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DateType,
   DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType,
   TimestampNTZType, TimestampType, VariantType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 
 class GpuVariantGetSuite extends AnyFunSuite {
@@ -194,7 +195,7 @@ class GpuVariantGetSuite extends AnyFunSuite {
     }
   }
 
-  test("all integer widths decode independently and retain the original extraction status") {
+  test("all integer widths decode and retain the original extraction status") {
     val numbers = Seq(7L, 300L, 40000L, 3000000000L, -9L, -100L)
     val rows = numbers.zip(Seq(1, 2, 4, 8, 1, 8)).map { case (n, width) =>
       integerObject(n, width)
@@ -239,6 +240,79 @@ class GpuVariantGetSuite extends AnyFunSuite {
             withResource(result.copyToHost()) { host =>
               assert(Seq(0, 4, 5).map(host.getByte(_)) == Seq[Byte](7, -9, -100))
               Seq(1, 2, 3).foreach(i => assert(host.isNull(i)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("integer targets decode every width and read out-of-range values as null on the GPU") {
+    val boundaries = Seq[(Long, Long)]((Byte.MinValue, Byte.MaxValue),
+      (Short.MinValue, Short.MaxValue), (Int.MinValue, Int.MaxValue)).flatMap {
+      case (min, max) => Seq(min - 1, min, max, max + 1)
+    } ++ Seq(Long.MinValue, Long.MaxValue) // No encoded integer lies outside these two.
+    val values = Seq(-3000000000L, -40000L, -300L, -9L, 0L, 7L, 300L, 40000L, 3000000000L)
+    // Each value is encoded in every width that can hold it, not only in the smallest one.
+    val encodings = (values ++ boundaries).flatMap { n =>
+      Seq(1, 2, 4, 8).filter(width => BigInt(n).bitLength < 8 * width).map(n -> _)
+    }
+    withVariant(encodings.map { case (n, width) => integerObject(n, width) }) { variant =>
+      Seq[(DataType, Long, Long, (HostColumnVector, Int) => Long)](
+        (ByteType, Byte.MinValue, Byte.MaxValue, _.getByte(_)),
+        (ShortType, Short.MinValue, Short.MaxValue, _.getShort(_)),
+        (IntegerType, Int.MinValue, Int.MaxValue, _.getInt(_)),
+        (LongType, Long.MinValue, Long.MaxValue, _.getLong(_))).foreach {
+        case (dt, min, max, get) =>
+          withClue(dt) {
+            assert(decodeOrFallback(variant, dt) { host =>
+              assert(host.getType == GpuColumnVector.getNonNestedRapidsType(dt))
+              encodings.zipWithIndex.foreach { case ((n, width), i) =>
+                val expected = if (n >= min && n <= max) Some(n) else None
+                assert((if (host.isNull(i)) None else Some(get(host, i))) == expected,
+                  s"for $n stored in $width bytes")
+              }
+            }.isDefined)
+          }
+      }
+    }
+  }
+
+  test("integer targets need the CPU for values that are not intact integers") {
+    val sources = Seq(
+      "true" -> leafTrue,
+      "false" -> leafFalse,
+      "double" -> primitive(7, littleEndian(java.lang.Double.doubleToLongBits(1.0), 8)),
+      "decimal4" -> primitive(8, Array[Byte](0) ++ littleEndian(1, 4)),
+      "decimal8" -> primitive(9, Array[Byte](0) ++ littleEndian(1, 8)),
+      "decimal16" -> primitive(10, Array[Byte](0) ++ littleEndian(1, 8) ++ littleEndian(0, 8)),
+      "date" -> primitive(11, littleEndian(1, 4)),
+      "timestamp" -> leafTimestamp(1),
+      "timestamp_ntz" -> leafTimestamp(1, typeId = 13),
+      "float" -> primitive(14, littleEndian(java.lang.Float.floatToIntBits(1.0f), 4)),
+      "binary" -> primitive(15, littleEndian(1, 4) :+ 1.toByte),
+      "string" -> leafString("1"),
+      "uuid" -> leafUuid,
+      "object" -> emptyObject,
+      "array" -> Array[Byte](3, 0, 0),
+      "truncated int8" -> primitive(3),
+      "truncated int16" -> primitive(4, new Array[Byte](1)),
+      "truncated int32" -> primitive(5, new Array[Byte](3)),
+      "truncated int64" -> primitive(6, new Array[Byte](7)))
+    // An array element's length comes from the array's offsets, so extraction returns a truncated
+    // integer as it is and only the cast rejects it.
+    def element(leaf: Array[Byte]): Array[Byte] = Array[Byte](3, 1, 0, leaf.length.toByte) ++ leaf
+    sources.foreach { case (name, leaf) =>
+      withVariant(Seq(element(primitive(3, Array[Byte](1))), element(leaf))) { variant =>
+        withClue(name) {
+          GpuVariantExtraction.withRawExtraction(variant, "$[0]") { raw =>
+            withResource(raw.getStatus.copyToHost()) { host =>
+              assert(host.getByte(1) == VariantOperationStatus.SUCCESS.getNativeId)
+            }
+          }
+          Seq(ByteType, ShortType, IntegerType, LongType).foreach { dt =>
+            withClue(dt) {
+              assert(decodeOrFallback(variant, dt, "$[0]")(_ => ()).isEmpty)
             }
           }
         }
@@ -1081,6 +1155,36 @@ class GpuVariantGetSuite extends AnyFunSuite {
             }
           }
         }
+      }
+    }
+  }
+
+  test("null checks on a Variant column match its row validity") {
+    def check(variant: ColumnView, nulls: Seq[Boolean]): Unit = {
+      val column = new GpuColumnVector(VariantType, variant.copyToColumnVector())
+      withResource(new ColumnarBatch(Array(column), nulls.length)) { batch =>
+        // Without nulls, the column has no validity buffer.
+        assert((column.getBase.getValid != null) == nulls.contains(true))
+        val input = GpuBoundReference(0, VariantType, nullable = true)(ExprId(0), "v")
+        Seq(GpuIsNull(input) -> nulls,
+            GpuIsNotNull(input) -> nulls.map(!_)).foreach { case (expression, expected) =>
+          withClue(expression) {
+            withResource(expression.columnarEval(batch)) { result =>
+              assert(result.dataType == BooleanType && !result.hasNull)
+              withResource(result.getBase.copyToHost()) { host =>
+                assert((0 until host.getRowCount.toInt).map(host.getBoolean(_)) == expected)
+              }
+            }
+          }
+        }
+      }
+    }
+    withVariant(Seq.empty)(check(_, Seq.empty))
+    // The second row is an encoded Variant null, which is not a SQL null.
+    withVariant(Seq(encodedValue, Array[Byte](0))) { variant =>
+      check(variant, Seq(false, false))
+      Seq(Set(0) -> Seq(true, false), Set(0, 1) -> Seq(true, true)).foreach {
+        case (nullRows, expected) => withParentNulls(variant, nullRows)(check(_, expected))
       }
     }
   }

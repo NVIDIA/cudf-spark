@@ -859,7 +859,7 @@ case class GpuOrcPartitionReaderFactory(
         maxReadBatchSizeBytes, targetBatchSizeBytes,
         useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate,
         metrics, filterHandler.isCaseSensitive)
-      ColumnarPartitionReaderWithPartitionValues.newReader(partFile, reader, partitionSchema,
+      ColumnarPartitionReaderWithConstantValues.newReader(partFile, reader, partitionSchema,
         maxGpuColumnSizeBytes)
     }
   }
@@ -2477,6 +2477,9 @@ class MultiFileCloudOrcPartitionReader(
     if (queryUsesInputFile) {
       logDebug("Can't use combine mode because query uses 'input_file_xxx' function(s)")
       false
+    } else if (ignoreCorruptFiles) {
+      logDebug("Can't use combine mode because corrupt files are ignored")
+      false
     } else {
       val canUse = combineConf.combineThresholdSize > 0
       if (!canUse) {
@@ -2522,10 +2525,10 @@ class MultiFileCloudOrcPartitionReader(
         meta.allPartValues match {
           case Some(partRowsAndValues) =>
             val (rowsPerPart, partValues) = partRowsAndValues.unzip
-            BatchWithPartitionDataUtils.addPartitionValuesToBatch(batch, rowsPerPart,
+            BatchWithConstantDataUtils.addConstantValuesToBatch(batch, rowsPerPart,
               partValues, partitionSchema, maxGpuColumnSizeBytes)
           case None =>
-            BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+            BatchWithConstantDataUtils.addConstantRowToBatch(batch,
               meta.partitionedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
         }
 
@@ -2588,7 +2591,7 @@ class MultiFileCloudOrcPartitionReader(
         batchIter.flatMap { batch =>
           // we have to add partition values here for this batch, we already verified that
           // its not different for all the blocks in this batch
-          BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+          BatchWithConstantDataUtils.addConstantRowToBatch(batch,
             partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
         }
       }
