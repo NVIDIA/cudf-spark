@@ -286,15 +286,20 @@ trait AsyncRunner[T] extends Callable[AsyncResult[T]] {
    * is automatically closed and released to prevent leaks. Cancellation is recorded
    * immediately without blocking on running worker threads.
    */
+  private def cancelUnderLock(): Unit = {
+    if (!state.isInstanceOf[Closed]) {
+      setState(Cancelled)
+    }
+    cleanUpResult()
+  }
+
   def cancel(): Unit = {
     isCancelledFlag = true
     if (stateLock.isHeldByCurrentThread) {
-      setState(Cancelled)
-      cleanUpResult()
+      cancelUnderLock()
     } else if (stateLock.tryLock()) {
       try {
-        setState(Cancelled)
-        cleanUpResult()
+        cancelUnderLock()
       } finally {
         stateLock.unlock()
       }

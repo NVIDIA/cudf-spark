@@ -356,4 +356,12 @@ class ResourceBoundedExecutorSuite extends AnyFunSuite with RmmSparkRetrySuiteBa
       executor.shutdownNow()
     }
   }
+
+  test("cancel preserves Closed state") {
+    val runner = AsyncRunner.newCpuTask(() => 1L, memoryBytes = 10L)
+    runner.setState(Closed(None))
+    runner.cancel()
+    assert(runner.isCancelled)
+    assert(runner.getState == Closed(None))
+  }
 }

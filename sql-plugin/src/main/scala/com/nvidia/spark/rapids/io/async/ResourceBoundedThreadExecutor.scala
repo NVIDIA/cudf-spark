@@ -41,14 +41,6 @@ class RapidsFutureTask[T](val runner: AsyncRunner[T])
 
   runner.attachFuture(this)
 
-  override def cancel(mayInterruptIfRunning: Boolean): Boolean = {
-    val ret = super.cancel(mayInterruptIfRunning)
-    if (ret) {
-      runner.cancel()
-    }
-    ret
-  }
-
   override def done(): Unit = {
     if (isCancelled) {
       runner.cancel()
