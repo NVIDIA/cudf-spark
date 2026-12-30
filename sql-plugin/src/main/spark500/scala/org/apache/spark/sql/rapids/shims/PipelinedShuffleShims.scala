@@ -36,6 +36,7 @@ import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.{ShuffledBatchRDDPartition, TrampolineUtil}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.util.Utils
 
 trait PipelinedShuffleRddMixin extends ShuffleReducePartitionMapping {
   protected def pipelinedPartitionSpecs: Array[ShufflePartitionSpec]
@@ -107,19 +108,23 @@ object PipelinedShuffleShims {
    *   (#17450).
    */
   private[shims] class PipelinedBatches(context: TaskContext, input: Iterator[ColumnarBatch])
-    extends Iterator[ColumnarBatch] {
+    extends Iterator[ColumnarBatch] with AutoCloseable {
     private val taskThread = Thread.currentThread()
     private var pendingBatch: ColumnarBatch = _
     @volatile private var finished = false
     private var failure: Throwable = _
     private var producer: Thread = _
-    context.addTaskPreCompletionListener { _ =>
+    context.addTaskPreCompletionListener(_ => close())
+
+    override def close(): Unit = {
       // Stop before Spark frees the reader's current frame, even if a read ate the interrupt.
       val p = synchronized {
         finish()
-        producer
+        val started = producer
+        producer = null
+        started
       }
-      if (p != null) {
+      if (p != null && (p ne Thread.currentThread())) {
         p.interrupt()
         Uninterruptibles.joinUninterruptibly(p)
       }
@@ -154,7 +159,7 @@ object PipelinedShuffleShims {
     } catch {
       case t: Throwable =>
         finish(t)
-        if (!scala.util.control.NonFatal(t) && !t.isInstanceOf[InterruptedException]) throw t
+        if (Utils.isFatalError(t)) throw t
     } finally TrampolineUtil.unsetTaskContext()
 
     override def hasNext: Boolean = synchronized {
@@ -162,7 +167,8 @@ object PipelinedShuffleShims {
         if (context.isCompleted() || context.isInterrupted()) {
           finish()
         } else {
-          val p = new Thread(() => produce(), "pipelined shuffle reader")
+          val p = new Thread(
+            () => produce(), s"pipelined shuffle reader for task ${context.taskAttemptId()}")
           p.setDaemon(true)
           p.start()
           producer = p

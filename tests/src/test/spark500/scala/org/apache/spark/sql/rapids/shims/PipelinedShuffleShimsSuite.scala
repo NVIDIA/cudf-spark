@@ -61,7 +61,7 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
   private val streaming = classOf[StreamingShuffleManager].getName
 
   private def liveReaderThreads(): Int = Thread.getAllStackTraces.keySet().asScala.count(t =>
-    t.isAlive && t.getName == "pipelined shuffle reader")
+    t.isAlive && t.getName.startsWith("pipelined shuffle reader"))
 
   private def newHostBatch(rows: Int): (ColumnarBatch, HostMemoryBuffer) = {
     val buf = HostMemoryBuffer.allocate(64, false)
@@ -208,7 +208,10 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
   test("short-circuit, completed, and interrupted tasks before hasNext spawn zero threads") {
     var hasNextCalls = 0
     val input = new Iterator[ColumnarBatch] {
-      override def hasNext: Boolean = { hasNextCalls += 1; fail("unexpected input.hasNext") }
+      override def hasNext: Boolean = {
+        hasNextCalls += 1
+        fail("unexpected input.hasNext")
+      }
       override def next(): ColumnarBatch = fail("unexpected input.next")
     }
     val shortCircuitTc = new MockTaskContext(1L, 0)
@@ -233,19 +236,39 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
     assert(hasNextCalls == 0 && liveReaderThreads() == 0)
   }
 
-  test("task completion reclaims unconsumed pendingBatch and late in-flight HostMemoryBuffer") {
-    val tc1 = new MockTaskContext(1L, 0)
-    val secondGate = new CountDownLatch(1)
-    val (prefetchedBatch, prefetchedBuf) = newHostBatch(4)
-    val it1 = new PipelinedShuffleShims.PipelinedBatches(tc1, Iterator.tabulate(2) { i =>
-      if (i == 0) prefetchedBatch
-      else { secondGate.await(10, TimeUnit.SECONDS); new ColumnarBatch(Array.empty, 0) }
+  test("early close and task completion reclaim pendingBatch and late HostMemoryBuffer") {
+    val tc0 = new MockTaskContext(7L, 0)
+    val earlyGate = new CountDownLatch(1)
+    val earlyHost = newHostBatch(3)
+    val it0 = new PipelinedShuffleShims.PipelinedBatches(tc0, Iterator.tabulate(2) { i =>
+      if (i == 0) earlyHost._1 else {
+        earlyGate.await(10, TimeUnit.SECONDS)
+        new ColumnarBatch(Array.empty, 0)
+      }
     })
     try {
-      assert(prefetchedBuf.getRefCount == 1 && liveReaderThreads() == 0)
-      assert(it1.hasNext && prefetchedBuf.getRefCount == 1 && liveReaderThreads() == 1)
+      assert(it0.hasNext)
+      assert(Thread.getAllStackTraces.keySet().asScala.exists(
+        _.getName == "pipelined shuffle reader for task 7"))
+      it0.close()
+      assert(!tc0.isCompleted() && earlyHost._2.getRefCount == 0 && !it0.hasNext)
+      assertResult(0)(liveReaderThreads())
+    } finally tc0.markTaskComplete()
+
+    val tc1 = new MockTaskContext(1L, 0)
+    val secondGate = new CountDownLatch(1)
+    val prefetched = newHostBatch(4)
+    val it1 = new PipelinedShuffleShims.PipelinedBatches(tc1, Iterator.tabulate(2) { i =>
+      if (i == 0) prefetched._1 else {
+        secondGate.await(10, TimeUnit.SECONDS)
+        new ColumnarBatch(Array.empty, 0)
+      }
+    })
+    try {
+      assert(prefetched._2.getRefCount == 1 && liveReaderThreads() == 0)
+      assert(it1.hasNext && prefetched._2.getRefCount == 1 && liveReaderThreads() == 1)
     } finally tc1.markTaskComplete()
-    assert(prefetchedBuf.getRefCount == 0 && !it1.hasNext && liveReaderThreads() == 0)
+    assert(prefetched._2.getRefCount == 0 && !it1.hasNext && liveReaderThreads() == 0)
 
     val tc2 = new MockTaskContext(2L, 0)
     val inNext = new CountDownLatch(1)
@@ -254,7 +277,10 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
     @volatile var producerThread: Thread = null
     @volatile var closedBy: Thread = null
     val lateBatch = new ColumnarBatch(Array(new SerializedTableColumn(null, inFlightBuf)), 2) {
-      override def close(): Unit = { closedBy = Thread.currentThread(); super.close() }
+      override def close(): Unit = {
+        closedBy = Thread.currentThread()
+        super.close()
+      }
     }
     val it2 = new PipelinedShuffleShims.PipelinedBatches(tc2, Iterator.single(()).map { _ =>
       producerThread = Thread.currentThread()
