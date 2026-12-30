@@ -16,17 +16,22 @@
 
 package com.nvidia.spark.rapids
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.collection.mutable
 
-import ai.rapids.cudf.{DType, Table}
-import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression}
+import ai.rapids.cudf.{CudfEvaluationException, DType, Table}
+import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression, JitOperation,
+  JitOperator, Literal}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuAdd, GpuAnsi, GpuMultiply, GpuSubtract, GpuUnaryMinus}
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionEquals
+import org.apache.spark.sql.rapids.shims.{OriginContextShim, RapidsErrorUtils}
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DateType, DecimalType,
   DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, TimestampType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -144,6 +149,38 @@ object GpuAstJitExpression {
     } else {
       expressions.map(Seq(_))
     }
+  }
+
+  // Only the JIT compiler accepts NEG. Keep the original tree for regular GPU evaluation.
+  private case class JitNegate(child: Expression) extends GpuUnevaluableUnaryExpression {
+    override def dataType: DataType = child.dataType
+
+    override def convertToAst(numFirstTableColumns: Int): AstExpression =
+      new JitOperation(JitOperator.NEG,
+        child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
+  }
+
+  private def overflow(
+      error: CudfEvaluationException,
+      roots: Seq[GpuAstJitExpression]): Throwable = {
+    val id = error.getExpressionId
+    if (id == null) return error
+    val failed = roots.iterator.map(_.child.find {
+      case op: GpuCheckedAstJit => op.jitExpressionId == id.intValue()
+      case _ => false
+    }).collectFirst { case Some(op) => op }
+    failed.map { op =>
+      val hint = op match {
+        case _: GpuAdd => "try_add"
+        case _: GpuSubtract => "try_subtract"
+        case _: GpuMultiply => "try_multiply"
+        case _ => ""
+      }
+      val result = RapidsErrorUtils.arithmeticOverflowError(
+        s"${op.dataType.typeName} overflow", hint, OriginContextShim.queryContext(op.origin))
+      result.addSuppressed(error)
+      result
+    }.getOrElse(error)
   }
 
   private[rapids] def computeColumns(
@@ -274,6 +311,23 @@ object GpuAstJitExpression {
   }
 }
 
+private[rapids] object GpuCheckedAstJit {
+  private val nextId = new AtomicInteger()
+}
+
+trait GpuCheckedAstJit extends GpuExpression {
+  protected val failOnError: Boolean
+
+  final def checksOverflow: Boolean = failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)
+
+  // Outputs compile independently before they are combined into a multi-output program.
+  @transient private[rapids] lazy val jitExpressionId: Int =
+    GpuCheckedAstJit.nextId.getAndIncrement()
+
+  protected final def checkedAst(op: JitOperator, args: AstExpression*): AstExpression =
+    new JitOperation(op, args: _*).withExpressionId(jitExpressionId)
+}
+
 case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
     extends GpuProjectAstExpressionBase {
 
@@ -302,16 +356,47 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
     // Count group work, including retries, rather than unique Project input rows.
     evalAttempts += 1
     evalRows += rows
-    evalTime.ns { super.withComputeMetrics(rows)(body) }
+    try {
+      evalTime.ns { super.withComputeMetrics(rows)(body) }
+    } catch {
+      case e: CudfEvaluationException
+          if e.getErrorCode == CudfEvaluationException.ARITHMETIC_OVERFLOW =>
+        val roots = if (jitProgramGroup == null) Seq(this) else jitProgramGroup.expressions
+        throw GpuAstJitExpression.overflow(e, roots)
+    }
   }
 
   override def disableTieredProjectCombine: Boolean = true
+
+  override protected def astInput: GpuExpression = dataType match {
+    case FloatType | DoubleType =>
+      child.transformUp {
+        case minus: GpuUnaryMinus if minus.dataType == FloatType || minus.dataType == DoubleType =>
+          GpuAstJitExpression.JitNegate(minus.child)
+      }.asInstanceOf[GpuExpression]
+    case _ => child
+  }
 
   override protected def compileNvtxId: NvtxId = NvtxRegistry.COMPILE_AST_JIT
 
   override protected def computeNvtxId: NvtxId = NvtxRegistry.PROJECT_AST_JIT
 
-  override protected def compileAst(ast: AstExpression): CompiledExpression = ast.compileJit()
+  override protected def compileAst(ast: AstExpression): CompiledExpression = {
+    // cuDF can AND all input masks before evaluating a single output. In (x * x) + y,
+    // a null y would then hide an overflow in x * x. COALESCE(expr, NULL) requests
+    // per-operation null handling without changing the result.
+    val needsPerOpNulls = nullable && GpuAnsi.needBasicOpOverflowCheck(dataType) &&
+      child.children.exists {
+        case gpu: GpuExpression => gpu.hasSideEffects
+        case _ => false
+      }
+    if (needsPerOpNulls) {
+      val nullValue = Literal.ofNull(GpuColumnVector.getNonNestedRapidsType(dataType))
+      new JitOperation(JitOperator.COALESCE, ast, nullValue).compileJit()
+    } else {
+      ast.compileJit()
+    }
+  }
 
   protected def compileJitProgram(
       table: Table,

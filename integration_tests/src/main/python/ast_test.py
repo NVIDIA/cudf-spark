@@ -15,10 +15,11 @@
 import math
 import pytest
 
-from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture, assert_gpu_and_cpu_are_equal_collect
+from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture, assert_equal_with_signed_zero,
+                     assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_error, collect_plan_nodes)
 from data_gen import *
 from marks import approximate_float, datagen_overrides, ignore_order, disable_ansi_mode
-from spark_session import with_cpu_session, is_databricks_version, is_spark_35x, \
+from spark_session import with_cpu_session, with_gpu_session, is_databricks_version, is_spark_35x, \
     is_spark_403_through_405, is_spark_412_or_later, is_spark_420_or_later, spark_version_tuple
 import pyspark.sql.functions as f
 
@@ -519,9 +520,10 @@ def test_jit_and_legacy_ast_mixed_project_expressions(data_gen):
     '(a < 0) AND ((b + 1L) > 0)',
     '(a >= 0) OR ((b + 1L) > 0)',
     'IF(a < 0, b + 1L, 0L)',
+    'IF(a < 0, b * b, 0L)',
     'CASE WHEN a < 0 THEN b + 1L ELSE 0L END'], ids=idfn)
 def test_project_ast_keeps_skipped_side_effects(expr, backend):
-    # The ANSI addition overflows only on the first row, where the conditional skips it.
+    # The checked operation overflows only on the first row, where the conditional skips it.
     data = [(9, LONG_MAX), (-1, 1), (None, None)]
     def project(spark):
         df = spark.createDataFrame(spark.sparkContext.parallelize(data), 'a long, b long')
@@ -572,6 +574,119 @@ def test_jit_integral_widening_cast(narrow_gen, wide_gen):
                        r'AST_JIT.*AS widened_product'),
         non_exist_classes='GpuProjectAst',
         conf=_project_ast_jit_enabled_conf)
+
+
+_jit_ansi_conf = {**_project_ast_jit_enabled_conf, **ansi_enabled_conf}
+_jit_integer_widths = [('tinyint', 8), ('smallint', 16), ('int', 32), ('bigint', 64)]
+
+
+def _jit_input(spark, schema, rows):
+    # Keep boundary values out of constant folding and in the same batch as valid rows.
+    return spark.createDataFrame(spark.sparkContext.parallelize(rows, 1), schema)
+
+
+@pytest.mark.parametrize('dtype,bits', _jit_integer_widths)
+def test_jit_checked_arithmetic(dtype, bits):
+    high = (1 << (bits - 1)) - 1
+    rows = [(None, high), (high, None), (high, 0), (-high, 0), (-2, 4), (3, -5)]
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: _jit_input(spark, f'a {dtype}, b {dtype}', rows).selectExpr(
+            'a + b', 'a - b', 'a * b', '-a', 'abs(a)', 'abs(a + b)'),
+        exist_classes=r'GpuProject.*' + r'AST_JIT.*' * 6, conf=_jit_ansi_conf)
+
+
+@pytest.mark.parametrize('dtype,bits', _jit_integer_widths)
+@pytest.mark.parametrize('expr', ['a + b', 'a - b', 'a * b', '-a', 'abs(a)', '(a + b) - b'])
+def test_jit_checked_overflow(dtype, bits, expr):
+    low = -(1 << (bits - 1))
+    bad = (low, 1) if expr in ('a - b', '-a', 'abs(a)') else (-low - 1, 2)
+    rows = [(None, 1), (1, 2), bad]
+    # The first output is valid. The last case overflows only at the inner add.
+    assert_gpu_and_cpu_error(
+        lambda spark: _jit_input(spark, f'a {dtype}, b {dtype}', rows).selectExpr(
+            'b + b', expr).collect(), _jit_ansi_conf, 'ArithmeticException')
+
+
+@pytest.mark.parametrize('src,dst', [
+    ('tinyint', 'smallint'), ('tinyint', 'int'), ('tinyint', 'bigint'),
+    ('smallint', 'int'), ('smallint', 'bigint'), ('int', 'bigint')])
+def test_jit_checked_widening_cast(src, dst):
+    rows = [(127, 2), (-128, 2), (None, 1), (3, None)]
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: _jit_input(spark, f'a {src}, b {dst}', rows).selectExpr(
+            'a + b', 'b - a', f'CAST(a AS {dst}) * b', 'a', '1'),
+        exist_classes=r'GpuProject.*AST_JIT.*AST_JIT.*AST_JIT', conf=_jit_ansi_conf)
+
+
+def test_jit_checked_null_sibling():
+    # Spark evaluates the left product even when the right operand is null.
+    rows = [(48000, None), (2, 3)]
+    assert_gpu_and_cpu_error(
+        lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr('a * a + b').collect(),
+        _jit_ansi_conf, 'integer overflow')
+
+
+@pytest.mark.skipif(spark_version_tuple() < (3, 5, 0), reason='Requires try_add error hint')
+def test_jit_checked_first_row_across_outputs():
+    rows = [(3, 2147483647), (48000, 4)]
+    assert_gpu_and_cpu_error(
+        lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr('a * a', 'b + 1').collect(),
+        _jit_ansi_conf, 'try_add')
+
+
+@pytest.mark.parametrize('expr,b,settings,error', [
+    ('a DIV b', 0, {}, 'Division by zero'),
+    ('cast(b as decimal(2, 0))', 1000, {}, 'cannot be represented as Decimal'),
+    ('map(b, 1)', None, {'spark.sql.mapKeyDedupPolicy': 'LAST_WIN'}, 'Cannot use null as map key')])
+def test_jit_checked_earlier_regular_error(expr, b, settings, error):
+    rows = [(48000, b), (2, 1)]
+    assert_gpu_and_cpu_error(
+        lambda spark: _jit_input(spark, 'a int, b int', rows).selectExpr(
+            'a + b', expr, 'a * a').collect(),
+        {**_jit_ansi_conf, **settings}, error)
+
+
+@pytest.mark.parametrize('exprs,settings', [
+    (['a DIV b', 'a * a'], {}),
+    (['a * a', 'cast(s as int)'], {}),
+    (['a * a', 'cast(b as bigint)'], {}),
+    (['a * a', 'b + 1'], {'spark.cudf.sql.projectAstJitMultiOutputEnabled': 'false'}),
+    (['a * a', 'b + 1', '(b + 1) - a'], {'spark.sql.subexpressionElimination.enabled': 'true'}),
+    (['b + a * a'], {})])
+def test_jit_checked_regular_fallback(exprs, settings):
+    # Use valid inputs to inspect the plan even when regular GPU error order differs from CPU.
+    rows = [(2, 1, '5'), (4, None, '3')]
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        lambda spark: _jit_input(spark, 'a int, b int, s string', rows).selectExpr(*exprs),
+        exist_classes='GpuProject', non_exist_classes='AST_JIT',
+        conf={**_jit_ansi_conf, **settings})
+
+
+@pytest.mark.parametrize('dtype,exp', [('float', 13), ('double', 27)])
+@pytest.mark.parametrize('ansi', ['true', 'false'])
+def test_jit_float_rounding_and_signed_zero(dtype, exp, ansi):
+    # (1 + d) * (1 - d) must round to 1 before adding -1, even inside a fused kernel.
+    d = 2.0 ** -exp
+    rows = [(1.0 + d, 1.0 - d, -1.0), (1.0 + d, 1.0 - d, 1.0),
+            (0.0, -1.0, -0.0), (-0.0, 1.0, 0.0), (None, 2.0, 1.0),
+            (float('inf'), 0.0, -1.0), (float('nan'), 1.0, 2.0)]
+
+    def collect(spark):
+        df = _jit_input(spark, f'a {dtype}, b {dtype}, c {dtype}', rows).selectExpr(
+            'a * b + c', 'a * b - c', 'a + b', 'a - b', '-a', 'abs(a)', '(-a) * b')
+        return df.collect(), df._jdf.queryExecution().executedPlan()
+
+    conf = {'spark.sql.ansi.enabled': ansi}
+    expected, _ = with_cpu_session(collect, conf)
+    for backend in ({}, _project_ast_enabled_conf, _project_ast_jit_enabled_conf):
+        results, plan = with_gpu_session(collect, {**conf, **backend})
+        assert_equal_with_signed_zero(expected, results)
+        projects = [n.projectList().toString() for n in collect_plan_nodes(plan, include_wrapped=True)
+                    if n.getClass().getSimpleName() == 'GpuProjectExec']
+        if backend == _project_ast_jit_enabled_conf:
+            assert any(p.count('AST_JIT') == 7 for p in projects), plan
+        elif backend == _project_ast_enabled_conf:
+            assert any('AST(' in p for p in projects), plan
 
 
 # Each descriptor contains a list of data generators and a corresponding boolean

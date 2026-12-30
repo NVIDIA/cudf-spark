@@ -16,12 +16,16 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.{ColumnVector, DType, Table}
-import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression}
+import ai.rapids.cudf.{BinaryOp, ColumnVector, CudfEvaluationException, CudfException, DType,
+  Table}
+import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, BinaryOperation, CompiledExpression,
+  JitOperation}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.ProjectAstTestUtils.collectExpressions
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.jni.GpuRetryOOM
+import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{doThrow, mock, times, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -47,7 +51,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
   private def mockCompiledChild(
       compiled: CompiledExpression,
       jit: Boolean = false): GpuExpression = {
-    val child = mock(classOf[GpuExpression])
+    val child = mock(classOf[GpuBoundReference])
     val ast = mock(classOf[AstExpression])
     when(child.convertToAst(Int.MaxValue)).thenReturn(ast)
     if (jit) {
@@ -438,7 +442,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
       GpuAstJitExpression.explainFinalSelections(tiered.exprTiers, all = false))
   }
 
-  test("project JIT takes precedence while standalone float subtraction stays regular") {
+  test("project JIT takes precedence for both integral and floating-point subtraction") {
     val left = reference(0, IntegerType)
     val right = reference(1, IntegerType)
     val floatLeft = reference(2, FloatType)
@@ -453,7 +457,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     val outputs = tiered.exprTiers.last
 
     assert(GpuAstJitExpression.extractTopLevel(outputs.head).isDefined)
-    assert(GpuProjectAstExpressionBase.extractTopLevel(outputs(1)).isEmpty)
+    assert(GpuAstJitExpression.extractTopLevel(outputs(1)).isDefined)
     assertResult(1)(collectExpressions[GpuSubtract](Seq(outputs(1))).size)
   }
 
@@ -507,28 +511,36 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     GpuUnaryMinus(left, ansi),
     GpuAbs(left, ansi))
 
-  // Each operator checks the mode and type on its own, so cover every operator in both modes.
-  for ((dataType, ansi) <- Seq(
-      (ByteType, true), (LongType, true), (FloatType, false), (DoubleType, false))) {
-    test(s"project AST JIT excludes $dataType arithmetic with ansi=$ansi") {
+  for {
+    dataType <- Seq(ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType)
+    ansi <- Seq(false, true)
+  } {
+    test(s"project AST JIT supports $dataType arithmetic with ansi=$ansi") {
       val expressions = jitArithmetic(reference(0, dataType), reference(1, dataType), ansi)
       val wrapped = wrapOutputs(expressions.zipWithIndex.map { case (e, i) => alias(e, s"o$i") })
 
       wrapped.zip(expressions).foreach { case (output, expression) =>
-        assert(output.find(_.isInstanceOf[GpuAstJitExpression]).isEmpty, expression)
+        assert(GpuAstJitExpression.extractTopLevel(output).exists(_.child == expression), output)
+        if (ansi && dataType != FloatType && dataType != DoubleType) {
+          assert(expression.hasSideEffects)
+          assert(!expression.selfConvertsToAst)
+        }
       }
     }
   }
 
-  for (dataType <- Seq(ByteType, ShortType, IntegerType, LongType)) {
-    test(s"project AST JIT supports non-ANSI $dataType arithmetic") {
-      val expressions =
-        jitArithmetic(reference(0, dataType), reference(1, dataType), ansi = false)
-      val wrapped = wrapOutputs(expressions.zipWithIndex.map { case (e, i) => alias(e, s"o$i") })
-
-      wrapped.zip(expressions).foreach { case (output, expression) =>
-        assert(GpuAstJitExpression.extractTopLevel(output).exists(_.child == expression), output)
+  test("only JIT uses a unary operation for nested floating-point negation") {
+    for (dt <- Seq(FloatType, DoubleType)) {
+      val nested = GpuUnaryPositive(GpuUnaryMinus(boundRef(0, dt), failOnError = true))
+      val jit = new GpuAstJitExpression(nested) {
+        override protected def compileAst(ast: AstExpression): CompiledExpression = {
+          assert(ast.isInstanceOf[JitOperation])
+          super.compileAst(ast)
+        }
       }
+      withResource(jit)(_.getCompiledExpression)
+      assert(nested.convertToAst(Int.MaxValue).isInstanceOf[BinaryOperation])
+      assert(nested.convertToAst(0).isInstanceOf[BinaryOperation])
     }
   }
 
@@ -621,7 +633,7 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
   }
 
   test("project AST JIT compiles its expression once per task") {
-    val child = mock(classOf[GpuExpression])
+    val child = mock(classOf[GpuBoundReference])
     val ast = mock(classOf[AstExpression])
     val compiled = mock(classOf[CompiledExpression])
     when(child.convertToAst(Int.MaxValue)).thenReturn(ast)
@@ -891,6 +903,119 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
       }
     }
 
+  test("checked JIT ignores null payloads even when their arithmetic would overflow") {
+    def masked: ColumnVector = withResource(ColumnVector.fromInts(Int.MinValue, 3)) { values =>
+      withResource(ColumnVector.fromBoxedInts(null, 1)) { valid =>
+        values.mergeAndSetValidity(BinaryOp.BITWISE_AND, valid)
+      }
+    }
+    withResource(gpuTable(masked, ColumnVector.fromInts(-1, 2))) { input =>
+      val ops = jitArithmetic(boundRef(0, IntegerType), boundRef(1, IntegerType), ansi = true)
+      assertResult(Seq(5L, 1L, 6L, -3L, 3L).map(v => longs(null, v)))(jitOnly(ops, input))
+    }
+  }
+
+  test("a null sibling cannot mask an earlier checked overflow in a single JIT output") {
+    val x = boundRef(0, IntegerType)
+    val y = boundRef(1, IntegerType)
+    val product = GpuMultiply(x, x, failOnError = true)()
+    val sum = GpuAdd(product, y, failOnError = true)()
+    def evaluate(first: Int): Seq[Seq[java.lang.Long]] =
+      withResource(gpuTable(ColumnVector.fromInts(first, 2),
+          ColumnVector.fromBoxedInts(null, 1))) { input =>
+        jitOnly(Seq(sum), input)
+      }
+    assertResult(Seq(longs(null, 5L)))(evaluate(3))
+    val error = intercept[CudfEvaluationException] { evaluate(48000) }
+    assertResult(CudfEvaluationException.ARITHMETIC_OVERFLOW)(error.getErrorCode)
+  }
+
+  test("checked JIT requires one program and only references or literals alongside it") {
+    val x = reference(0, IntegerType)
+    val y = reference(1, IntegerType)
+    val sum = GpuAdd(x, y, failOnError = true)()
+    val product = GpuMultiply(x, x, failOnError = true)()
+    val outputs = Seq(alias(sum, "sum"), alias(product, "product"))
+    for (tiered <- Seq(true, false)) {
+      def count(conf: SQLConf, exprs: Seq[Expression] = outputs): Int =
+        bindProject(exprs, Seq(x, y), conf).exprTiers.flatten
+          .count(GpuAstJitExpression.extractTopLevel(_).isDefined)
+      val conf = projectConf(tiered = tiered)
+      assertResult(2)(count(conf))
+      assertResult(2)(count(conf, outputs ++ Seq(x, alias(GpuLiteral(7), "literal"))))
+      assertResult(0)(count(conf, outputs :+ alias(GpuBitwiseAnd(x, y), "regular")))
+      val shared = alias(GpuAbs(sum, failOnError = true), "shared")
+      assertResult(3)(count(conf, outputs :+ shared))
+      assertResult(0)(count(conf, outputs.reverse :+ shared))
+      conf.setConfString("spark.sql.subexpressionElimination.enabled", "false")
+      assertResult(3)(count(conf, outputs.reverse :+ shared))
+      assertResult(0)(count(projectConf(tiered = tiered, maxGroupOutputs = 1)))
+      conf.setConfString(RapidsConf.ENABLE_PROJECT_AST_JIT_MULTI_OUTPUT.key, "false")
+      assertResult(0)(count(conf))
+      assertResult(1)(count(conf, Seq(alias(sum, "sum"), x)))
+      assertResult(1)(count(conf, Seq(alias(GpuAdd(product, y, true)(), "left"))))
+      assertResult(0)(count(conf, Seq(alias(GpuAdd(y, product, true)(), "right"))))
+    }
+  }
+
+  test("checked intermediate overflow identifies the failing add") {
+    val left = boundRef(0, IntegerType)
+    val right = boundRef(1, IntegerType)
+    val add = GpuAdd(left, right, failOnError = true)()
+    val result = GpuSubtract(add, right, failOnError = true)()
+    val good = GpuSubtract(left, right, failOnError = true)()
+    withResource(gpuTable(ColumnVector.fromInts(3, Int.MaxValue),
+        ColumnVector.fromInts(2, 1))) { input =>
+      withResource(GpuColumnVector.from(input, Array[DataType](IntegerType, IntegerType))) { cb =>
+        withResource(Seq(GpuAstJitExpression(good), GpuAstJitExpression(result))) { roots =>
+          val sparkError = intercept[ArithmeticException] {
+            withResource(GpuProjectExec.project(cb, roots))(_ => ())
+          }
+          val overflow = sparkError.getSuppressed.collectFirst {
+            case e: CudfEvaluationException => e
+          }.get
+          assertResult(add.jitExpressionId)(overflow.getExpressionId)
+          assertResult(CudfEvaluationException.ARITHMETIC_OVERFLOW)(overflow.getErrorCode)
+          assertResult("ADD_OVERFLOW")(overflow.getOperatorName)
+          assertResult(1)(overflow.getRowIndex)
+          assertResult(2)(input.getColumn(0).getRefCount)
+        }
+      }
+    }
+  }
+
+  test("checked JIT propagates failures other than arithmetic overflow") {
+    val program = mock(classOf[AstJitProgram])
+    val sum = GpuAdd(boundRef(0, IntegerType), boundRef(1, IntegerType), failOnError = true)()
+    withResource(gpuTable(ColumnVector.fromInts(2), ColumnVector.fromInts(3))) { input =>
+      def run(): Unit = {
+        withResource(new GpuAstJitExpression(sum) {
+          override protected def compileJitProgram(
+              table: Table,
+              expressions: Array[CompiledExpression]): AstJitProgram = program
+        }) { expr =>
+          withResource(GpuAstJitExpression.computeColumns(Seq(expr), input))(_ => ())
+        }
+      }
+      doThrow(classOf[CudfException]).when(program).computeTable(any(classOf[Table]))
+      intercept[CudfException] { run() }
+      doThrow(new ArithmeticException("unexpected")).when(program)
+        .computeTable(any(classOf[Table]))
+      assertResult("unexpected")(intercept[ArithmeticException] { run() }.getMessage)
+      val division = mock(classOf[CudfEvaluationException])
+      when(division.getErrorCode).thenReturn(CudfEvaluationException.DIVISION_BY_ZERO)
+      doThrow(division).when(program).computeTable(any(classOf[Table]))
+      assert(intercept[CudfEvaluationException] { run() } eq division)
+      val unknown = mock(classOf[CudfEvaluationException])
+      when(unknown.getErrorCode).thenReturn(CudfEvaluationException.ARITHMETIC_OVERFLOW)
+      when(unknown.getExpressionId).thenReturn(Int.box(sum.jitExpressionId + 1))
+      doThrow(unknown).when(program).computeTable(any(classOf[Table]))
+      assert(intercept[CudfEvaluationException] { run() } eq unknown)
+      doThrow(new GpuRetryOOM("retry")).when(program).computeTable(any(classOf[Table]))
+      intercept[GpuRetryOOM] { run() }
+    }
+  }
+
   test("non-ANSI AST JIT wraps like the regular GPU path") {
     val values = Seq(Long.MinValue, -1L, 0L, Long.MaxValue)
     withResource(gpuTable(
@@ -1019,9 +1144,6 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     val left = reference(0, IntegerType)
     val right = reference(1, IntegerType)
     val third = reference(2, IntegerType)
-    val floatLeft = reference(0, FloatType)
-    val floatRight = reference(1, FloatType)
-    val floatThird = reference(2, FloatType)
 
     def explain(
         tiered: GpuTieredProject,
@@ -1047,12 +1169,11 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     assertResult("")(explain(emptyProject, "NOT_ON_GPU"))
     assertResult("  SUMMARY ast_jit=0 legacy_ast=0 regular=0\n")(explain(emptyProject, "ALL"))
 
-    // Non-JIT float legacy AST isolates legacyAst > 0 without producing unselected-JIT details.
+    // Bitwise AND has a legacy AST but is not a JIT candidate.
     val legacyExpr = GpuProjectAstExpression.wrap(
-      alias(GpuSubtract(GpuAdd(floatLeft, floatRight, failOnError = false)(), floatThird,
-        failOnError = false)(), "legacy"))
+      alias(GpuBitwiseAnd(left, right), "legacy"))
     val legacyOnly = bindProject(
-      Seq(legacyExpr), Seq(floatLeft, floatRight, floatThird), projectConf(legacy = true))
+      Seq(legacyExpr), Seq(left, right), projectConf(legacy = true))
     assertResult(GpuAstJitExpression.BackendCounts(jit = 0, legacyAst = 1, regular = 0))(
       GpuAstJitExpression.countFinalBackends(legacyOnly.exprTiers))
     assertResult("  SUMMARY ast_jit=0 legacy_ast=1 regular=0\n")(

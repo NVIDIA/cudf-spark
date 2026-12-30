@@ -37,6 +37,7 @@ trait GpuProjectAstExpressionBase
 
   protected def compileNvtxId: NvtxId
   protected def computeNvtxId: NvtxId
+  protected def astInput: GpuExpression = child
   protected def compileAst(ast: AstExpression): CompiledExpression = ast.compile()
 
   @transient private[this] var compiledExpression: CompiledExpression = _
@@ -87,7 +88,7 @@ trait GpuProjectAstExpressionBase
     if (compiledExpression == null) {
       val compiled = withCompileMetrics {
         // Force every bound reference to the left table; Project AST has one input table.
-        compileAst(child.convertToAst(Int.MaxValue))
+        compileAst(astInput.convertToAst(Int.MaxValue))
       }
       closeOnExcept(compiled) { _ =>
         var completed = false
