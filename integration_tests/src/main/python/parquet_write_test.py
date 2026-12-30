@@ -1080,11 +1080,24 @@ def test_parquet_append_with_downcast(spark_tmp_table_factory, spark_tmp_path):
         data_path)
 
 
+_EMPTY_STRUCT_WRITE_EXPRS = [
+    ("top_level", "if(id > 0, struct(), null)"),
+    ("nested_struct", "named_struct('a', id, 'e', if(id > 0, struct(), null))"),
+    ("array_of_empty_struct", "if(id > 0, array(struct(), struct()), array())"),
+    ("array_of_nested_struct",
+     "if(id > 0, array(named_struct('a', id, 'e', struct())), array())"),
+    ("nested_array",
+     "if(id > 0, array(array(named_struct('a', id, 'e', struct()))), array())"),
+    ("map_value", "map(id, if(id > 0, struct(), null))"),
+    ("map_key", "if(id > 0, map(struct(), id), map())"),
+]
+
+
 @allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
 def test_parquet_write_empty_struct_falls_back(spark_tmp_path):
     # Spark DataSource.validateSchema rejects top-level/nested empty structs at analysis time
     # (covered with allowEmptySchemaWrite=true below), whereas array/map shapes reach the writer.
-    for name, expr in EMPTY_STRUCT_WRITE_EXPRS:
+    for name, expr in _EMPTY_STRUCT_WRITE_EXPRS:
         if name in ("top_level", "nested_struct"):
             continue
         def write(spark, path, e=expr):
@@ -1098,7 +1111,7 @@ def test_parquet_write_empty_struct_falls_back(spark_tmp_path):
 
 @allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
 def test_parquet_sql_write_empty_struct_falls_back(spark_tmp_table_factory):
-    for _, expr in EMPTY_STRUCT_WRITE_EXPRS:
+    for _, expr in _EMPTY_STRUCT_WRITE_EXPRS:
         base_ctas = spark_tmp_table_factory.get()
         assert_gpu_fallback_write_error(
             lambda spark, tbl, e=expr: spark.sql(
@@ -1126,7 +1139,7 @@ def test_parquet_sql_write_empty_struct_falls_back(spark_tmp_table_factory):
 @allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
 def test_parquet_write_empty_struct_and_zero_col_legacy_conf_falls_back(spark_tmp_path):
     legacy_conf = {"spark.sql.legacy.allowEmptySchemaWrite": "true"}
-    for name, expr in EMPTY_STRUCT_WRITE_EXPRS:
+    for name, expr in _EMPTY_STRUCT_WRITE_EXPRS:
         if name not in ("top_level", "nested_struct"):
             continue
         assert_gpu_fallback_write_error(

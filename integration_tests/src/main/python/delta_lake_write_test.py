@@ -97,7 +97,7 @@ _DELTA_EMPTY_STRUCT_EXPRS = [
     ("map_value", "map(id, if(id > 0, struct(), null))"),
 ]
 
-_DELTA_EMPTY_STRUCT_ANALYSIS_ERROR = "DELTA_CANNOT_WRITE_EMPTY_SCHEMA"
+_DELTA_EMPTY_SCHEMA_ERROR = "DELTA_CANNOT_WRITE_EMPTY_SCHEMA"
 _PARQUET_EMPTY_GROUP_ERROR = "Cannot write a schema with an empty group"
 
 
@@ -109,39 +109,45 @@ def _assert_delta_empty_struct_write_error(write_func, base_target, fallback_cla
                 lambda spark: setup_func(spark, base_target + "_cpu"), conf=_delta_confs)
         except Exception as ex:
             cpu_err = make_exception_info(ex).exconly()
-            check_exception(cpu_err, _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR)
+            check_exception(cpu_err, _DELTA_EMPTY_SCHEMA_ERROR)
             collect_data_or_exception(
                 lambda: with_gpu_session(
                     lambda spark: setup_func(spark, gpu_target), conf=_delta_confs),
-                _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR,
+                _DELTA_EMPTY_SCHEMA_ERROR,
                 expect_exception=True)
             return
 
-    cpu_err = None
-    try:
-        with_cpu_session(lambda spark: write_func(spark, base_target + "_cpu"), conf=_delta_confs)
-    except Exception as ex:
-        cpu_err = make_exception_info(ex).exconly()
-    assert cpu_err is not None, "Expected empty-struct Delta write to fail on CPU"
+    def cpu_write_error(spark):
+        callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+        callback.startCapture()
+        try:
+            with pytest.raises(Exception) as cpu_error:
+                write_func(spark, base_target + "_cpu")
+            return cpu_error.exconly(), len(callback.getResultsWithTimeout(10000)) > 0
+        finally:
+            callback.endCapture()
 
+    cpu_err, cpu_had_plan = with_cpu_session(cpu_write_error, conf=_delta_confs)
     if setup_func is not None:
         with_cpu_session(lambda spark: setup_func(spark, gpu_target), conf=_delta_confs)
 
-    if _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR in cpu_err:
-        collect_data_or_exception(
-            lambda: with_gpu_session(
-                lambda spark: write_func(spark, gpu_target), conf=_delta_confs),
-            _DELTA_EMPTY_STRUCT_ANALYSIS_ERROR,
-            expect_exception=True)
-        return
+    # Delta can also wrap a Parquet writer failure in DELTA_CANNOT_WRITE_EMPTY_SCHEMA.
+    # Only skip the fallback assertion if the CPU failed before executing a plan.
+    if _DELTA_EMPTY_SCHEMA_ERROR in cpu_err:
+        error_message = _DELTA_EMPTY_SCHEMA_ERROR
+        if not cpu_had_plan:
+            collect_data_or_exception(
+                lambda: with_gpu_session(
+                    lambda spark: write_func(spark, gpu_target), conf=_delta_confs),
+                error_message,
+                expect_exception=True)
+            return
+    else:
+        error_message = _PARQUET_EMPTY_GROUP_ERROR
+        check_exception(cpu_err, error_message)
 
-    check_exception(cpu_err, _PARQUET_EMPTY_GROUP_ERROR)
     assert_gpu_write_error_with_capture(
-        write_func,
-        gpu_target,
-        fallback_classes,
-        _PARQUET_EMPTY_GROUP_ERROR,
-        conf=_delta_confs)
+        write_func, gpu_target, fallback_classes, error_message, conf=_delta_confs)
 
 
 @delta_lake
@@ -178,6 +184,45 @@ def test_delta_sql_write_empty_struct(spark_tmp_table_factory):
             spark_tmp_table_factory.get(),
             ["AppendDataExecV1", "AppendDataExec"],
             setup_func=setup_insert)
+
+
+@delta_lake
+@allow_non_gpu(*delta_meta_allow, "ExecutedCommandExec", "DataWritingCommandExec", "WriteFilesExec")
+@pytest.mark.skipif(not is_oss_delta_lake_33_to_43(), reason="Requires OSS Delta dynamic overwrite")
+def test_delta_dynamic_overwrite_empty_struct_schema_evolution(spark_tmp_path):
+    base = spark_tmp_path + "/dynamic_overwrite"
+
+    def setup(spark, path):
+        (spark.range(4).selectExpr("id", "id % 2 AS p").write.format("delta")
+         .option("delta.enableDeletionVectors", "false").partitionBy("p").save(path))
+
+    def overwrite(spark, path, expr="if(id > 4, array(struct(), struct()), array())"):
+        (spark.range(4, 8).selectExpr("id", "id % 2 AS p", f"{expr} AS extra")
+         .writeTo(f"delta.`{path}`").option("mergeSchema", "true").overwritePartitions())
+
+    _assert_delta_empty_struct_write_error(overwrite, base, ["ExecutedCommandExec"], setup)
+
+    def check_unchanged(spark):
+        for path in [base + "_cpu", base + "_gpu"]:
+            assert spark.sql(f"DESCRIBE HISTORY delta.`{path}`").select("version").collect() == [(0,)]
+            rows = read_delta_path(spark, path).orderBy("id").collect()
+            assert rows == [(i, i % 2) for i in range(4)]
+
+    with_cpu_session(check_unchanged, conf=_delta_confs)
+
+    # A supported new column must still use the GPU dynamic overwrite command.
+    valid = "array(named_struct('value', id))"
+    with_cpu_session(lambda spark: overwrite(spark, base + "_cpu", valid), conf=_delta_confs)
+    assert_rapids_delta_write(
+        lambda spark: overwrite(spark, base + "_gpu", valid), conf=_delta_confs,
+        expected_command="GpuDeltaDynamicPartitionOverwriteCommand")
+
+    def check_evolved(spark):
+        for path in [base + "_cpu", base + "_gpu"]:
+            rows = read_delta_path(spark, path).orderBy("id").collect()
+            assert rows == [(i, i % 2, [(i,)]) for i in range(4, 8)]
+
+    with_cpu_session(check_evolved, conf=_delta_confs)
 
 
 def _physical_parquet_schema(spark, table):

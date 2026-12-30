@@ -999,18 +999,6 @@ def with_cpu_sql(df_fun, table_name, sql, conf=None, debug=False):
             return spark.sql(sql)
     assert_gpu_and_cpu_are_equal_collect(do_it_all, conf, is_cpu_first=is_cpu_first)
 
-EMPTY_STRUCT_WRITE_EXPRS = [
-    ("top_level", "if(id > 0, struct(), null)"),
-    ("nested_struct", "named_struct('a', id, 'e', if(id > 0, struct(), null))"),
-    ("array_of_empty_struct", "if(id > 0, array(struct(), struct()), array())"),
-    ("array_of_nested_struct",
-     "if(id > 0, array(named_struct('a', id, 'e', struct())), array())"),
-    ("nested_array",
-     "if(id > 0, array(array(named_struct('a', id, 'e', struct()))), array())"),
-    ("map_value", "map(id, if(id > 0, struct(), null))"),
-    ("map_key", "if(id > 0, map(struct(), id), map())"),
-]
-
 
 def assert_gpu_fallback_write_error(write_func, base_target, cpu_fallback_class_name_list,
                                     error_message, conf={}, setup_func=None):
@@ -1018,6 +1006,7 @@ def assert_gpu_fallback_write_error(write_func, base_target, cpu_fallback_class_
     Verify that both CPU and GPU writes fail with the expected error AND that the GPU write
     actually fell back to CPU for one of the expected operators.
     """
+    conf = _prep_incompat_conf(conf)
     if setup_func is not None:
         with_cpu_session(lambda spark: setup_func(spark, base_target + "_cpu"), conf=conf)
         with_cpu_session(lambda spark: setup_func(spark, base_target + "_gpu"), conf=conf)
@@ -1034,6 +1023,7 @@ def assert_gpu_fallback_write_error(write_func, base_target, cpu_fallback_class_
 def assert_gpu_write_error_with_capture(write_func, target, cpu_fallback_class_name_list,
                                         error_message, conf):
     """Check the write error and CPU fallback in a GPU session after verifying the CPU error."""
+    conf = _prep_incompat_conf(conf)
     if isinstance(cpu_fallback_class_name_list, str):
         cpu_fallback_class_name_list = [cpu_fallback_class_name_list]
 

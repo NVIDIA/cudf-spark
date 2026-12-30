@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.delta.common
 
-import com.nvidia.spark.rapids.{DataFromReplacementRule, RapidsConf, RapidsMeta, RunnableCommandMeta}
+import com.nvidia.spark.rapids.{DataFromReplacementRule, DeltaFormatType, FileFormatChecks, RapidsConf, RapidsMeta, RunnableCommandMeta, WriteFileOp}
 import com.nvidia.spark.rapids.delta.RapidsDeltaUtils
 
 import org.apache.spark.sql.GpuDeltaDynamicPartitionOverwriteCommand
@@ -50,9 +50,15 @@ class DeltaDynamicPartitionOverwriteCommandMetaBase(
       willNotWorkOnGpu("Writes with deletion vectors are not supported on GPU")
     }
 
-    RapidsDeltaUtils.tagForDeltaWrite(this, overwriteCommand.table.schema,
+    val tableSchema = overwriteCommand.table.schema
+    RapidsDeltaUtils.tagForDeltaWrite(this, tableSchema,
       Some(overwriteCommand.deltaTable.deltaLog),
       overwriteCommand.writeOptions, overwriteCommand.deltaTable.spark)
+    // Schema evolution can add columns that the existing table schema does not cover.
+    val querySchema = overwriteCommand.query.schema
+    if (querySchema != tableSchema) {
+      FileFormatChecks.tag(this, querySchema, DeltaFormatType, WriteFileOp)
+    }
   }
 
   override def convertToGpu(): RunnableCommand = {

@@ -105,7 +105,7 @@ class ParquetWriterSuite extends SparkQueryCompareTestSuite {
     }
   }
 
-  test("Parquet SQL CTAS and INSERT INTO with empty struct fall back and match CPU error") {
+  test("Parquet SQL CTAS and INSERT INTO with empty struct fall back") {
     val execsAllowed = Seq("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
     val conf = new SparkConf()
       .set(RapidsConf.TEST_ALLOWED_NONGPU.key, execsAllowed.mkString(","))
