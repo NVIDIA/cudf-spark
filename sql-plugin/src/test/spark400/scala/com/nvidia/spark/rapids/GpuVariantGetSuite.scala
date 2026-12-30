@@ -30,12 +30,13 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, Literal}
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, ExprId, Literal}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DateType,
   DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType,
   TimestampNTZType, TimestampType, VariantType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 
 class GpuVariantGetSuite extends AnyFunSuite {
@@ -1154,6 +1155,36 @@ class GpuVariantGetSuite extends AnyFunSuite {
             }
           }
         }
+      }
+    }
+  }
+
+  test("null checks on a Variant column match its row validity") {
+    def check(variant: ColumnView, nulls: Seq[Boolean]): Unit = {
+      val column = new GpuColumnVector(VariantType, variant.copyToColumnVector())
+      withResource(new ColumnarBatch(Array(column), nulls.length)) { batch =>
+        // Without nulls, the column has no validity buffer.
+        assert((column.getBase.getValid != null) == nulls.contains(true))
+        val input = GpuBoundReference(0, VariantType, nullable = true)(ExprId(0), "v")
+        Seq(GpuIsNull(input) -> nulls,
+            GpuIsNotNull(input) -> nulls.map(!_)).foreach { case (expression, expected) =>
+          withClue(expression) {
+            withResource(expression.columnarEval(batch)) { result =>
+              assert(result.dataType == BooleanType && !result.hasNull)
+              withResource(result.getBase.copyToHost()) { host =>
+                assert((0 until host.getRowCount.toInt).map(host.getBoolean(_)) == expected)
+              }
+            }
+          }
+        }
+      }
+    }
+    withVariant(Seq.empty)(check(_, Seq.empty))
+    // The second row is an encoded Variant null, which is not a SQL null.
+    withVariant(Seq(encodedValue, Array[Byte](0))) { variant =>
+      check(variant, Seq(false, false))
+      Seq(Set(0) -> Seq(true, false), Set(0, 1) -> Seq(true, true)).foreach {
+        case (nullRows, expected) => withParentNulls(variant, nullRows)(check(_, expected))
       }
     }
   }
