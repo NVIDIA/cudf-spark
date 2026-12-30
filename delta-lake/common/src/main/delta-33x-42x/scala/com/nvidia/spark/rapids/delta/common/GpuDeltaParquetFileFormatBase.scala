@@ -158,7 +158,7 @@ class GpuDeltaParquetFileFormatBase(
 
   override def hashCode(): Int = getClass.getCanonicalName.hashCode()
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -175,7 +175,7 @@ class GpuDeltaParquetFileFormatBase(
     val useMetadataRowIndexConf = DeltaSQLConf.DELETION_VECTORS_USE_METADATA_ROW_INDEX
     val useMetadataRowIndex = sparkSession.sessionState.conf.getConf(useMetadataRowIndexConf)
 
-    val dataReader = super.buildReaderWithPartitionValuesAndMetrics(
+    val dataReader = super.buildReaderWithConstantValuesAndMetrics(
       sparkSession,
       dataSchema,
       partitionSchema,
@@ -236,7 +236,7 @@ class GpuDeltaParquetFileFormatBase(
     if (fileScan.rapidsConf.isParquetCoalesceFileReadEnabled) {
       logWarning("Coalescing is not supported when `delta.enableDeletionVectors=true`, " +
         "using the multi-threaded reader. For more details on the Parquet reader types " +
-        "please look at 'spark.rapids.sql.format.parquet.reader.type' config at " +
+        "please look at 'spark.cudf.sql.format.parquet.reader.type' config at " +
         "https://nvidia.github.io/cudf-spark/docs/additional-functionality/advanced_configs.html")
     }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.
  *
  * Licensed to the Apache Software Foundation (ASF) under one or more
  * contributor license agreements.  See the NOTICE file distributed with
@@ -55,10 +55,10 @@ trait GpuReadFileFormatWithMetrics extends FileFormat {
     throw new IllegalStateException(s"${this.getClass.getCanonicalName} should not be writing")
   }
 
-  def buildReaderWithPartitionValuesAndMetrics(
+  def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
-      partitionSchema: StructType,
+      constantSchema: StructType,
       requiredSchema: StructType,
       filters: Seq[Filter],
       options: Map[String, String],
@@ -67,6 +67,12 @@ trait GpuReadFileFormatWithMetrics extends FileFormat {
   : PartitionedFile => Iterator[InternalRow]
 
   def isPerFileReadEnabled(conf: RapidsConf): Boolean
+
+  /** Whether the reader uses the pushed filters; a reader that ignores them says so. */
+  def usesPushedFilters: Boolean = true
+
+  /** Whether the reader appends file-constant metadata after its partition columns. */
+  def readsFileConstantMetadata: Boolean = false
 
   def createMultiFileReaderFactory(
       broadcastedConf: Broadcast[SerializableConfiguration],

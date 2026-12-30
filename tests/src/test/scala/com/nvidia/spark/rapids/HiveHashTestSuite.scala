@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, NVIDIA CORPORATION.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,8 +17,10 @@
 package com.nvidia.spark.rapids
 
 import java.lang.{Byte => JByte}
+import java.util.Arrays
 
-import ai.rapids.cudf.{ColumnVector => CudfColumnVector}
+import ai.rapids.cudf.{ColumnVector => CudfColumnVector, DType, HostColumnVector}
+import ai.rapids.cudf.HostColumnVector.{BasicType, ListType, StructData}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, ExprId, HiveHash}
@@ -83,6 +85,29 @@ class HiveHashTestSuite extends SparkQueryCompareTestSuite {
       0x123456789abcdefL, -0x123456789abcdefL, 1719561256196L, -1719561256196L, null,
       1234567890, -1234567890, 999, -999, null),
     TimestampType)
+
+  // Structs with no fields (https://github.com/NVIDIA/cudf-spark/issues/17479)
+  private val emptyStructType = new HostColumnVector.StructType(true)
+
+  def genEmptyStructColumn: GpuColumnVector = GpuColumnVector.from(
+    CudfColumnVector.fromStructs(emptyStructType,
+      new StructData(), null, new StructData(), new StructData(), null),
+    StructType(Nil))
+
+  def genArrayOfEmptyStructColumn: GpuColumnVector = GpuColumnVector.from(
+    CudfColumnVector.fromLists(new ListType(true, emptyStructType),
+      Arrays.asList(new StructData()), null, Arrays.asList[StructData](),
+      Arrays.asList(new StructData(), null, new StructData()), Arrays.asList[StructData](null)),
+    ArrayType(StructType(Nil)))
+
+  // The int field is never null: the CPU side reads struct fields with ColumnarRow.get, which
+  // only checks for nulls since SPARK-53434 (Spark 4.0.2).
+  def genStructWithEmptyStructColumn: GpuColumnVector = GpuColumnVector.from(
+    CudfColumnVector.fromStructs(
+      new HostColumnVector.StructType(true, new BasicType(true, DType.INT32), emptyStructType),
+      new StructData(Int.box(1), new StructData()), null, new StructData(Int.box(0), null),
+      new StructData(Int.box(-7), null), new StructData(Int.box(5), new StructData())),
+    StructType(Seq(StructField("a", IntegerType), StructField("e", StructType(Nil)))))
 
   private def testHiveHashOnGpuAndCpuThenClose(cols: GpuColumnVector*): Unit = {
     val (numRows, cpuRefs, gpuRefs) = closeOnExcept(cols) { _ =>
@@ -155,6 +180,12 @@ class HiveHashTestSuite extends SparkQueryCompareTestSuite {
 
   test("Test hive hash strings") {
     testHiveHashOnGpuAndCpuThenClose(genStringColumn)
+  }
+
+  test("Test hive hash structs with no fields") {
+    testHiveHashOnGpuAndCpuThenClose(genEmptyStructColumn)
+    testHiveHashOnGpuAndCpuThenClose(genArrayOfEmptyStructColumn)
+    testHiveHashOnGpuAndCpuThenClose(genStructWithEmptyStructColumn)
   }
 
   test("Test hive hash mixed {bytes, ints, longs, dates}") {

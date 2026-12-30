@@ -31,7 +31,7 @@ import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.connector.write.Write
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
-import org.apache.spark.sql.execution.datasources.{FileFormat, HadoopFsRelation}
+import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExec, AppendDataExecV1, AtomicCreateTableAsSelectExec, AtomicReplaceTableAsSelectExec, OverwriteByExpressionExec, OverwriteByExpressionExecV1, OverwritePartitionsDynamicExec}
 import org.apache.spark.sql.sources.CreatableRelationProvider
@@ -43,6 +43,8 @@ import org.apache.spark.util.Utils
  * exist at runtime. Details see: https://github.com/NVIDIA/spark-rapids/issues/5648
  */
 trait ExternalSourceBase extends Logging {
+  private final val NO_GPU_CONVERSION_MSG = "No GPU conversion"
+
   val avroScanClassName = "org.apache.spark.sql.v2.avro.AvroScan"
   lazy val hasSparkAvroJar = {
     /** spark-avro is an optional package for Spark, so the RAPIDS Accelerator
@@ -224,12 +226,14 @@ trait ExternalSourceBase extends Logging {
    * Get a read file format for the input format.
    * Better to check if the format is supported first by calling 'isSupportedFormat'
    */
-  def getReadFileFormat(relation: HadoopFsRelation, rapidsConf: RapidsConf): FileFormat = {
+  def getReadFileFormat(meta: SparkPlanMeta[FileSourceScanExec]): FileFormat = {
+    val relation = meta.wrapped.relation
     val format = relation.fileFormat
     if (hasSparkAvroJar && avroProvider.isSupportedFormat(format.getClass)) {
       avroProvider.getReadFileFormat(format)
     } else if (deltaProvider.isSupportedFormat(format.getClass)) {
-      deltaProvider.getReadFileFormat(relation, rapidsConf)
+      deltaProvider.getRowTrackingReadFileFormat(meta)
+        .getOrElse(deltaProvider.getReadFileFormat(relation, meta.conf))
     } else {
       throw new IllegalArgumentException(s"${format.getClass.getCanonicalName} is not supported")
     }
@@ -287,7 +291,7 @@ trait ExternalSourceBase extends Logging {
     } else if (hasIcebergJar && icebergProvider.isSupportedCatalog(catalogClass)) {
       icebergProvider.convertToGpuPlan(cpuExec, meta)
     } else {
-      throw new IllegalStateException("No GPU conversion")
+      throw new IllegalStateException(NO_GPU_CONVERSION_MSG)
     }
   }
 
@@ -313,7 +317,7 @@ trait ExternalSourceBase extends Logging {
     } else if (hasIcebergJar && icebergProvider.isSupportedCatalog(catalogClass)) {
       icebergProvider.convertToGpuPlan(cpuExec, meta)
     } else {
-      throw new IllegalStateException("No GPU conversion")
+      throw new IllegalStateException(NO_GPU_CONVERSION_MSG)
     }
   }
 
@@ -335,7 +339,7 @@ trait ExternalSourceBase extends Logging {
     if (deltaProvider.isSupportedWrite(writeClass)) {
       deltaProvider.convertToGpu(cpuExec, meta)
     } else {
-      throw new IllegalStateException("No GPU conversion")
+      throw new IllegalStateException(NO_GPU_CONVERSION_MSG)
     }
   }
 
@@ -357,7 +361,7 @@ trait ExternalSourceBase extends Logging {
     if (deltaProvider.isSupportedWrite(writeClass)) {
       deltaProvider.convertToGpu(cpuExec, meta)
     } else {
-      throw new IllegalStateException("No GPU conversion")
+      throw new IllegalStateException(NO_GPU_CONVERSION_MSG)
     }
   }
 
@@ -399,7 +403,7 @@ trait ExternalSourceBase extends Logging {
     if (hasIcebergJar && icebergProvider.isSupportedWrite(writeClass)) {
       icebergProvider.convertToGpuPlan(cpuExec, meta)
     } else {
-      throw new IllegalStateException("No GPU conversion")
+      throw new IllegalStateException(NO_GPU_CONVERSION_MSG)
     }
   }
 

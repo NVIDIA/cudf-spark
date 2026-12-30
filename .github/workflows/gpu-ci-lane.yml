@@ -1,0 +1,40 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: GPU CI lane
+on:
+  workflow_call:
+    inputs:
+      row: {type: string, required: true}
+      base-branch: {type: string, required: true}
+      base-sha: {type: string, required: true}
+      head-sha: {type: string, required: true}
+      merge-sha: {type: string, required: true}
+      pull-number: {type: string, required: true}
+      approval-run-id: {type: string, required: true}
+      approval-run-attempt: {type: string, required: true}
+      title-policy: {type: string, required: true}
+
+permissions: {}
+
+jobs:
+  standalone:
+    name: Standalone
+    if: >-
+      github.repository == 'NVIDIA/cudf-spark' && github.event_name == 'push' && github.actor == 'copy-pr-bot[bot]' &&
+      !github.event.deleted && (fromJSON(inputs.row).kind == 'unit' || fromJSON(inputs.row).kind == 'integration')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions: {contents: read, actions: write}
+    steps:
+      - name: Run the shim group
+        uses: NVIDIA/spark-rapids-common/runner-queue-fallback@main
+        with:
+          workflow: gpu-ci-worker.yml
+          workflow-ref: ${{ github.ref_name }}
+          source-ref: ${{ github.ref }}
+          source-sha: ${{ github.sha }}
+          workload: ${{ toJSON(inputs) }}
+          runner-type: gpu-${{ fromJSON(inputs.row).arch }}
+          queue-timeout-minutes: '15'
+          execution-timeout-minutes: '240'

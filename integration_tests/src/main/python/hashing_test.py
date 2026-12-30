@@ -36,13 +36,19 @@ _atomic_gens = [
 
 _struct_of_xxhash_gens = StructGen([(f"c{i}", g) for i, g in enumerate(_atomic_gens)])
 
+# Structs with no fields inside other types. struct_gens_sample has the plain one.
+# See https://github.com/NVIDIA/cudf-spark/issues/17479
+_nested_empty_struct_gens = [
+    StructGen([('c0', int_gen), ('c1', StructGen([]))]),
+    ArrayGen(StructGen([]), max_length=5),
+    MapGen(IntegerGen(nullable=False), StructGen([]), max_length=5)]
+
 # This is also used by HyperLogLogPlusPLus(approx_count_distinct)
 xxhash_gens = (_atomic_gens + [_struct_of_xxhash_gens] + single_level_array_gens
-               + nested_array_gens_sample + [
-                   all_basic_struct_gen,
+               + nested_array_gens_sample + struct_gens_sample + [
                    struct_array_gen,
                    _struct_of_xxhash_gens
-               ] + map_gens_sample)
+               ] + map_gens_sample + _nested_empty_struct_gens)
 
 
 @ignore_order(local=True)
@@ -60,6 +66,15 @@ def test_xxhash64_multi_column():
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: gen_df(spark, gen).selectExpr("c0", f"xxhash64({col_list})"),
         {"spark.sql.legacy.allowHashOnMapType": True})
+
+
+# Spark folds a literal struct() into a constant, so build the empty struct from a column.
+@ignore_order(local=True)
+def test_xxhash64_computed_empty_struct():
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: unary_op_df(spark, int_gen)
+        .selectExpr("a", "if(a > 0, struct(), null) as s")
+        .selectExpr("xxhash64(s)", "xxhash64(array(s, s))", "xxhash64(a, named_struct('e', s))"))
 
 
 def test_xxhash64_8_depth():

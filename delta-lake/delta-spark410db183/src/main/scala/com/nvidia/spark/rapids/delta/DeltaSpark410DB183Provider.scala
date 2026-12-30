@@ -55,7 +55,7 @@ object DeltaSpark410DB183Provider extends DatabricksDeltaProvider173183Base {
       meta: OverwriteByExpressionExecV1Meta): GpuExec = {
     if (isNativeStagedDeltaTable(cpuExec.table.getClass)) {
       GpuOverwriteByExpressionExecV1(
-        cpuExec.table, cpuExec.plan, cpuExec.refreshCache, cpuExec.write)
+        cpuExec.table, cpuExec.plan, cpuExec.refreshCache, cpuExec.write, cpuExec.output)
     } else {
       super.convertToGpu(cpuExec, meta)
     }

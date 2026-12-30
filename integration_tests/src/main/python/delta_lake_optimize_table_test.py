@@ -71,8 +71,49 @@ def _with_gpu_session_no_test(func, conf):
 @allow_non_gpu('ExecutedCommandExec', *delta_meta_allow)
 @pytest.mark.skipif(is_before_spark_353(), reason="OPTIMIZE table command is supported in Spark 3.5.3+")
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), reason="Deletion vectors aren't supported")
-def test_delta_optimize_fallback_with_deletion_vectors(spark_tmp_path):
-    _assert_optimize_fallback(True, spark_tmp_path)
+@pytest.mark.parametrize("persistent_dv", [True, False], ids=idfn)
+def test_delta_optimize_fallback_with_deletion_vectors(spark_tmp_path, persistent_dv):
+    conf = copy_and_update(_optimize_conf, {
+        "spark.databricks.delta.delete.deletionVectors.persistent": str(persistent_dv).lower()
+    })
+    _assert_optimize_fallback(True, spark_tmp_path, conf=conf)
+
+
+@delta_lake
+@allow_non_gpu('ExecutedCommandExec', *delta_meta_allow)
+@pytest.mark.skipif(is_before_spark_353(), reason="OPTIMIZE table command is supported in Spark 3.5.3+")
+@pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), reason="Deletion vectors aren't supported")
+@pytest.mark.parametrize("column_mapping,persistent_dv", [
+    ("none", True),
+    ("none", False),
+    ("name", False),
+    ("id", False),
+], ids=idfn)
+def test_delta_optimize_fallback_with_deletion_vectors_and_column_mapping(
+        spark_tmp_path, column_mapping, persistent_dv):
+    setup_conf = copy_and_update(_optimize_conf, {
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.delete.enableForceBackgroundAutoCompact": "false",
+        "spark.databricks.delta.properties.defaults.columnMapping.mode": column_mapping,
+        "spark.sql.parquet.fieldId.read.enabled": "true"
+    })
+    conf = copy_and_update(_optimize_conf, {
+        "spark.databricks.delta.delete.deletionVectors.persistent": str(persistent_dv).lower(),
+        "spark.sql.parquet.fieldId.read.enabled": "true"
+    })
+
+    def setup_and_delete(spark, path):
+        properties = spark.sql(f"DESCRIBE DETAIL delta.`{path}`").first()["properties"]
+        assert properties.get("delta.columnMapping.mode", "none") == column_mapping
+        _delete_rows_with_deletion_vectors(spark, path)
+
+    _assert_optimize_fallback(
+        True,
+        spark_tmp_path,
+        conf=conf,
+        setup_conf=setup_conf,
+        post_setup_func=setup_and_delete,
+        check_delta_log=(column_mapping == "none"))
 
 
 @delta_lake
@@ -83,7 +124,8 @@ def test_delta_optimize_fallback_with_deletion_vectors(spark_tmp_path):
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors(), reason="Deletion vectors aren't supported")
 def test_delta_optimize_fallback_with_existing_deletion_vectors(spark_tmp_path):
     conf = copy_and_update(_optimize_conf, {
-        "spark.databricks.delta.delete.deletionVectors.persistent": "true"
+        "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.delete.enableForceBackgroundAutoCompact": "false"
     })
     _assert_optimize_fallback(
         True,
@@ -100,6 +142,7 @@ def test_delta_optimize_fallback_with_existing_deletion_vectors(spark_tmp_path):
 def test_delta_optimize_fallback_partitioned_table_with_existing_deletion_vectors(spark_tmp_path):
     conf = copy_and_update(_optimize_conf, {
         "spark.databricks.delta.delete.deletionVectors.persistent": "true",
+        "spark.databricks.delta.delete.enableForceBackgroundAutoCompact": "false",
         "spark.sql.adaptive.enabled": "false"
     })
     _assert_optimize_fallback(
@@ -428,13 +471,13 @@ def _assert_optimize_parity(enable_deletion_vectors, spark_tmp_path, partition_c
 
 def _assert_optimize_fallback(enable_deletion_vectors, spark_tmp_path, partition_columns=None,
                               clustering_columns=None, conf=_optimize_conf, post_setup_func=None,
-                              check_delta_log=True):
+                              check_delta_log=True, setup_conf=None):
     data_path = spark_tmp_path + "/DELTA_OPTIMIZE_FALLBACK"
     cpu_path = data_path + "/CPU"
     gpu_path = data_path + "/GPU"
 
     _setup_tables(enable_deletion_vectors, cpu_path, gpu_path, partition_columns, clustering_columns,
-                  conf, post_setup_func)
+                  conf if setup_conf is None else setup_conf, post_setup_func)
 
     cpu_result = with_cpu_session(lambda s: s.sql(_optimize_sql(cpu_path)).collect(), conf=conf)
 
@@ -454,6 +497,13 @@ def _assert_optimize_fallback(enable_deletion_vectors, spark_tmp_path, partition
     cpu_data = with_cpu_session(lambda s: _read_sorted(s, cpu_path).collect(), conf=conf)
     gpu_data = with_cpu_session(lambda s: _read_sorted(s, gpu_path).collect(), conf=conf)
     assert_equal(cpu_data, gpu_data)
+
+    cpu_optimize_count = with_cpu_session(lambda s: s.sql(
+        f"DESCRIBE HISTORY delta.`{cpu_path}`").filter("operation = 'OPTIMIZE'").count(), conf=conf)
+    gpu_optimize_count = with_cpu_session(lambda s: s.sql(
+        f"DESCRIBE HISTORY delta.`{gpu_path}`").filter("operation = 'OPTIMIZE'").count(), conf=conf)
+    assert_equal(cpu_optimize_count, 1)
+    assert_equal(gpu_optimize_count, 1)
 
     if check_delta_log:
         with_cpu_session(lambda s: assert_gpu_and_cpu_latest_delta_log_equivalent(s, data_path))
