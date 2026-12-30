@@ -867,6 +867,26 @@ trait GpuUnboundedToUnboundedWindowAgg extends GpuAggregateFunction {
 class CountUnboundedToUnboundedFixer(errorOnOverflow: Boolean)
     extends BatchedUnboundedToUnboundedWindowFixer {
   private var previousValue: Option[Long] = None
+  private var savedValue: Option[Long] = None
+  // None is also a valid checkpoint before the first count is collected.
+  private var hasCheckpoint = false
+
+  override def checkpoint(): Unit = {
+    savedValue = previousValue
+    hasCheckpoint = true
+  }
+
+  override def restore(): Unit = {
+    if (hasCheckpoint) {
+      previousValue = savedValue
+      clearCheckpoint()
+    }
+  }
+
+  override def clearCheckpoint(): Unit = {
+    savedValue = None
+    hasCheckpoint = false
+  }
 
   override def reset(): Unit = {
     previousValue = None
@@ -890,7 +910,10 @@ class CountUnboundedToUnboundedFixer(errorOnOverflow: Boolean)
     }
   }
 
-  override def close(): Unit = reset()
+  override def close(): Unit = {
+    clearCheckpoint()
+    reset()
+  }
 
   override def fixUp(samePartitionMask: Either[ColumnVector, Boolean],
       column: ColumnVector): ColumnVector = {
@@ -910,11 +933,17 @@ class CountUnboundedToUnboundedFixer(errorOnOverflow: Boolean)
 
 class BatchedUnboundedToUnboundedBinaryFixer(val binOp: BinaryOp, val dataType: DataType)
     extends BatchedUnboundedToUnboundedWindowFixer {
-  private var previousResult: Option[Scalar] = None
+  private val previousResult = new RetryableScalar
 
-  override def updateState(scalar: Scalar): Unit = previousResult match {
+  override def checkpoint(): Unit = previousResult.checkpoint()
+
+  override def restore(): Unit = previousResult.restore()
+
+  override def clearCheckpoint(): Unit = previousResult.clearCheckpoint()
+
+  override def updateState(scalar: Scalar): Unit = previousResult.get match {
     case None =>
-      previousResult = Some(scalar.incRefCount())
+      previousResult.update(Some(scalar.incRefCount()))
     case Some(prev) =>
       // This is ugly, but for now it is simple to make it work
       val result = withResource(ColumnVector.fromScalar(prev, 1)) { p1 =>
@@ -923,14 +952,13 @@ class BatchedUnboundedToUnboundedBinaryFixer(val binOp: BinaryOp, val dataType: 
         }
       }
       closeOnExcept(result) { _ =>
-        previousResult.foreach(_.close)
-        previousResult = Some(result)
+        previousResult.update(Some(result))
       }
   }
 
   override def fixUp(samePartitionMask: Either[ColumnVector, Boolean],
       column: ColumnVector): ColumnVector = {
-    val scalar =  previousResult match {
+    val scalar = previousResult.get match {
       case Some(value) =>
         value.incRefCount()
       case None =>
@@ -949,12 +977,9 @@ class BatchedUnboundedToUnboundedBinaryFixer(val binOp: BinaryOp, val dataType: 
     }
   }
 
-  override def close(): Unit = reset()
+  override def close(): Unit = previousResult.close()
 
-  override def reset(): Unit = {
-    previousResult.foreach(_.close())
-    previousResult = None
-  }
+  override def reset(): Unit = previousResult.update(None)
 }
 
 /**

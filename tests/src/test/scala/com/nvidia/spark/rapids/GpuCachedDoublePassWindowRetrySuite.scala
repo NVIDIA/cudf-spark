@@ -18,14 +18,15 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.Table
+import ai.rapids.cudf.{BinaryOp, ColumnVector, Rmm, Scalar, Table}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
+import com.nvidia.spark.rapids.spill.SpillFramework
 import com.nvidia.spark.rapids.window._
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId, RowFrame, UnboundedFollowing, UnboundedPreceding}
-import org.apache.spark.sql.rapids.aggregate.{GpuCount, GpuMax}
+import org.apache.spark.sql.rapids.aggregate.{GpuBasicMax, GpuCount, GpuMax}
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -101,16 +102,21 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
       partitioned: Boolean = true,
       numOutputRows: GpuMetric = NoopMetric): GpuCachedDoublePassWindowIterator = {
     val partSpec = if (partitioned) Seq(partRef) else Seq.empty
+    new GpuCachedDoublePassWindowIterator(batches,
+      windowOps(partSpec, windowFunc), partSpec,
+      Seq.empty, Array[DataType](IntegerType, LongType, LongType),
+      NoopMetric, numOutputRows, NoopMetric)
+  }
+
+  private def windowOps(partSpec: Seq[GpuExpression], funcs: Expression*): Seq[GpuExpression] = {
     val frame = GpuSpecifiedWindowFrame(RowFrame,
       GpuSpecialFrameBoundary(UnboundedPreceding), GpuSpecialFrameBoundary(UnboundedFollowing))
     val spec = GpuWindowSpecDefinition(partSpec, Seq.empty, frame)
-    val windowExpr = GpuWindowExpression(windowFunc, spec)
-    // Like the real exec, windowOps = pass-through input columns ++ window functions, because
-    // postProcess() re-evaluates boundPartitionSpec against the OUTPUT batch (ordinal 0 = p).
-    new GpuCachedDoublePassWindowIterator(batches,
-      Seq(partRef, valRef, GpuAlias(windowExpr, "w")()), partSpec,
-      Seq.empty, Array[DataType](IntegerType, LongType, LongType),
-      NoopMetric, numOutputRows, NoopMetric)
+    // Like the real exec, pass through the inputs before appending the window functions.
+    // postProcess re-evaluates boundPartitionSpec against the output batch (ordinal 0 = p).
+    Seq(partRef, valRef) ++ funcs.zipWithIndex.map { case (func, i) =>
+      GpuAlias(GpuWindowExpression(func, spec), s"w$i")()
+    }
   }
 
   // Two input batches (partition 2 spans both); data is sorted by partition key.
@@ -120,16 +126,22 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
   private val expected2Batches: Seq[Long] = Seq(5L, 5L, 9L, 9L, 9L, 8L, 8L, 8L)
   private val expected1Batch: Seq[Long] = Seq(5L, 5L, 9L, 9L)
 
-  private def drain(it: GpuCachedDoublePassWindowIterator): Seq[Long] = {
-    val out = ArrayBuffer[Long]()
+  private def drain(it: GpuCachedDoublePassWindowIterator): Seq[Long] =
+    drainResults(it, 1).head
+
+  private def drainResults(it: GpuCachedDoublePassWindowIterator,
+      numFuncs: Int): Seq[Seq[Long]] = {
+    val out = Seq.fill(numFuncs)(ArrayBuffer[Long]())
     while (it.hasNext) {
       withResource(it.next()) { b =>
-        withResource(b.column(2).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
-          (0 until h.getRowCount.toInt).foreach(i => out += h.getLong(i))
+        out.indices.foreach { i =>
+          withResource(b.column(2 + i).asInstanceOf[GpuColumnVector].copyToHost()) { h =>
+            (0 until h.getRowCount.toInt).foreach(row => out(i) += h.getLong(row))
+          }
         }
       }
     }
-    out.toSeq
+    out.map(_.toSeq)
   }
 
   private def inject(skip: Int): Unit = {
@@ -213,6 +225,196 @@ class GpuCachedDoublePassWindowRetrySuite extends RmmSparkRetrySuiteBase {
   private val expectedCount: Seq[Long] = Seq(1L, 4L, 4L, 4L, 4L, 3L, 3L, 3L)
   // count(v) without PARTITION BY: every row sees all 8 rows
   private val expectedCountUnpartitioned: Seq[Long] = Seq.fill(8)(8L)
+
+  test("retrying a multi-column partition comparison releases partial masks") {
+    withInput(c1) { input =>
+      withResource(input.next()) { batch =>
+        val keys = GpuColumnVector.extractBases(batch).toSeq
+        withResource(GpuBatchedWindowIteratorUtils.getScalarRow(1, keys)) { row =>
+          val bytesBefore = Rmm.getTotalBytesAllocated
+          val tid = RmmSpark.getCurrentThreadId
+          // Sweep just this comparison until no allocation consumes the injection. The
+          // number of allocations needed to build each mask can change between cuDF versions.
+          val maxAttempts = 64
+          var skip = 0
+          var retried = true
+          while (retried && skip < maxAttempts) {
+            RmmSpark.forceRetryOOM(tid, 1, RmmSpark.OomInjectionType.GPU.ordinal, skip)
+            val matches = try {
+              RmmRapidsRetryIterator.withRetryNoSplit {
+                GpuBatchedWindowIteratorUtils.areRowPartsEqual(row.toSeq, keys, Seq(0, 1, 2, 3))
+              }
+            } finally {
+              RmmSpark.forceRetryOOM(tid, 0)
+            }
+            retried = RmmSpark.getAndResetNumRetryThrow(taskId) > 0
+            assertResult(Seq(false, true, false, false))(matches.toSeq)
+            assertResult(bytesBefore)(Rmm.getTotalBytesAllocated)
+            skip += 1
+          }
+          assert(!retried, s"partition comparison still retried after $maxAttempts attempts")
+          assert(skip > 1, "no retry was triggered")
+        }
+      }
+    }
+  }
+
+  test("retrying key extraction after caching discards the failed output and restores the swap") {
+    val bytesBefore = Rmm.getTotalBytesAllocated
+    val handlesBefore = SpillFramework.stores.deviceStore.numHandles
+    // The second batch starts a new partition, so its first pass builds just one output.
+    val nextPartition = (Seq.fill(4)(3), c2._2)
+    withInput(c1, nextPartition) { input =>
+      val parts = Seq(partRef)
+      var failKeyRead = false
+      val it = new GpuCachedDoublePassWindowIterator(Iterator.empty,
+          windowOps(parts, GpuCount(Seq(valRef))), parts, Seq.empty,
+          Array[DataType](IntegerType, LongType, LongType), NoopMetric, NoopMetric, NoopMetric) {
+        override def makeBatch(columns: Seq[ColumnVector]): ColumnarBatch = {
+          val batch = super.makeBatch(columns)
+          if (failKeyRead) {
+            failKeyRead = false
+            // Registering this output as spillable needs no GPU allocation. The next
+            // allocation is in getScalarRow, while the output is already tracked.
+            RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+              RmmSpark.OomInjectionType.GPU.ordinal, 0)
+          }
+          batch
+        }
+      }
+      try {
+        it.firstPassStart(input.next())
+        it.firstPassProcessNext()
+        failKeyRead = true
+        it.firstPassStart(input.next())
+        it.firstPassProcessNext()
+        assert(!failKeyRead)
+        assertResult(1)(RmmSpark.getAndResetNumRetryThrow(taskId))
+        assertResult(handlesBefore + 2)(SpillFramework.stores.deviceStore.numHandles)
+        assertResult(Seq(1L, 3L, 3L, 3L, 4L, 4L, 4L, 4L))(drain(it))
+      } finally {
+        it.close()
+      }
+      assertResult(handlesBefore)(SpillFramework.stores.deviceStore.numHandles)
+      assertResult(bytesBefore)(Rmm.getTotalBytesAllocated)
+    }
+  }
+
+  test("retrying MAX after COUNT has accumulated the leading partition restores both fixers") {
+    val bytesBefore = Rmm.getTotalBytesAllocated
+    val handlesBefore = SpillFramework.stores.deviceStore.numHandles
+    var countUpdates = 0
+    val count = new GpuCount(Seq(valRef)) {
+      override def newUnboundedToUnboundedFixer: BatchedUnboundedToUnboundedWindowFixer =
+        new CountUnboundedToUnboundedFixer(failOnError) {
+          override def updateState(scalar: Scalar): Unit = {
+            super.updateState(scalar)
+            countUpdates += 1
+          }
+        }
+    }
+    var injected = false
+    val max = new GpuBasicMax(valRef) {
+      override def newUnboundedToUnboundedFixer: BatchedUnboundedToUnboundedWindowFixer =
+        new BatchedUnboundedToUnboundedBinaryFixer(BinaryOp.NULL_MAX, LongType) {
+          override def updateState(scalar: Scalar): Unit = {
+            // Partition 2 contributes two rows in b1 and one in b2. Fail while merging
+            // the value from b2 into the saved maximum, after COUNT has seen both.
+            if (!injected && scalar.getLong == 1L) {
+              assertResult(2)(countUpdates)
+              injected = true
+              RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+                RmmSpark.OomInjectionType.GPU.ordinal, 0)
+            }
+            super.updateState(scalar)
+          }
+        }
+    }
+    withInput(b1, b2) { input =>
+      val parts = Seq(partRef)
+      val it = new GpuCachedDoublePassWindowIterator(Iterator.empty,
+        windowOps(parts, count, max), parts, Seq.empty,
+        Array[DataType](IntegerType, LongType, LongType, LongType), NoopMetric, NoopMetric,
+        NoopMetric)
+      try {
+        input.foreach { batch =>
+          it.firstPassStart(batch)
+          it.firstPassProcessNext()
+        }
+        assert(injected)
+        assertResult(1)(RmmSpark.getAndResetNumRetryThrow(taskId))
+        val counts = Seq(2L, 2L, 3L, 3L, 3L, 3L, 3L, 3L)
+        assertResult(Seq(counts, expected2Batches))(drainResults(it, 2))
+      } finally {
+        it.close()
+      }
+      assertResult(handlesBefore)(SpillFramework.stores.deviceStore.numHandles)
+      assertResult(bytesBefore)(Rmm.getTotalBytesAllocated)
+    }
+  }
+
+  // The second batch continues partition 2 and ends in partition 3. Its first fixUp runs
+  // during the first pass, after the contribution to partition 2 has been collected. A retry
+  // must neither count that contribution twice nor lose the maximum from the first batch.
+  for {
+    split <- Seq(false, true)
+    (name, first, second, expected) <- Seq(
+      ("count", c1, c2, expectedCount),
+      ("max", b1, b2, expected2Batches))
+  } {
+    test(s"first-pass fix-up retries $name across a partition boundary, split=$split") {
+      val bytesBefore = Rmm.getTotalBytesAllocated
+      val handlesBefore = SpillFramework.stores.deviceStore.numHandles
+      var injected = false
+      trait InjectOnFirstFixUp extends BatchedUnboundedToUnboundedWindowFixer {
+        abstract override def fixUp(samePartitionMask: Either[ColumnVector, Boolean],
+            column: ColumnVector): ColumnVector = {
+          if (!injected) {
+            injected = true
+            if (split) {
+              inject(0)
+            } else {
+              RmmSpark.forceRetryOOM(RmmSpark.getCurrentThreadId, 1,
+                RmmSpark.OomInjectionType.GPU.ordinal, 0)
+            }
+          }
+          super.fixUp(samePartitionMask, column)
+        }
+      }
+      val func = name match {
+        case "count" => new GpuCount(Seq(valRef)) {
+          override def newUnboundedToUnboundedFixer: BatchedUnboundedToUnboundedWindowFixer =
+            new CountUnboundedToUnboundedFixer(failOnError) with InjectOnFirstFixUp
+        }
+        case "max" => new GpuBasicMax(valRef) {
+          override def newUnboundedToUnboundedFixer: BatchedUnboundedToUnboundedWindowFixer =
+            new BatchedUnboundedToUnboundedBinaryFixer(BinaryOp.NULL_MAX, LongType)
+              with InjectOnFirstFixUp
+        }
+      }
+      withInput(first, second) { input =>
+        val it = newIter(Iterator.empty, func)
+        try {
+          // Check the injection before draining, so a retry in the second pass cannot mask it.
+          input.foreach { batch =>
+            it.firstPassStart(batch)
+            it.firstPassProcessNext()
+          }
+          if (split) {
+            assertSplit()
+          } else {
+            assert(RmmSpark.getAndResetNumRetryThrow(taskId) >= 1)
+          }
+          assertResult(expected)(drain(it))
+        } finally {
+          it.close()
+        }
+        // Check before the mock task's completion callbacks can release pending pieces.
+        assertResult(handlesBefore)(SpillFramework.stores.deviceStore.numHandles)
+        assertResult(bytesBefore)(Rmm.getTotalBytesAllocated)
+      }
+    }
+  }
 
   for ((name, partitioned, expected) <- Seq(
       ("partitioned", true, expectedCount),
