@@ -1850,6 +1850,18 @@ def test_impact_zero():
                 ["2.13", "420"],
             ],
         }
+        spark4 = [["2.13", "401"], ["2.13", "420"]]
+        for shim, targets, names in (
+            ("350", [["2.12", "356"], ["2.13", "350"], *spark4],
+             ("EmptyIn", "RemoveRedundantWindowGroupLimits", "TableLocation")),
+            ("400", spark4, ("DataFrameTranspose", "InsertSortForLimitAndOffset")),
+            # The 401 job also builds 411, but cannot select these suites by name on 401.
+            ("411", spark4, ("ReplaceIntegerLiteralsWithOrdinalsDataframe",
+                             "ReplaceIntegerLiteralsWithOrdinalsSql")),
+            ("420", [["2.13", "420"]], ("SegmentTreeWindowFunction",)),
+        ):
+            for name in names:
+                expected_shims[("spark" + shim, "Rapids" + name + "Suite")] = targets
         self.assertTrue(
             set(expected_shims) <= {(Path(p).parts[3], Path(p).stem) for p in wrappers},
             sorted(wrappers))
@@ -1867,11 +1879,12 @@ def test_impact_zero():
                                           seed, edited, "--", *helper_tests), path)
                 self.assertFalse(cluster_impact([os.fsencode(path)], repo=self.root, merge=edited))
                 result = self.plan(seed, edited)
+                key = (Path(path).parts[3], Path(path).stem)
+                unit = None if key[0] == "spark411" else [f"{package}.{key[1]}"]
                 self.assertEqual(
                     {k: v for k, v in result.items() if k != "unit_shims"},
-                    {"unit": [f"{package}.{Path(path).stem}"], "integration": {}},
+                    {"unit": unit, "integration": {}},
                 )
-                key = (Path(path).parts[3], Path(path).stem)
                 self.assertIn(key, expected_shims, f"Missing expected unit_shims mapping for {path}")
                 self.assertEqual(result["unit_shims"], expected_shims[key])
 
