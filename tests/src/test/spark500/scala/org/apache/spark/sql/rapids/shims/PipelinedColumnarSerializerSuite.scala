@@ -22,7 +22,7 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import ai.rapids.cudf.{HostColumnVector, HostMemoryBuffer, Table}
 import com.nvidia.spark.rapids._
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.CudfTestHelper.withRecordedHostAllocations
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
@@ -56,8 +56,9 @@ object PipelinedColumnarSerializerSuite {
     GpuColumnVector.from(_, schema))
   def decode(cb: ColumnarBatch): Seq[(Option[Int], Option[String], Option[Long])] =
     withResource(GpuColumnVector.extractBases(cb).safeMap(_.copyToHost())) { c =>
-      val (i, s, l) = (c(0).asInstanceOf[HostColumnVector],
-        c(1).asInstanceOf[HostColumnVector], c(2).asInstanceOf[HostColumnVector])
+      val i = c(0).asInstanceOf[HostColumnVector]
+      val s = c(1).asInstanceOf[HostColumnVector]
+      val l = c(2).asInstanceOf[HostColumnVector]
       (0 until cb.numRows()).map(r => (Option.unless(i.isNull(r))(i.getInt(r)),
         Option.unless(s.isNull(r))(s.getJavaString(r)), Option.unless(l.isNull(r))(l.getLong(r))))
     }
@@ -73,8 +74,8 @@ object PipelinedColumnarSerializerSuite {
 class PipelinedColumnarSerializerSuite extends AnyFunSuite with TimeLimits {
   import PipelinedColumnarSerializerSuite._
   private implicit val signaler: Signaler = ThreadSignaler
-  private val (channelMgr, streamingMgr) = (
-    classOf[PipelinedChannelShuffleManager].getName, classOf[StreamingShuffleManager].getName)
+  private val channelMgr = classOf[PipelinedChannelShuffleManager].getName
+  private val streamingMgr = classOf[StreamingShuffleManager].getName
 
   private def withSpark(mgr: String, useKudo: Boolean = true,
       mode: ShuffleKudoMode.Value = ShuffleKudoMode.GPU)(f: SparkSession => Unit): Unit = {
@@ -124,12 +125,13 @@ class PipelinedColumnarSerializerSuite extends AnyFunSuite with TimeLimits {
     withSpark(channelMgr) { spark =>
       val empty = spark.sparkContext.emptyRDD[(Int, ColumnarBatch)]
       saved = new PipelinedShuffleDependency(empty, new HashPartitioner(2))
-      assert(PipelinedShuffleShims.requiresDetachedRecords(saved) &&
-        !PipelinedShuffleShims.requiresDetachedRecords(
-          new GpuShuffleDependency(empty, new HashPartitioner(2), Array.empty,
-            useGPUShuffle = false, useMultiThreadedShuffle = false)))
+      assert(PipelinedShuffleShims.requiresDetachedRecords(saved))
+      val blocking = new GpuShuffleDependency(empty, new HashPartitioner(2), Array.empty,
+        useGPUShuffle = false, useMultiThreadedShuffle = false)
+      assert(!PipelinedShuffleShims.requiresDetachedRecords(blocking))
     }
-    assert(SparkEnv.get == null && !PipelinedShuffleShims.requiresDetachedRecords(saved))
+    assert(SparkEnv.get == null)
+    assert(!PipelinedShuffleShims.requiresDetachedRecords(saved))
     withSpark(streamingMgr)(s => assert(!PipelinedShuffleShims.requiresDetachedRecords(
       new PipelinedShuffleDependency(s.sparkContext.emptyRDD[(Int, ColumnarBatch)],
         new HashPartitioner(2)))))
@@ -140,7 +142,9 @@ class PipelinedColumnarSerializerSuite extends AnyFunSuite with TimeLimits {
     val key = (r: (Option[Int], Option[String], Option[Long])) =>
       (r._1.getOrElse(Int.MinValue), r._2.getOrElse(""), r._3.getOrElse(0L))
     Seq((true, ShuffleKudoMode.GPU), (true, ShuffleKudoMode.CPU), (false, ShuffleKudoMode.CPU))
-      .foreach { case (useKudo, mode) =>
+      .foreach { cfg =>
+        val useKudo = cfg._1
+        val mode = cfg._2
         withSpark(channelMgr, useKudo, mode) { spark =>
           withRecordedHostAllocations { recorder =>
             val sc = spark.sparkContext
@@ -163,45 +167,53 @@ class PipelinedColumnarSerializerSuite extends AnyFunSuite with TimeLimits {
                 coalesce(raw, schema, useKudo, mode)
                   .flatMap(withResource(_)(decode)).toList.iterator
               }.collect()).sortBy(key)
-            assert(rows.toSeq == expected && dataSize.value > 0L)
+            assertResult(expected)(rows.toSeq)
+            assert(dataSize.value > 0L)
             val sub = failAfter(Span(60, Seconds))(sc.runJob(
               buildRdd(sc, makeIn, useKudo, mode, sm), countRows(useKudo, mode) _, Seq(0)).sum)
-            assert(sub > 0 && sub < expected.size)
+            assert(sub > 0)
+            assert(sub < expected.size)
             RmmSpark.currentThreadIsDedicatedToTask(1L)
             try {
               withResource(buildBatch(7)) { b =>
-                val (inst, exp) = (newInst(schema), decode(b))
-                val det = slice(b, Array(0, 2)).map { case (s, _) =>
-                  withResource(s) { sl =>
+                val inst = newInst(schema)
+                val exp = decode(b)
+                val det = withResource(slice(b, Array(0, 2)).map(_._1)) { parts =>
+                  parts.safeMap { sl =>
                     RmmSpark.forceRetryOOM(
                       RmmSpark.getCurrentThreadId, 1, RmmSpark.OomInjectionType.CPU.ordinal, 0)
                     detach(sl, inst)
                   }
-                }.toSeq
-                assert(RmmSpark.getAndResetNumRetryThrow(1) > 0)
-                withResource(coalesce(det.iterator, schema, useKudo, mode).toSeq)(out =>
-                  assert(out.flatMap(decode) == exp))
+                }
+                closeOnExcept(det)(_ => assert(RmmSpark.getAndResetNumRetryThrow(1) > 0))
+                withResource(coalesce(det.iterator, schema, useKudo, mode).toSeq) { out =>
+                  assertResult(exp)(out.flatMap(decode))
+                }
               }
               val rOnly = detach(new ColumnarBatch(Array.empty, 19), newInst(Array.empty))
-              withResource(coalesce(Iterator.single(rOnly), Array.empty, useKudo, mode).toSeq)(o =>
-                assert(o.map(_.numRows()).sum == 19))
+              withResource(coalesce(Iterator.single(rOnly), Array.empty, useKudo, mode).toSeq) {
+                o => assertResult(19)(o.map(_.numRows()).sum)
+              }
               if (useKudo && mode == ShuffleKudoMode.GPU) {
-                val (wt, tb) = (Array.fill[DataType](320)(IntegerType), new Table.TestBuilder())
+                val wt = Array.fill[DataType](320)(IntegerType)
+                val tb = new Table.TestBuilder()
                 (0 until 320).foreach(c => tb.column(Integer.valueOf(c), null, Integer.valueOf(1)))
                 val wi = newInst(wt, kudo = true)
                 val wo = withResource(withResource(tb.build())(GpuColumnVector.from(_, wt))) { wb =>
-                  slice(wb, Array(0, 1)).map { case (s, _) =>
-                    withResource(s) { sl =>
+                  withResource(slice(wb, Array(0, 1)).map(_._1)) { parts =>
+                    parts.safeMap { sl =>
                       val raw = sl.column(0).asInstanceOf[SlicedSerializedColumnVector].getWrap
                       withResource(new ColumnarBatch(Array(
                           new SlicedSerializedColumnVector(raw, 0, raw.getLength.toInt - 1)), 1))(
                         t => intercept[IllegalArgumentException](detach(t, wi)))
                       detach(sl, wi)
                     }
-                  }.toSeq
+                  }
                 }
-                withResource(coalesce(wo.iterator, wt, true, mode).toSeq)(out =>
-                  assert(out.map(_.numRows()).sum == 3 && out.head.numCols() == 320))
+                withResource(coalesce(wo.iterator, wt, true, mode).toSeq) { out =>
+                  assertResult(3)(out.map(_.numRows()).sum)
+                  assertResult(320)(out.head.numCols())
+                }
                 withResource(HostMemoryBuffer.allocate(8, false)) { bad =>
                   bad.setLong(0, 0L)
                   withResource(new ColumnarBatch(

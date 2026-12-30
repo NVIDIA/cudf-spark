@@ -191,6 +191,10 @@ class GpuColumnarBatchSerializer(metrics: Map[String, GpuMetric], dataTypes: Arr
 }
 
 object GpuColumnarBatchSerializer {
+  private final class ExposedByteArrayOutputStream extends ByteArrayOutputStream {
+    def toInputStream: ByteArrayInputStream = new ByteArrayInputStream(buf, 0, count)
+  }
+
   private def allocKudo(h: KudoTableHeader, copy: HostMemoryBuffer => Unit): ColumnarBatch =
     if (h.getNumColumns > 0) {
       closeOnExcept(withRetryNoSplit[HostMemoryBuffer](
@@ -212,7 +216,8 @@ object GpuColumnarBatchSerializer {
       val h = KudoTableHeader.readFrom(new DataInputStream(new InputStream {
         override def read(): Int = if (bb.hasRemaining) bb.get() & 0xff else -1
       })).orElseThrow(() => new IllegalStateException("Missing KudoTableHeader"))
-      val (off, len) = (bb.position(), h.getTotalDataLen)
+      val off = bb.position()
+      val len = h.getTotalDataLen
       require(len >= 0 && off.toLong + len <= sliceLen, s"Slice $sliceLen < $off + $len")
       if (serializerInstance.isInstanceOf[KudoGpuSerializerInstance]) {
         serializerInstance.asInstanceOf[KudoGpuSerializerInstance].metrics(METRIC_DATA_SIZE) +=
@@ -220,9 +225,9 @@ object GpuColumnarBatchSerializer {
       }
       allocKudo(h, _.copyFromHostBuffer(0, src, off, len))
     } else {
-      val baos = new ByteArrayOutputStream()
+      val baos = new ExposedByteArrayOutputStream
       withResource(serializerInstance.serializeStream(baos))(_.writeValue(batch))
-      val dIn = new DataInputStream(new ByteArrayInputStream(baos.toByteArray))
+      val dIn = new DataInputStream(baos.toInputStream)
       serializerInstance match {
         case _: KudoSerializerInstance | _: KudoGpuSerializerInstance =>
           val h = KudoTableHeader.readFrom(dIn).orElseThrow(
