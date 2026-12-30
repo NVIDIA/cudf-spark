@@ -114,23 +114,14 @@ public final class IngestBudget {
   }
 
   /** Close {@code slab} back to the PinnedMemoryPool and refund its bytes. Null is a no-op.
-   *  A failed close still refunds, since the slab cannot be closed again, and the close failure
-   *  reaches the caller, with a failed refund suppressed in it. */
+   *  The refund happens only if the close returns. A close that throws, as a second release of
+   *  the same slab does, refunds nothing and the exception reaches the caller. */
   public void release(HostMemoryBuffer slab) {
     if (slab == null) {
       return;
     }
     long size = slab.getLength();
-    try {
-      slab.close();
-    } catch (Throwable t) {
-      try {
-        refund(size);
-      } catch (Throwable r) {
-        t.addSuppressed(r);
-      }
-      throw t;
-    }
+    slab.close();
     refund(size);
   }
 

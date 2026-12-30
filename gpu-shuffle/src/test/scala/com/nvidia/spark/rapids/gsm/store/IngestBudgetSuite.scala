@@ -157,7 +157,19 @@ class IngestBudgetSuite extends AnyFunSuite {
     budget.release(slab)
     val e = intercept[IllegalStateException](budget.release(slab))
     assert(e.getMessage.contains("Close called too many times"))
-    assert(e.getSuppressed.exists(_.getMessage.contains("exceeds the 0 bytes held")))
+    assert(e.getSuppressed.isEmpty)
+    assert(budget.usedBytes() === 0L)
+  }
+
+  test("releasing a slab twice does not refund the bytes of another held slab") {
+    val budget = new IngestBudget(2 * MiB)
+    val a = budget.borrow(MiB)
+    val b = budget.borrow(MiB)
+    budget.release(a)
+    assert(budget.usedBytes() === MiB)
+    intercept[IllegalStateException](budget.release(a))
+    assert(budget.usedBytes() === MiB)
+    budget.release(b)
     assert(budget.usedBytes() === 0L)
   }
 
