@@ -22,8 +22,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, Expression}
 import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuDecimalMultiply, GpuGreaterThan, GpuLessThanOrEqual, GpuMultiply, GpuSqrt, GpuSubtract}
-import org.apache.spark.sql.rapids.aggregate.GpuExtractChunk32
-import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringType}
+import org.apache.spark.sql.types.{Decimal, DecimalType, DoubleType, IntegerType, StringType}
 
 /*
  * Many of these tests were derived from SubexpressionEliminationSuite in Apache Spark,
@@ -779,17 +778,17 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
     val product = GpuDecimalMultiply(
       GpuCast(quantity, DecimalType(10, 0))(), price, DecimalType(18,2))
     val nullCheck = GpuIsNull(product)
-    val castProduct = GpuCast(product, DecimalType(28,2))()
-    val extract0 = GpuExtractChunk32(castProduct, 0, replaceNullsWithZero = true)
-    val extract1 = GpuExtractChunk32(castProduct, 1, replaceNullsWithZero = true)
-    val extract2 = GpuExtractChunk32(castProduct, 2, replaceNullsWithZero = true)
-    val extract3 = GpuExtractChunk32(castProduct, 3, replaceNullsWithZero = true)
-    val initialExprs = Seq(customer, extract0, extract1, extract2, extract3, nullCheck)
+    val castProduct = GpuCast(product, DecimalType(28, 2))()
+    val cmp0 = GpuGreaterThan(castProduct, GpuLiteral(Decimal(0, 28, 2), DecimalType(28, 2)))
+    val cmp1 = GpuGreaterThan(castProduct, GpuLiteral(Decimal(1, 28, 2), DecimalType(28, 2)))
+    val cmp2 = GpuGreaterThan(castProduct, GpuLiteral(Decimal(2, 28, 2), DecimalType(28, 2)))
+    val cmp3 = GpuGreaterThan(castProduct, GpuLiteral(Decimal(3, 28, 2), DecimalType(28, 2)))
+    val initialExprs = Seq(customer, cmp0, cmp1, cmp2, cmp3, nullCheck)
     val exprTiers = GpuEquivalentExpressions.getExprTiers(initialExprs)
     validateExprTiers(exprTiers, initialExprs,
       Seq(product, castProduct),  // Common sub-expression
       Seq(customer), // Unchanged
-      Seq(extract0, extract1, extract2, extract3, nullCheck)) // updated
+      Seq(cmp0, cmp1, cmp2, cmp3, nullCheck)) // updated
     validateInputTiers(exprTiers, inputAttrs)
   }
 

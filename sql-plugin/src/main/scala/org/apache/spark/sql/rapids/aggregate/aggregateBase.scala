@@ -174,6 +174,22 @@ trait GpuAggregateFunction extends GpuExpression
    */
   def aggBufferAttributes: Seq[AttributeReference]
 
+  /**
+   * Expressions applied to `aggBufferAttributes` when emitting a Spark-compatible partial
+   * buffer from a Partial or PartialMerge aggregate stage. By default this is a pass-through
+   * (`aggBufferAttributes`), avoiding an extra projection when internal buffers are already
+   * valid Spark buffers.
+   */
+  lazy val postPartialOutput: Seq[Expression] = aggBufferAttributes
+
+  /**
+   * Maximum number of input rows into a `Partial` stage for which `postPartialOutput` is
+   * provably a no-op and can be skipped at stage exit. `0L` means `postPartialOutput` must
+   * always run (whenever it differs from `aggBufferAttributes`). Positive values only apply
+   * to `Partial` mode (never `PartialMerge`, whose inputs are already partial sums).
+   */
+  def postPartialOutputSkipRowLimit: Long = 0L
+
   def sql(isDistinct: Boolean): String = {
     val distinct = if (isDistinct) "DISTINCT " else ""
     s"$prettyName($distinct${children.map(_.sql).mkString(", ")})"
@@ -211,6 +227,9 @@ case class WrappedAggFunction(aggregateFunction: GpuAggregateFunction, filter: E
 
   override lazy val preMerge: Seq[Expression] = aggregateFunction.preMerge
   override lazy val postMerge: Seq[Expression] = aggregateFunction.postMerge
+  override lazy val postPartialOutput: Seq[Expression] = aggregateFunction.postPartialOutput
+  override def postPartialOutputSkipRowLimit: Long =
+    aggregateFunction.postPartialOutputSkipRowLimit
 }
 
 case class GpuAggregateExpression(origAggregateFunction: GpuAggregateFunction,
