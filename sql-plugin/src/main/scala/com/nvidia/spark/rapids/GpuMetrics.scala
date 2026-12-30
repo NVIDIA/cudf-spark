@@ -109,6 +109,7 @@ object GpuMetric extends Logging {
   val NUM_INPUT_BATCHES = "numInputBatches"
   val NUM_OUTPUT_ROWS = "numOutputRows"
   val NUM_OUTPUT_BATCHES = "numOutputBatches"
+  val NUM_BATCHES_YIELDED_EARLY = "numBatchesYieldedEarly"
   val PARTITION_SIZE = "partitionSize"
   val NUM_PARTITIONS = "numPartitions"
   val OP_TIME_LEGACY = "opTimeLegacy"
@@ -187,6 +188,8 @@ object GpuMetric extends Logging {
   val DESCRIPTION_NUM_INPUT_BATCHES = "input columnar batches"
   val DESCRIPTION_NUM_OUTPUT_ROWS = "output rows"
   val DESCRIPTION_NUM_OUTPUT_BATCHES = "output columnar batches"
+  val DESCRIPTION_NUM_BATCHES_YIELDED_EARLY =
+    "batches returned at target size without reading ahead"
   val DESCRIPTION_PARTITION_SIZE = "partition data size"
   val DESCRIPTION_NUM_PARTITIONS = "partitions"
   val DESCRIPTION_OP_TIME_LEGACY = "op time (legacy)"
