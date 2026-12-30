@@ -392,8 +392,8 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
         "estimated extra device memory that one cuDF call may use to extract more than one " +
         "path. Paths that do not fit are extracted by further calls. The estimate is 14 bytes " +
         "per row for each path after the first, plus the size of the Variant values for each " +
-        "path that overlaps an earlier path of the call, because it reads the same value or one " +
-        "inside or around it. It does not include one copy of the Variant values, which is the " +
+        "path that overlaps an earlier path of the call, because it reads a value inside or " +
+        "around the other one. It does not include one copy of the Variant values, which is the " +
         "most that a single path can need, or up to 96 MiB of scratch space. Zero extracts one " +
         "path per call, unless a batch has no rows.")
       .internal()

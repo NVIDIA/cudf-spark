@@ -121,4 +121,33 @@ class RapidsConfSuite extends AnyFunSuite {
     sqlConf.setConfString("spark.cudf.sql.expression.native.enabled", "false")
     assert(!RapidsConf.ENABLE_NATIVE_EXPRESSIONS.get(sqlConf))
   }
+
+  test("multi-field Variant call limit has a default, reads byte units and rejects negatives") {
+    val entry = RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL
+    val canonical = "spark.cudf.sql.variant.multiField.maxExtraBytesPerCall"
+    val legacy = "spark.rapids.sql.variant.multiField.maxExtraBytesPerCall"
+    assertResult(canonical)(entry.key)
+    assertResult(legacy)(entry.legacyKey)
+    def limit(settings: (String, String)*): Long = {
+      val conf = new SQLConf()
+      settings.foreach { case (key, value) => conf.setConfString(key, value) }
+      entry.get(conf)
+    }
+    assertResult(256L * 1024 * 1024)(limit())
+    Seq(canonical, legacy).foreach { key =>
+      withClue(key) {
+        Seq("0" -> 0L, "1000" -> 1000L, "64k" -> 64L * 1024, "3m" -> 3L * 1024 * 1024,
+          "8g" -> 8L * 1024 * 1024 * 1024).foreach { case (value, bytes) =>
+          withClue(value)(assertResult(bytes)(limit(key -> value)))
+        }
+        Seq("-1", "-1m").foreach { value =>
+          withClue(value) {
+            val error = intercept[IllegalArgumentException](limit(key -> value))
+            assert(error.getMessage.contains("must not be negative"))
+          }
+        }
+      }
+    }
+    assertResult(1L)(limit(canonical -> "1", legacy -> "2"))
+  }
 }

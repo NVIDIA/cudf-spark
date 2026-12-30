@@ -41,9 +41,12 @@ class GpuMultiVariantGetRetrySuite extends RmmSparkRetrySuiteBase {
   // Keys "id" and "s".
   private val metadata = Array[Byte](1, 2, 0, 2, 3, 'i'.toByte, 'd'.toByte, 's'.toByte)
 
-  // {"id": i % 100, "s": "r" + i % 10}
+  // A different string for every row, and a number in every second one.
+  private def stringValue(i: Int): String = if (i % 2 == 0) i.toString else s"r$i"
+
+  // {"id": i % 100, "s": stringValue(i)}
   private def row(i: Int): Array[Byte] = {
-    val s = s"r${i % 10}".getBytes("UTF-8")
+    val s = stringValue(i).getBytes("UTF-8")
     Array[Byte](2, 2, 0, 1, 0, 2, (3 + s.length).toByte, 12, (i % 100).toByte,
       ((s.length << 2) | 1).toByte) ++ s
   }
@@ -89,9 +92,13 @@ class GpuMultiVariantGetRetrySuite extends RmmSparkRetrySuiteBase {
     assert(cb.numRows() == NumRows)
     def host[T](col: Int)(f: HostColumnVector => T): T =
       withResource(cb.column(col).asInstanceOf[GpuColumnVector].getBase.copyToHost())(f)
-    host(0)(h => (0 until NumRows).foreach(i => assert(h.getInt(i) == i % 100)))
-    host(1)(h => (0 until NumRows).foreach(i => assert(h.getJavaString(i) == s"r${i % 10}")))
-    host(2)(h => (0 until NumRows).foreach(i => assert(h.isNull(i))))
+    host(0)(h => (0 until NumRows).foreach(i => assert(!h.isNull(i) && h.getInt(i) == i % 100)))
+    host(1)(h => (0 until NumRows).foreach { i =>
+      assert(!h.isNull(i) && h.getJavaString(i) == stringValue(i))
+    })
+    host(2)(h => (0 until NumRows).foreach { i =>
+      assert(h.isNull(i) == (i % 2 == 1) && (h.isNull(i) || h.getInt(i) == i))
+    })
   }
 
   /** Checks the result and that nothing leaks, and returns whether the injected OOM was hit. */
@@ -99,9 +106,12 @@ class GpuMultiVariantGetRetrySuite extends RmmSparkRetrySuiteBase {
       tiered: GpuTieredProject)(injectOom: => Unit)(retries: => Int): Boolean = {
     val before = Rmm.getTotalBytesAllocated
     val sb = newSpillable()
-    injectOom
-    val result = tiered.projectAndCloseWithRetrySingleBatch(sb)
-    clearInjectedOom()
+    val result = try {
+      injectOom
+      tiered.projectAndCloseWithRetrySingleBatch(sb)
+    } finally {
+      clearInjectedOom()
+    }
     withResource(result)(assertExpected)
     assert(Rmm.getTotalBytesAllocated == before)
     retries > 0
@@ -194,10 +204,11 @@ class GpuMultiVariantGetRetrySuite extends RmmSparkRetrySuiteBase {
     withResource(newSpillable()) { sb =>
       withResource(sb.getColumnarBatch()) { batch =>
         val variant = batch.column(0).asInstanceOf[GpuColumnVector].getBase
+        val planner = new GpuVariantExtraction.CallPlanner(paths)
         def allocations(maxExtraBytes: Long): Int = forEachAllocation() { skip =>
           forceRetryOom(skip)
           try {
-            GpuVariantExtraction.withRawExtractions(variant, paths, maxExtraBytes)(_ => ())
+            GpuVariantExtraction.withRawExtractions(variant, planner, maxExtraBytes)(_ => ())
             false
           } catch {
             case _: GpuRetryOOM => true

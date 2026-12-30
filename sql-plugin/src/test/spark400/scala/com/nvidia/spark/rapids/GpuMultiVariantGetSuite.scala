@@ -125,10 +125,12 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   private case class Field(path: String, dataType: DataType, zone: String = "UTC",
       castStringToTimestamp: Boolean = true) {
+    // The path as the planner passes it on.
+    def gpuPath: String = GpuVariantGet.parseSupportedPath(path).get
     def cpu: VariantGet = VariantGet(BoundReference(0, VariantType, nullable = true),
       Literal(path), dataType, failOnError = false, timeZoneId = Some(zone))
     def gpu(child: Expression): GpuVariantGet =
-      GpuVariantGet(child, path, dataType, cpu, castStringToTimestamp)
+      GpuVariantGet(child, gpuPath, dataType, cpu, castStringToTimestamp)
   }
 
   // Fields that stay on the GPU, $.b read as two types, $.b as a string and $.h, which need the
@@ -228,7 +230,7 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
       field: Field,
       onDecode: GpuVariantExtraction.Extraction => Unit = _ => (),
       onCpu: () => Unit = () => ())
-    extends GpuVariantGet(inputRef, field.path, field.dataType, field.cpu,
+    extends GpuVariantGet(inputRef, field.gpuPath, field.dataType, field.cpu,
       field.castStringToTimestamp) {
     var extraction: GpuVariantExtraction.Extraction = _
     var decoded: Option[ColumnVector] = None
@@ -317,6 +319,10 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
         val gets = fs.map(new RecordingGet(_))
         assert(evaluate(gets, batch, maxExtraBytes) == Seq(first, first, second, second))
         assert(gets.forall(_.cpuCalls == 0))
+        // Both spellings of a path share its extraction.
+        assert(gets.map(_.extraction.path) == Seq("$.d[0]", "$.d[0]", "$.d[1].x", "$.d[1].x"))
+        assert(gets(0).extraction eq gets(1).extraction)
+        assert(gets(2).extraction eq gets(3).extraction)
       }
     }
   }
@@ -390,7 +396,12 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
   }
 
   test("calls take paths while the estimate of their extra memory fits") {
-    import GpuVariantExtraction.planCalls
+    def planCalls(
+        paths: Seq[String],
+        rows: Long,
+        valueBytes: Long,
+        maxExtraBytes: Long): Seq[Seq[String]] =
+      new GpuVariantExtraction.CallPlanner(paths).plan(rows, valueBytes, maxExtraBytes)
     val disjoint = (0 until 16).map(i => s"$$.f$i")
     // Each path after the first needs 14 bytes per row, and no value bytes.
     assert(planCalls(disjoint, 100, 1L << 30, 15 * 1400) == Seq(disjoint))
@@ -402,10 +413,8 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(planCalls(Seq.empty, 100, 100, 0).isEmpty)
     assert(planCalls(disjoint, Int.MaxValue, Int.MaxValue, Long.MaxValue) == Seq(disjoint))
     // A path above or below another one of the call copies the value bytes again.
-    // Leading zeros do not change an index.
-    Seq(Seq("$.a", "$.a.b"), Seq("$.a[0]", "$.a"), Seq("$[0]", "$[0][1]"), Seq("$[0]", "$[00]"),
-        Seq("$[0].a", "$[000].a.b"), Seq("$[00][01].a", "$[0][1]"),
-        Seq("$.a[010][2]", "$.a[10]")).foreach { nested =>
+    Seq(Seq("$.a", "$.a.b"), Seq("$.a[0]", "$.a"), Seq("$[0]", "$[0][1]"),
+        Seq("$.a[10][2]", "$.a[10]")).foreach { nested =>
       withClue(nested) {
         assert(planCalls(nested, 1, 1000, 1014) == Seq(nested))
         assert(planCalls(nested, 1, 1000, 1013) == nested.map(Seq(_)))
@@ -415,10 +424,21 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     val interleaved = Seq("$.a", "$.c", "$.a.b")
     assert(planCalls(interleaved, 1, 1000, 1028) == Seq(interleaved))
     assert(planCalls(interleaved, 1, 1000, 1027) == Seq(Seq("$.a", "$.c"), Seq("$.a.b")))
+    // Only the paths of the same call count: $.a.d overlaps $.a, which is in the call before.
+    assert(planCalls(interleaved :+ "$.a.d", 1, 1000, 1027) ==
+      Seq(Seq("$.a", "$.c"), Seq("$.a.b", "$.a.d")))
+    // $.a.b overlaps $.a in its own call as well as $.a.b.c in the call before.
+    assert(planCalls(Seq("$.a.b.c", "$.a", "$.a.b"), 1, 1000, 1013) ==
+      Seq(Seq("$.a.b.c"), Seq("$.a"), Seq("$.a.b")))
+    // A planner is used for every batch, and keeps nothing from one to the next.
+    val planner = new GpuVariantExtraction.CallPlanner(interleaved)
+    Seq(1027 -> Seq(2, 1), 1028 -> Seq(3), 0 -> Seq(1, 1, 1), 1027 -> Seq(2, 1)).foreach {
+      case (limit, lengths) => assert(planner.plan(1, 1000, limit).map(_.length) == lengths)
+    }
+    intercept[IllegalArgumentException](new GpuVariantExtraction.CallPlanner(Seq("$.a", "$.a")))
     // A shared name prefix is not a path prefix.
-    Seq(Seq("$.a", "$.ab"), Seq("$.a.b", "$.a.c"), Seq("$[1]", "$[10]"), Seq("$[0]", "$[01]"),
-        Seq("$[00]", "$[10]"), Seq("$[10]", "$[100]"), Seq("$.a0[1]", "$.a[1]"),
-        Seq("$.a1", "$.a01")).foreach { apart =>
+    Seq(Seq("$.a", "$.ab"), Seq("$.a.b", "$.a.c"), Seq("$[1]", "$[10]"),
+        Seq("$.a0[1]", "$.a[1]")).foreach { apart =>
       withClue(apart)(assert(planCalls(apart, 1, 1000, 14) == Seq(apart)))
     }
   }
@@ -753,22 +773,40 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
       withClue(key)(assert(combine(exprs, off) == exprs))
     }
     val Seq(a, b) = exprs
-    assert(new VariantGetCombiner(a, true) == new VariantGetCombiner(b, true))
-    assert(new VariantGetCombiner(a, true).hashCode == new VariantGetCombiner(b, true).hashCode)
+    def combiner(e: GpuVariantGet, canCombine: Boolean) =
+      new VariantGetCombiner(e, new SQLConf, canCombine)
+    assert(combiner(a, true) == combiner(b, true))
+    assert(combiner(a, true).hashCode == combiner(b, true).hashCode)
     Seq((false, false), (false, true), (true, false)).foreach { case (first, second) =>
-      assert(new VariantGetCombiner(a, first) != new VariantGetCombiner(b, second))
+      assert(combiner(a, first) != combiner(b, second))
+      assert(combiner(a, first) != combiner(a, second))
     }
+    Seq(true, false).foreach { canCombine =>
+      val one = combiner(a, canCombine)
+      assert(one == one && one.hashCode == one.hashCode)
+    }
+    // Combiners that never match do not share one hash bucket.
+    assert(Seq.fill(10)(combiner(a, false)).map(_.hashCode).distinct.length > 1)
+  }
+
+  test("the limit of a call comes from the conf that is passed in") {
+    val key = RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL.key
+    val Seq(passed, active) = Seq("1k", "2k").map { limit =>
+      val conf = new SQLConf
+      conf.setConfString(key, limit)
+      conf
+    }
+    val result = SQLConf.withExistingConf(active)(combine(Seq(get("$.a"), get("$.b")), passed))
+    assert(multis(result).head.otherCopyArgs == Seq(1024L))
   }
 
   private def bind(exprs: Seq[Expression], settings: (String, String)*): GpuTieredProject = {
     val conf = new SQLConf
     settings.foreach { case (key, value) => conf.setConfString(key, value) }
-    SQLConf.withExistingConf(conf) {
-      GpuBindReferences.bindGpuReferencesTieredNoMetrics(
-        exprs.zipWithIndex.map { case (e, i) => GpuAlias(e, s"f$i")() }, AttributeSeq(Seq(v)),
-        conf, enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
-        enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
-    }
+    GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+      exprs.zipWithIndex.map { case (e, i) => GpuAlias(e, s"f$i")() }, AttributeSeq(Seq(v)),
+      conf, enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
+      enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
   }
 
   private def project(tiered: GpuTieredProject, input: Rows, types: Seq[DataType]): Seq[Seq[Any]] =

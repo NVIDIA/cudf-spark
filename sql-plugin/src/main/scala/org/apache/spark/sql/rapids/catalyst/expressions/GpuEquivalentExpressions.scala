@@ -43,6 +43,14 @@ class GpuEquivalentExpressions(skipLazyOperands: Boolean = false) {
   // For each expression, the set of equivalent expressions.
   private val equivalenceMap = mutable.HashMap.empty[GpuExpressionEquals, GpuExpressionStats]
 
+  private var foundLazyOperand = false
+
+  /**
+   * Whether the search for expressions to add came across an operand that `skipLazyOperands`
+   * skips. If it did not, that option makes no difference to what is added.
+   */
+  private[sql] def hasLazyOperand: Boolean = foundLazyOperand
+
   /**
    * Adds each expression to this data structure, grouping them with existing equivalent
    * expressions. Non-recursive.
@@ -127,6 +135,8 @@ class GpuEquivalentExpressions(skipLazyOperands: Boolean = false) {
    * deduplicate expressions that are unconditionally executed. This is typically the first
    * predicate, or the first expression for GpuCoalesce. We also skip CodegenFallback
    * but we don't use it on the GPU so it is kind of unneeded.
+   * The right operand of an AND or OR is such a conditional too, but it is skipped only with
+   * `skipLazyOperands`. Without that, the first one is only noted, for `hasLazyOperand`.
    */
   private def childrenToRecurse(expr: Expression): Seq[Expression] = expr match {
     case _: CodegenFallback => Nil
@@ -151,8 +161,10 @@ class GpuEquivalentExpressions(skipLazyOperands: Boolean = false) {
       } else {
         c.children
       }
-    case p: CudfBinaryPredicateWithSideEffect if skipLazyOperands && hasSideEffects(p.right) =>
-      p.left :: Nil
+    case p: CudfBinaryPredicateWithSideEffect
+        if (skipLazyOperands || !foundLazyOperand) && hasSideEffects(p.right) =>
+      foundLazyOperand = true
+      if (skipLazyOperands) p.left :: Nil else p.children
     case other => other.children
   }
 
@@ -409,17 +421,19 @@ object GpuEquivalentExpressions {
       })
     }
     // The search above also finds expressions in the right operand of an AND or OR, which may not
-    // run for every row (https://github.com/NVIDIA/cudf-spark/issues/16989).
+    // run for every row (https://github.com/NVIDIA/cudf-spark/issues/16989). A second search leaves
+    // those out, and is needed only if the first one came across such an operand.
     lazy val unconditional = {
       val found = new GpuEquivalentExpressions(skipLazyOperands = true)
       exprs.foreach(found.addExprTree(_))
       found
     }
     def canCombine(e: GpuCombinable): Boolean =
-      !e.combineOnlyIfUnconditional || unconditional.getExprState(e).isDefined
+      !e.combineOnlyIfUnconditional || !equivalentExpressions.hasLazyOperand ||
+        unconditional.getExprState(e).isDefined
     equivalentExpressions.equivalenceMap.values.map(_.expr).foreach {
       case e: GpuCombinable if isEnabled(e.getClass) && canCombine(e) =>
-        val key = e.getCombiner()
+        val key = e.getCombiner(conf)
         combinableMap.get(key).map { c =>
           c.addExpression(e)
         }.getOrElse {
@@ -437,9 +451,8 @@ object GpuEquivalentExpressions {
     } else {
       exprs.map { expr =>
         expr.transform {
-          case c: GpuCombinable if filtered.contains(c.getCombiner()) =>
-            val replacement = filtered(c.getCombiner()).getReplacementExpression(c)
-            replacement.getOrElse(c)
+          case c: GpuCombinable =>
+            filtered.get(c.getCombiner(conf)).flatMap(_.getReplacementExpression(c)).getOrElse(c)
         }
       }
     }
@@ -487,8 +500,10 @@ object GpuEquivalentExpressions {
 trait GpuCombinable extends GpuExpression {
   /**
    * Get a combiner that can be used to find candidates to combine
+   *
+   * @param conf the conf of the query whose expressions are combined
    */
-  def getCombiner(): GpuExpressionCombiner
+  def getCombiner(conf: SQLConf): GpuExpressionCombiner
 
   /**
    * Whether to combine this only where it is evaluated for every row, because it can raise an

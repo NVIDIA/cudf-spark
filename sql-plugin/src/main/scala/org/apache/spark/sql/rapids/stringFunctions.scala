@@ -39,6 +39,7 @@ import com.nvidia.spark.rapids.shims.{NullIntolerantShim, ShimExpression, SparkS
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.util.{GenericArrayData, StringUtils => CatalystStringUtils}
 import org.apache.spark.sql.errors.ConvUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.catalyst.expressions._
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -436,9 +437,9 @@ case class GpuContains(left: Expression, right: Expression)
   }
 
   /**
-   * Get a combiner that can be used to find candidates to combine
+   * Get a combiner that can be used to find candidates to combine. It needs nothing from `conf`.
    */
-  override def getCombiner(): GpuExpressionCombiner = new ContainsCombiner(this)
+  override def getCombiner(conf: SQLConf): GpuExpressionCombiner = new ContainsCombiner(this)
 }
 
 case class GpuMultiContains(left: Expression, targets: Seq[UTF8String], output: StructType)
@@ -479,18 +480,23 @@ class ContainsCombiner(private val exp: GpuContains) extends GpuExpressionCombin
 
   override def toString: String = s"ContainsCombiner $toCombine"
 
-  override def hashCode: Int = {
+  // Only combine when targets are literals
+  private def canCombine: Boolean = exp.right.isInstanceOf[GpuLiteral]
+
+  override def hashCode: Int = if (canCombine) {
     // We already know that we are Contains, and what we can combine is based
     // on the string column being the same.
     "Contains".hashCode + (exp.left.semanticHash() * 17)
+  } else {
+    System.identityHashCode(this)
   }
 
   /**
-   * only combine when targets are literals
+   * A combiner that cannot be combined equals only itself.
    */
   override def equals(o: Any): Boolean = o match {
-    case other: ContainsCombiner => exp.left.semanticEquals(other.exp.left) &&
-        exp.right.isInstanceOf[GpuLiteral] && other.exp.right.isInstanceOf[GpuLiteral]
+    case other: ContainsCombiner => (this eq other) ||
+        (canCombine && other.canCombine && exp.left.semanticEquals(other.exp.left))
     case _ => false
   }
 

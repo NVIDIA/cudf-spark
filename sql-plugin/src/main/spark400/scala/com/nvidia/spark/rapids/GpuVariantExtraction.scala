@@ -250,15 +250,15 @@ private[rapids] object GpuVariantExtraction {
   }
 
   /**
-   * Extracts each of the distinct `paths` from one batch, in the calls that `planCalls` gives, and
-   * passes each result to `f` in path order. As above, `f` borrows the result columns, which are
-   * closed when it returns. Callers check `supportsLayout` first.
+   * Extracts each path of `planner` from one batch, in the calls that it gives, and passes each
+   * result to `f` in path order. As above, `f` borrows the result columns, which are closed when
+   * it returns. Callers check `supportsLayout` first.
    *
    * @param extract makes one call, given the cuDF Variant view and the paths of the call
    */
   def withRawExtractions(
       variantStruct: ColumnView,
-      paths: Seq[String],
+      planner: CallPlanner,
       maxExtraBytesPerCall: Long,
       extract: (ColumnView, Seq[String]) => Array[VariantOperationResult] = extractAll)(
       f: Extraction => Unit): Unit = {
@@ -267,7 +267,7 @@ private[rapids] object GpuVariantExtraction {
         withResource(value.getChildColumnView(0))(_.getRowCount)
       }
       val checks = new BatchChecks
-      planCalls(paths, cudfVariant.getRowCount, valueBytes, maxExtraBytesPerCall).foreach { call =>
+      planner.plan(cudfVariant.getRowCount, valueBytes, maxExtraBytesPerCall).foreach { call =>
         consumeEach(extract(cudfVariant, call)) { (result, i) =>
           f(new Extraction(result, cudfVariant, call(i), checks))
         }
@@ -308,52 +308,52 @@ private[rapids] object GpuVariantExtraction {
   private val BytesPerRowAndPath = 14L
 
   /**
-   * Groups distinct paths, in order, into the native calls that extract them. A call takes its
-   * first path, and then the next ones while the estimate of their extra memory stays within
-   * `maxExtraBytes`.
-   *
-   * The estimate leaves out one copy of the input's `valueBytes`. In a well-formed value, the
-   * parts at paths of which none is a prefix of another are disjoint, so all of them together
-   * need no more than that copy, which is also the most that a single path can need. A path that
-   * is a prefix of another one in the call, or the other way round, copies bytes again, and is
-   * charged `valueBytes` for it. So is a path that differs from another one only in the leading
-   * zeros of an index, such as `$[0]` and `$[00]`.
+   * Groups `paths`, in order, into the native calls that extract them. The paths are distinct and
+   * come from `GpuVariantGet.parseSupportedPath`, so that no two of them read the same location.
+   * How they overlap is found once, here, and planning the calls of a batch compares no paths.
    */
-  private[rapids] def planCalls(
-      paths: Seq[String],
-      rows: Long,
-      valueBytes: Long,
-      maxExtraBytes: Long): Seq[Seq[String]] = {
-    val canonical = paths.map(path => path -> LeadingZeros.replaceAllIn(path, "[")).toMap
-    val calls = mutable.ArrayBuffer.empty[Seq[String]]
-    var call = Vector.empty[String]
-    var extraBytes = 0L
-    paths.foreach { path =>
-      val canonicalPath = canonical(path)
-      val copiesAgain = call.exists(other => overlap(canonical(other), canonicalPath))
-      val pathBytes = BytesPerRowAndPath * rows + (if (copiesAgain) valueBytes else 0L)
-      if (call.isEmpty) {
-        call = Vector(path)
-      } else if (pathBytes <= maxExtraBytes - extraBytes) {
-        call :+= path
-        extraBytes += pathBytes
-      } else {
-        calls += call
-        call = Vector(path)
-        extraBytes = 0L
+  private[rapids] final class CallPlanner(paths: Seq[String]) {
+    private val pathArray = paths.toArray
+    require(pathArray.toSet.size == pathArray.length, "the paths must be distinct")
+
+    // For each path, the index of the last one before it that it is a prefix of, or that is a
+    // prefix of it; -1 if there is none.
+    private val lastOverlaps: Array[Int] = pathArray.indices.map { i =>
+      pathArray.lastIndexWhere(
+        other => isPrefix(other, pathArray(i)) || isPrefix(pathArray(i), other), i - 1)
+    }.toArray
+
+    /**
+     * Returns the paths of each call for one batch. A call takes its first path, and then the next
+     * ones while the estimate of their extra memory stays within `maxExtraBytes`.
+     *
+     * The estimate leaves out one copy of the input's `valueBytes`. In a well-formed value, the
+     * parts at paths of which none is a prefix of another are disjoint, so all of them together
+     * need no more than that copy, which is also the most that a single path can need. A path that
+     * is a prefix of another one in the call, or the other way round, copies bytes again, and is
+     * charged `valueBytes` for it.
+     */
+    def plan(rows: Long, valueBytes: Long, maxExtraBytes: Long): Seq[Seq[String]] = {
+      val calls = mutable.ArrayBuffer.empty[Seq[String]]
+      var start = 0
+      var extraBytes = 0L
+      (1 until pathArray.length).foreach { i =>
+        val copiesAgain = lastOverlaps(i) >= start
+        val pathBytes = BytesPerRowAndPath * rows + (if (copiesAgain) valueBytes else 0L)
+        if (pathBytes <= maxExtraBytes - extraBytes) {
+          extraBytes += pathBytes
+        } else {
+          calls += pathArray.slice(start, i).toSeq
+          start = i
+          extraBytes = 0L
+        }
       }
+      if (pathArray.nonEmpty) {
+        calls += pathArray.drop(start).toSeq
+      }
+      calls.toList
     }
-    if (call.nonEmpty) {
-      calls += call
-    }
-    calls.toList
   }
-
-  // The zeros that do not change an array index, with the bracket before them.
-  private val LeadingZeros = """\[0+(?=[0-9])""".r
-
-  /** Whether two paths without leading zeros are the same or one is a prefix of the other. */
-  private def overlap(a: String, b: String): Boolean = a == b || isPrefix(a, b) || isPrefix(b, a)
 
   /** Whether the steps of `prefix` begin `path`; `$.a` begins `$.a.b` and `$.a[0]`, not `$.ab`. */
   private def isPrefix(prefix: String, path: String): Boolean =

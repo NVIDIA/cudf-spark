@@ -37,11 +37,13 @@ import org.apache.spark.sql.types.{StructField, StructType}
  * Groups `GpuVariantGet`s that read the same Variant input. Each distinct one becomes a field of
  * one shared `GpuMultiVariantGet` and is replaced by a `GpuGetStructField` that reads that field.
  *
- * @param canCombine whether cuDF Java has the multi-path extraction; without it no two combiners
- *                   are equal, so nothing is combined
+ * @param conf the conf of the query that the expressions belong to
+ * @param canCombine whether cuDF Java has the multi-path extraction; without it a combiner equals
+ *                   only itself, so nothing is combined
  */
 class VariantGetCombiner(
     private val exp: GpuVariantGet,
+    conf: SQLConf,
     private val canCombine: Boolean = GpuVariantGet.isVariantMultiFieldCudfAvailable)
   extends GpuExpressionCombiner {
   private val ordinals = mutable.LinkedHashMap.empty[GpuExpressionEquals, Int]
@@ -49,11 +51,16 @@ class VariantGetCombiner(
 
   override def toString: String = s"VariantGetCombiner $ordinals"
 
-  override def hashCode: Int = "GpuVariantGet".hashCode + (exp.child.semanticHash() * 17)
+  override def hashCode: Int = if (canCombine) {
+    "GpuVariantGet".hashCode + (exp.child.semanticHash() * 17)
+  } else {
+    System.identityHashCode(this)
+  }
 
   override def equals(o: Any): Boolean = o match {
     case other: VariantGetCombiner =>
-      canCombine && other.canCombine && exp.child.semanticEquals(other.exp.child)
+      (this eq other) ||
+        (canCombine && other.canCombine && exp.child.semanticEquals(other.exp.child))
     case _ => false
   }
 
@@ -68,9 +75,8 @@ class VariantGetCombiner(
     // A field keeps everything that its own evaluation depends on, such as the time zone and the
     // string to timestamp setting. Only its input is replaced, by the shared one.
     val gets = ordinals.keysIterator.map(_.e.asInstanceOf[GpuVariantGet].copy(child = input)).toList
-    // The plan is being bound at this point, so SQLConf.get is the query's conf.
     GpuMultiVariantGet(exp.child, gets)(
-      RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL.get(SQLConf.get))
+      RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL.get(conf))
   }
 
   override def getReplacementExpression(e: Expression): Option[Expression] =
@@ -82,8 +88,8 @@ class VariantGetCombiner(
 /**
  * Evaluates several `try_variant_get`s of one Variant input into a struct with one field each.
  * Every distinct path is extracted once for decoding, in the cuDF calls that
- * `GpuVariantExtraction.planCalls` gives for `maxExtraBytesPerCall`, and each field is then decoded
- * as its own `GpuVariantGet` decodes it. A field that needs Spark semantics for some row is
+ * `GpuVariantExtraction.CallPlanner` gives for `maxExtraBytesPerCall`, and each field is then
+ * decoded as its own `GpuVariantGet` decodes it. A field that needs Spark semantics for some row is
  * evaluated through its own CPU bridge, while the others stay on the GPU.
  *
  * @param gets the extractions, whose child is a reference to the only column of their input
@@ -108,21 +114,29 @@ case class GpuMultiVariantGet(child: Expression, gets: Seq[GpuVariantGet])(
   override def injectMetrics(metrics: Map[String, GpuMetric]): Unit =
     gets.foreach(_.injectMetrics(metrics))
 
-  @transient private lazy val paths: Seq[String] = gets.map(_.path).distinct
+  // What follows depends only on the fields, so a task computes it once and not for every batch.
+
+  // `gets` for access by ordinal, which a list does not give in constant time.
+  @transient private lazy val getsArray: Array[GpuVariantGet] = gets.toArray
+
+  @transient private lazy val callPlanner =
+    new GpuVariantExtraction.CallPlanner(gets.map(_.path).distinct)
 
   // The ordinals of the fields that read each distinct path.
   @transient private lazy val ordinalsByPath: Map[String, Seq[Int]] =
-    gets.indices.groupBy(gets(_).path)
+    getsArray.indices.groupBy(getsArray(_).path)
 
   override def doColumnar(input: GpuColumnVector): ColumnVector = {
-    val fields = new Array[ColumnVector](gets.length)
+    val fields = new Array[ColumnVector](getsArray.length)
     closeOnExcept(fields) { _ =>
       if (supportsLayout(input.getBase)) {
         decodeOnGpu(input.getBase, fields)
       }
       // Extraction and decoding temporaries are released before CPU conversion starts.
-      fields.indices.filter(fields(_) == null).foreach { i =>
-        fields(i) = gets(i).evaluateOnCpu(input)
+      fields.indices.foreach { i =>
+        if (fields(i) == null) {
+          fields(i) = getsArray(i).evaluateOnCpu(input)
+        }
       }
     }
     withResource(fields) { _ =>
@@ -132,10 +146,10 @@ case class GpuMultiVariantGet(child: Expression, gets: Seq[GpuVariantGet])(
 
   /** Sets the element of `fields` for each field that needs no CPU evaluation. */
   private def decodeOnGpu(variant: ColumnView, fields: Array[ColumnVector]): Unit = {
-    GpuVariantExtraction.withRawExtractions(variant, paths, maxExtraBytesPerCall,
+    GpuVariantExtraction.withRawExtractions(variant, callPlanner, maxExtraBytesPerCall,
         extract) { extraction =>
       ordinalsByPath(extraction.path).foreach { i =>
-        fields(i) = gets(i).decode(extraction).orNull
+        fields(i) = getsArray(i).decode(extraction).orNull
       }
     }
   }

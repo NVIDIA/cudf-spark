@@ -1713,7 +1713,7 @@ def test_variant_combined_fields_use_cpu_bridge_only_when_needed(
             "try_variant_get(v, '$.p.y', 'decimal(9,6)') AS y",
             "try_variant_get(v, '$.q', 'string') AS q").orderBy('id'),
         exist_classes='GpuProjectExec,GpuVariantGet',
-        conf=_combined_conf(combined, {'spark.rapids.sql.metrics.level': 'DEBUG'}),
+        conf=_combined_conf(combined, {'spark.cudf.sql.metrics.level': 'DEBUG'}),
         require_non_empty=True,
         gpu_plan_assertion=lambda cpu, gpu: _assert_variant_bridge(gpu, uses_bridge))
 
@@ -1738,9 +1738,9 @@ def test_variant_combined_timestamp_fields(
       """).write.mode('overwrite').parquet(data_path))
 
     conf = _combined_conf(combined, {
-        'spark.rapids.sql.metrics.level': 'DEBUG',
+        'spark.cudf.sql.metrics.level': 'DEBUG',
         'spark.sql.session.timeZone': tz,
-        'spark.rapids.sql.castStringToTimestamp.enabled': cast_strings})
+        'spark.cudf.sql.castStringToTimestamp.enabled': cast_strings})
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         lambda spark: spark.read.parquet(data_path).selectExpr(
             'id', "try_variant_get(v, '$.s', 'timestamp') AS s",
@@ -1819,7 +1819,7 @@ def test_variant_combined_malformed_input_preserves_error(combined, value, metad
         return df.collect()
 
     conf = _combined_conf(combined, {'spark.sql.adaptive.enabled': 'false',
-                                     'spark.rapids.sql.incompatibleOps.enabled': 'true'})
+                                     'spark.cudf.sql.incompatibleOps.enabled': 'true'})
     assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
     assert_spark_exception(
         lambda: with_gpu_session(lambda spark: do_it(spark, require_gpu=True), conf=conf), error)

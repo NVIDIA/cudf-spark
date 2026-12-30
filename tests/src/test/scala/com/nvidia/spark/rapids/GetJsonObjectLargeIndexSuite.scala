@@ -17,16 +17,18 @@
 package com.nvidia.spark.rapids
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.GpuGetStructField
-import org.apache.spark.sql.rapids.catalyst.expressions.GpuEquivalentExpressions
+import org.apache.spark.sql.rapids.catalyst.expressions.{GpuEquivalentExpressions, GpuExpressionCombiner}
 import org.apache.spark.sql.rapids.shims.TrampolineConnectShims._
 import org.apache.spark.sql.types.StringType
 
 /**
  * Array indexes above Int.MaxValue are valid Spark paths and select nothing.
  * The GPU path used to throw while building the JNI instruction.
+ *
+ * Also covers how get_json_object expressions are combined.
  */
 class GetJsonObjectLargeIndexSuite extends SparkQueryCompareTestSuite {
 
@@ -89,6 +91,57 @@ class GetJsonObjectLargeIndexSuite extends SparkQueryCompareTestSuite {
     verifyCombinedPaths(Seq(
       "$[2147483648]" -> None,
       "$[9223372036854775807]" -> None))
+  }
+
+  test("the batch size of a combined extraction comes from the conf that is passed in") {
+    val jsonAttr = AttributeReference("j", StringType)()
+    val exprs = Seq("$.a", "$.b").map(path => GpuGetJsonObject(jsonAttr, GpuLiteral(path))(None, 0))
+    val Seq(passed, active) = Seq("1m", "2m").map { size =>
+      val conf = new SQLConf()
+      conf.setConfString(RapidsConf.GPU_BATCH_SIZE_BYTES.key, size)
+      conf
+    }
+    val replaced = SQLConf.withExistingConf(active) {
+      GpuEquivalentExpressions.replaceMultiExpressions(exprs, passed)
+    }
+    val multiGets = replaced.flatMap(_.collect { case m: GpuMultiGetJsonObject => m })
+    assert(multiGets.length == 2)
+    multiGets.foreach(m => assert(m.otherCopyArgs == Seq(1024L * 1024)))
+  }
+
+  test("combining the same get_json_object again does not see the earlier expressions") {
+    val jsonAttr = AttributeReference("j", StringType)()
+    val Seq(a, b, c) = Seq("$.a", "$.b", "$.c").map { path =>
+      GpuGetJsonObject(jsonAttr, GpuLiteral(path))(None, 0)
+    }
+    def combine(exprs: Expression*): Seq[Expression] =
+      GpuEquivalentExpressions.replaceMultiExpressions(exprs, new SQLConf())
+    def pathCounts(exprs: Seq[Expression]): Seq[Int] =
+      exprs.flatMap(_.collect { case m: GpuMultiGetJsonObject => m.paths.length })
+    assert(pathCounts(combine(a, b)) == Seq(2, 2))
+    Seq(a, b).foreach(e => assert(combine(e) == Seq(e)))
+    assert(pathCounts(combine(a, c)) == Seq(2, 2))
+    assert(pathCounts(combine(b, c)) == Seq(2, 2))
+  }
+
+  test("a get_json_object that saves its input for verification equals no other combiner") {
+    val jsonAttr = AttributeReference("j", StringType)()
+    val conf = new SQLConf()
+    def combiner(savePath: Option[String]): GpuExpressionCombiner =
+      GpuGetJsonObject(jsonAttr, GpuLiteral("$.a"))(savePath, 0).getCombiner(conf)
+    assert(combiner(None) == combiner(None))
+    assert(combiner(None).hashCode == combiner(None).hashCode)
+    // The expression takes the Hadoop conf of the session when it has a path to save to.
+    withCpuSparkSession { _ =>
+      val saving = Seq.fill(10)(combiner(Some("/not/written")))
+      assert(saving.forall(c => c == c && c.hashCode == c.hashCode))
+      // Compare directly too: a hash set checks the hashes before it calls equals.
+      assert(saving(0) != saving(1))
+      assert(saving.distinct.length == saving.length)
+      assert(saving.head != combiner(None) && combiner(None) != saving.head)
+      // They do not share one hash bucket.
+      assert(saving.map(_.hashCode).distinct.length > 1)
+    }
   }
 
   private def combinedProjectConf: SparkConf = new SparkConf()

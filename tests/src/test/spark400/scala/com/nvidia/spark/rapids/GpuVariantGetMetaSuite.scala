@@ -265,6 +265,20 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     }
   }
 
+  test("the GPU path has no leading zeros in its indexes and the CPU expression is unchanged") {
+    val expression = VariantGet(BoundReference(0, VariantType, nullable = true),
+      Literal("$[00].a[010]"), IntegerType, failOnError = false, timeZoneId = Some("UTC"))
+    val conf = new RapidsConf(Map(
+      RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
+      RapidsConf.INCOMPATIBLE_OPS.key -> "true"))
+    val meta = GpuOverrides.wrapExpr(expression, conf, None)
+    meta.tagForGpu()
+    assert(meta.canThisBeReplaced)
+    val gpu = meta.convertToGpu().asInstanceOf[GpuVariantGet]
+    assert(gpu.path == "$[0].a[10]")
+    assert(gpu.cpuFallback.path == expression.path)
+  }
+
   test("decimal support metadata reports the nonnegative-scale restriction") {
     val rule = GpuOverrides.expressions(classOf[VariantGet])
     val checks = rule.getChecks.get.asInstanceOf[ExprChecks]

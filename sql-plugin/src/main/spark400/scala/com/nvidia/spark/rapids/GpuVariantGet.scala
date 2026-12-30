@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, Expression, Literal,
   NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.catalyst.expressions.{GpuCombinable, GpuExpressionCombiner}
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DecimalType, DoubleType,
   FloatType, IntegerType, LongType, ShortType, StringType, TimestampType, VariantType}
@@ -100,6 +101,12 @@ case class GpuVariantGetMeta(
   }
 }
 
+/**
+ * Evaluates `try_variant_get`.
+ *
+ * @param path the path as `GpuVariantGet.parseSupportedPath` returns it, so that expressions that
+ *             read the same location have the same path; `cpuFallback` keeps the original one
+ */
 case class GpuVariantGet(
     child: Expression,
     path: String,
@@ -114,7 +121,8 @@ case class GpuVariantGet(
   override def nullable: Boolean = true
   override def hasSideEffects: Boolean = true
 
-  override def getCombiner(): GpuExpressionCombiner = new VariantGetCombiner(this)
+  override def getCombiner(conf: SQLConf): GpuExpressionCombiner =
+    new VariantGetCombiner(this, conf)
   // Malformed input raises Spark's error even from a try extraction.
   override def combineOnlyIfUnconditional: Boolean = true
 
@@ -162,6 +170,8 @@ object GpuVariantGet extends Logging {
   private val SupportedPath = ("^\\$(?:" + PathStepPattern + ")+$").r
   private val PathStep = PathStepPattern.r
   private val ArrayIndex = """\[([0-9]+)\]""".r
+  // The zeros that do not change an array index, with the bracket before them.
+  private val LeadingZeros = """\[0+(?=[0-9])""".r
 
   def isSupportedTargetType(dt: DataType): Boolean = dt match {
     case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType |
@@ -421,11 +431,15 @@ object GpuVariantGet extends Logging {
     case _ => None
   }
 
+  /**
+   * Returns the path if it is supported, without leading zeros in its array indexes, so that two
+   * paths read the same location only if they are equal.
+   */
   def parseSupportedPath(path: String): Option[String] = {
     val validIndexes =
       ArrayIndex.findAllMatchIn(path).forall(index => Try(index.group(1).toInt).isSuccess)
     if (SupportedPath.pattern.matcher(path).matches && validIndexes) {
-      Some(path)
+      Some(LeadingZeros.replaceAllIn(path, "["))
     } else {
       None
     }

@@ -21,7 +21,8 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq, Expression}
-import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuDecimalMultiply, GpuGreaterThan, GpuLessThanOrEqual, GpuMultiply, GpuOr, GpuSqrt, GpuSubtract}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuAbs, GpuAdd, GpuAnd, GpuContains, GpuDecimalMultiply, GpuGreaterThan, GpuLessThanOrEqual, GpuMultiply, GpuOr, GpuSqrt, GpuSubtract}
 import org.apache.spark.sql.rapids.aggregate.GpuExtractChunk32
 import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringType}
 
@@ -30,6 +31,7 @@ import org.apache.spark.sql.types.{DecimalType, DoubleType, IntegerType, StringT
  * and changed to use GPU expressions.
  */
 class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
+  private val andOr = Seq[(Expression, Expression) => Expression](GpuAnd(_, _), GpuOr(_, _))
 
   test("Gpu Expression Equivalence - basic") {
     val equivalence = new GpuEquivalentExpressions
@@ -592,28 +594,76 @@ class GpuEquivalentExpressionsSuite extends AnyFunSuite with Logging {
       val sum = GpuAdd(left, right, failOnError = ansi)()
       (sum, GpuGreaterThan(sum, GpuLiteral(0)))
     }
-    Seq[(Expression, Expression) => Expression](GpuAnd(_, _), GpuOr(_, _)).foreach { op =>
-      Seq(true, false).foreach { ansi =>
-        val (first, isFirst) = compare(a, GpuLiteral(1), ansi)
-        val (second, isSecond) = compare(b, GpuLiteral(2), ansi)
-        val (third, isThird) = compare(a, b, ansi)
-        // A chain nested to the left, one nested to the right, and one in a condition.
-        Seq(op(op(isFirst, isSecond), isThird), op(isFirst, op(isSecond, isThird)),
-          GpuIf(op(isFirst, op(isSecond, isThird)), a, b)).foreach { expr =>
-          withClue(s"ansi=$ansi $expr") {
-            val all = new GpuEquivalentExpressions
-            all.addExprTree(expr)
-            assert(Seq(first, second, third).forall(all.getExprState(_).isDefined))
-            val always = new GpuEquivalentExpressions(skipLazyOperands = true)
-            always.addExprTree(expr)
-            assert(always.getExprState(first).isDefined)
-            // Without side effects, both operands are evaluated for every row.
-            assert(always.getExprState(second).isDefined == !ansi)
-            assert(always.getExprState(third).isDefined == !ansi)
-          }
+    val flags = Seq(true, false)
+    for (op <- andOr; ansi1 <- flags; ansi2 <- flags; ansi3 <- flags) {
+      val (first, isFirst) = compare(a, GpuLiteral(1), ansi1)
+      val (second, isSecond) = compare(b, GpuLiteral(2), ansi2)
+      val (third, isThird) = compare(a, b, ansi3)
+      // Only the side effects of a right operand matter, and not those of the left one. In a chain
+      // nested to the right, the second and third are one right operand.
+      val toRight = op(isFirst, op(isSecond, isThird))
+      Seq(
+        (op(op(isFirst, isSecond), isThird), !ansi2, !ansi3),
+        (toRight, !ansi2 && !ansi3, !ansi2 && !ansi3),
+        (GpuIf(toRight, a, b), !ansi2 && !ansi3, !ansi2 && !ansi3)
+      ).foreach { case (expr, hasSecond, hasThird) =>
+        withClue(s"ansi=($ansi1, $ansi2, $ansi3) $expr") {
+          val all = new GpuEquivalentExpressions
+          all.addExprTree(expr)
+          assert(Seq(first, second, third).forall(all.getExprState(_).isDefined))
+          val always = new GpuEquivalentExpressions(skipLazyOperands = true)
+          always.addExprTree(expr)
+          assert(always.getExprState(first).isDefined)
+          assert(always.getExprState(second).isDefined == hasSecond)
+          assert(always.getExprState(third).isDefined == hasThird)
+          // Whichever way the operands are searched, a lazy one is noticed.
+          Seq(all, always).foreach(e => assert(e.hasLazyOperand == (ansi2 || ansi3)))
         }
       }
     }
+  }
+
+  test("Right operands of GpuAnd and GpuOr in both branches of GpuIf are skipped on request") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val first = GpuAdd(a, GpuLiteral(1), failOnError = true)()
+    val second = GpuAdd(b, GpuLiteral(2), failOnError = true)()
+    def isPositive(e: Expression): Expression = GpuGreaterThan(e, GpuLiteral(0))
+    def isNotPositive(e: Expression): Expression = GpuLessThanOrEqual(e, GpuLiteral(0))
+    andOr.foreach { op =>
+      // Every row evaluates `first`, in one branch or the other. It may not evaluate `second`,
+      // although that is in both branches too.
+      val expr = GpuIf(GpuGreaterThan(a, b), op(isPositive(first), isPositive(second)),
+        op(isNotPositive(first), isNotPositive(second)))
+      withClue(expr) {
+        val all = new GpuEquivalentExpressions
+        all.addExprTree(expr)
+        assert(Seq(first, second).forall(all.getExprState(_).isDefined))
+        val always = new GpuEquivalentExpressions(skipLazyOperands = true)
+        always.addExprTree(expr)
+        assert(always.getExprState(first).isDefined)
+        assert(always.getExprState(second).isEmpty)
+        assert(all.hasLazyOperand && always.hasLazyOperand)
+      }
+    }
+  }
+
+  test("A GpuContains with a target per row equals no other combiner") {
+    val s = AttributeReference("s", StringType)()
+    val conf = new SQLConf()
+    val literal = GpuContains(s, GpuLiteral("x"))
+    val perRow = GpuContains(s, AttributeReference("t", StringType)())
+    assert(literal.getCombiner(conf) == literal.getCombiner(conf))
+    assert(literal.getCombiner(conf).hashCode == literal.getCombiner(conf).hashCode)
+    val combiners = Seq.fill(10)(perRow.getCombiner(conf))
+    assert(combiners.forall(c => c == c && c.hashCode == c.hashCode))
+    // Compare directly too: a hash set checks the hashes before it calls equals.
+    assert(combiners(0) != combiners(1))
+    assert(combiners.distinct.length == combiners.length)
+    assert(combiners.head != literal.getCombiner(conf))
+    assert(literal.getCombiner(conf) != combiners.head)
+    // They do not share one hash bucket.
+    assert(combiners.map(_.hashCode).distinct.length > 1)
   }
 
   test("Get Expression Tiers: GpuCoalesce no side effects") {
