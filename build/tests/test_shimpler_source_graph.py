@@ -98,6 +98,8 @@ class SourceGraphTest(unittest.TestCase):
                                 '353', '352', '351', '350']
         self.assertEqual(source_lineage(root_graph, '359'), expected_359_lineage)
         self.assertEqual(source_lineage(scala_213_graph, '359'), expected_359_lineage)
+        self.assertEqual(source_lineage(root_graph, '3510'), ['3510'] + expected_359_lineage)
+        self.assertEqual(source_lineage(scala_213_graph, '3510'), ['3510'] + expected_359_lineage)
         self.assertNotIn('402', root_graph)
         self.assertNotIn('500', root_graph)
         self.assertEqual(source_lineage(scala_213_graph, '402'), ['402', '401', '400'])
@@ -110,7 +112,7 @@ class SourceGraphTest(unittest.TestCase):
                          ['412', '411', '404', '403', '402', '401', '400'])
         self.assertEqual(source_lineage(scala_213_graph, '413'),
                          ['413', '412', '411', '404', '403', '402', '401', '400'])
-        self.assertEqual(source_lineage(scala_213_graph, '500'), ['500', '420'])
+        self.assertEqual(source_lineage(scala_213_graph, '500'), ['500', '421', '420'])
 
 
 if __name__ == '__main__':

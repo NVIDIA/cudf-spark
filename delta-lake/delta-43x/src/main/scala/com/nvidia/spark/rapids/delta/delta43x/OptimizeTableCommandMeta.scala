@@ -17,15 +17,11 @@
 package com.nvidia.spark.rapids.delta.delta43x
 
 import com.nvidia.spark.rapids.{DataFromReplacementRule, RapidsConf, RapidsMeta}
-import com.nvidia.spark.rapids.delta.RapidsDeltaUtils
 import com.nvidia.spark.rapids.delta.common.OptimizeTableCommandMetaBase
 
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.commands.{DeletionVectorUtils, DeltaCommand,
-  OptimizeTableCommand}
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.commands.{DeltaCommand, OptimizeTableCommand}
 import org.apache.spark.sql.delta.rapids.GpuOptimizeTableCommand
-import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.command.RunnableCommand
 
 class OptimizeTableCommandMeta(
@@ -41,31 +37,7 @@ class OptimizeTableCommandMeta(
     DeltaCmdProxy.getDeltaTable(cmd.child, "OPTIMIZE").deltaLog
   }
 
-  override def tagSelfForGpu(): Unit = {
-    if (!conf.isDeltaWriteEnabled) {
-      willNotWorkOnGpu("Delta Lake output acceleration has been disabled. To enable set " +
-        s"${RapidsConf.ENABLE_DELTA_WRITE} to true")
-    }
-
-    val deltaLog = getDeltaLogForOptimize()
-    val snapshot = deltaLog.unsafeVolatileSnapshot
-
-    if (DeletionVectorUtils.deletionVectorsWritable(snapshot) &&
-        cmd.conf.getConf(DeltaSQLConf.DELETE_USE_PERSISTENT_DELETION_VECTORS)) {
-      willNotWorkOnGpu("Deletion vectors are not supported on GPU")
-    }
-
-    if (cmd.zOrderBy.nonEmpty) {
-      willNotWorkOnGpu("Z-Order optimize is not supported on GPU")
-    }
-
-    RapidsDeltaUtils.tagForDeltaWrite(
-      this,
-      snapshot.schema,
-      Some(deltaLog),
-      Map.empty,
-      SparkSession.active)
-
+  override protected def tagSnapshotForGpu(snapshot: Snapshot): Unit = {
     if (snapshot.isCatalogOwned) {
       willNotWorkOnGpu("Delta 4.3 requires catalog-managed OPTIMIZE to run on CPU")
     }

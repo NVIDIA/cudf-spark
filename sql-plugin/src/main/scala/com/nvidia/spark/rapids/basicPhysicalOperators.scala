@@ -37,7 +37,7 @@ import com.nvidia.spark.rapids.shims._
 
 import org.apache.spark.{InterruptibleIterator, Partition, SparkContext, TaskContext}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, RangePartitioning, SinglePartition, UnknownPartitioning}
@@ -45,6 +45,7 @@ import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SampleExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionRetryable
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -62,16 +63,18 @@ class GpuProjectExecMeta(
 
   override def convertToGpu(): GpuExec = {
     // Force list to avoid recursive Java serialization of lazy list Seq implementation
-    val gpuExprs = childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList
+    val gpuExprs = GpuNativeExpressionPlanner.wrapProjectList(
+      childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList, conf)
     val gpuChild = childPlans.head.convertIfNeeded()
     val projectList = GpuProjectAstPlanner.wrapProjectOutputs(
       gpuExprs, proj.conf, conf.isProjectAstEnabled, conf.isProjectAstJitEnabled)
         .map(_.asInstanceOf[NamedExpression]).toList
-    // Report original eligibility here and final backend selection after tiering.
-    if (conf.shouldExplain && conf.isProjectAstEnabled) {
+    // Report original eligibility here and final backend selection after tiering. These outputs
+    // run on the GPU either way, so NOT_ON_GPU does not report them.
+    if (conf.shouldExplainAll && conf.isProjectAstEnabled) {
       val legacyExplain = childExprs.iterator.zip(projectList.iterator).flatMap {
         case (meta, expression) if GpuAstJitExpression.extractTopLevel(expression).isEmpty =>
-          Some(meta.explainAst(conf.shouldExplainAll)).filter(_.nonEmpty)
+          Some(meta.explainAst(all = true)).filter(_.nonEmpty)
               .map(explanation => s"  Legacy Project AST eligibility:\n$explanation")
         case _ => None
       }
@@ -218,8 +221,15 @@ object GpuProjectExec {
    */
   def projectAndCloseWithRetrySingleBatch(sb: SpillableColumnarBatch,
       boundExprs: Seq[Expression]): ColumnarBatch = {
+    projectAndCloseWithRetrySingleBatch(sb, boundExprs, hasRetryables = true)
+  }
+
+  private[rapids] def projectAndCloseWithRetrySingleBatch(
+      sb: SpillableColumnarBatch,
+      boundExprs: Seq[Expression],
+      hasRetryables: Boolean): ColumnarBatch = {
     withResource(sb) { _ =>
-      projectWithRetrySingleBatch(sb, boundExprs)
+      projectWithRetrySingleBatch(sb, boundExprs, hasRetryables)
     }
   }
 
@@ -232,6 +242,13 @@ object GpuProjectExec {
    */
   def projectWithRetrySingleBatch(sb: SpillableColumnarBatch,
       boundExprs: Seq[Expression]): ColumnarBatch = {
+    projectWithRetrySingleBatch(sb, boundExprs, hasRetryables = true)
+  }
+
+  private[rapids] def projectWithRetrySingleBatch(
+      sb: SpillableColumnarBatch,
+      boundExprs: Seq[Expression],
+      hasRetryables: Boolean): ColumnarBatch = {
     // For retryable expressions, use split-retry: on GPU OOM, halve the input
     // batch by rows and re-run on each half. This recovers from cuDF-internal
     // scratch allocations that the pre-split estimator cannot see (e.g. regex
@@ -241,8 +258,12 @@ object GpuProjectExec {
     // withRetryNoSplit path: non-retryable expressions are computed once on the
     // full input batch and stitched row-by-row to the retryable results.
     if (RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get) &&
-        boundExprs.forall(_.asInstanceOf[GpuExpression].retryable)) {
-      val retryables = GpuExpressionsUtils.collectRetryables(boundExprs)
+        boundExprs.forall(_.asInstanceOf[GpuExpression].splitRetryable)) {
+      val retryables = if (hasRetryables) {
+        GpuExpressionsUtils.collectRetryables(boundExprs)
+      } else {
+        Seq.empty
+      }
       // runWithSplitRetry takes ownership of the SpillableColumnarBatch; bump
       // the ref count so the caller (which is responsible for closing `sb`,
       // per this method's contract) doesn't double-close it.
@@ -253,12 +274,37 @@ object GpuProjectExec {
     // These cannot be retried.
     val (retryableExprs, notRetryableExprs) = boundExprs.partition(
       _.asInstanceOf[GpuExpression].retryable)
-    val retryables = GpuExpressionsUtils.collectRetryables(retryableExprs)
+
+    if (notRetryableExprs.nonEmpty && retryableExprs.isEmpty) {
+      val notRetryableInnerRetryables = if (hasRetryables) {
+        GpuExpressionsUtils.collectRetryables(notRetryableExprs)
+      } else {
+        Seq.empty
+      }
+      return withResource(sb.getColumnarBatch()) { cb =>
+        GpuExpressionRetryable.withNoRetryContext(notRetryableInnerRetryables) {
+          project(cb, notRetryableExprs)
+        }
+      }
+    }
+
+    val retryables = if (hasRetryables) {
+      GpuExpressionsUtils.collectRetryables(retryableExprs)
+    } else {
+      Seq.empty
+    }
 
     val snd = if (notRetryableExprs.nonEmpty) {
+      val notRetryableInnerRetryables = if (hasRetryables) {
+        GpuExpressionsUtils.collectRetryables(notRetryableExprs)
+      } else {
+        Seq.empty
+      }
       withResource(sb.getColumnarBatch()) { cb =>
-        Some(SpillableColumnarBatch(project(cb, notRetryableExprs),
-          SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+        GpuExpressionRetryable.withNoRetryContext(notRetryableInnerRetryables) {
+          Some(SpillableColumnarBatch(project(cb, notRetryableExprs),
+            SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+        }
       }
     } else {
       None
@@ -267,37 +313,50 @@ object GpuProjectExec {
     withResource(snd) { snd =>
       RmmRapidsRetryIterator.withRetryNoSplit {
         retryables.foreach(_.checkpoint())
-        val retryableResults = withResource(sb.getColumnarBatch()) { cb =>
-          withRestoreOnRetry(retryables) {
+        // Keep reading back `snd` inside `withRestoreOnRetry`: if readback throws a
+        // retryable OOM after `retryables` already advanced state, their checkpoint
+        // must be restored before the next retry attempt.
+        withRestoreOnRetry(retryables) {
+          val retryableResults = withResource(sb.getColumnarBatch()) { cb =>
             // For now we are just going to run all of these and deal with losing work...
             project(cb, retryableExprs)
           }
-        }
-        if (snd.isEmpty) {
-          // We are done and the order should be the same so we don't need to do anything...
-          retryableResults
-        } else {
-          // There was a mix of retryable and non-retryable expressions.
-          withResource(retryableResults) { _ =>
-            withResource(snd.get.getColumnarBatch()) { nd =>
-              var ndAt = 0
-              var retryableAt = 0
-              val outputColumns = ArrayBuffer[ColumnVector]()
-              boundExprs.foreach { expr =>
-                if (expr.asInstanceOf[GpuExpression].retryable) {
-                  outputColumns += retryableResults.column(retryableAt)
-                  retryableAt += 1
-                } else {
-                  outputColumns += nd.column(ndAt)
-                  ndAt += 1
-                }
+          if (snd.isEmpty) {
+            // We are done and the order should be the same so we don't need to do anything...
+            retryableResults
+          } else {
+            // There was a mix of retryable and non-retryable expressions.
+            withResource(retryableResults) { _ =>
+              withResource(snd.get.getColumnarBatch()) { nd =>
+                stitchMixedProjectResults(boundExprs, retryableResults, nd, sb.numRows())
               }
-              GpuColumnVector.incRefCounts(new ColumnarBatch(outputColumns.toArray, sb.numRows()))
             }
           }
         }
       }
     }
+  }
+
+  private def stitchMixedProjectResults(
+      boundExprs: Seq[Expression],
+      retryableResults: ColumnarBatch,
+      nonRetryableResults: ColumnarBatch,
+      numRows: Int): ColumnarBatch = {
+    var ndAt = 0
+    var retryableAt = 0
+    var outAt = 0
+    val outputColumns = new Array[ColumnVector](boundExprs.length)
+    boundExprs.foreach { expr =>
+      if (expr.asInstanceOf[GpuExpression].retryable) {
+        outputColumns(outAt) = retryableResults.column(retryableAt)
+        retryableAt += 1
+      } else {
+        outputColumns(outAt) = nonRetryableResults.column(ndAt)
+        ndAt += 1
+      }
+      outAt += 1
+    }
+    GpuColumnVector.incRefCounts(new ColumnarBatch(outputColumns, numRows))
   }
 
   /**
@@ -360,6 +419,55 @@ object GpuProjectExec {
       // its own finally block, so do not wrap the concat call in closeOnExcept.
       ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(batches, outputTypes)
     }
+  }
+
+  private[rapids] def execute(plan: GpuProjectExec): RDD[ColumnarBatch] = {
+    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val numPreSplit = plan.gpuLongMetric(KEY_NUM_PRE_SPLIT)
+    val conf = plan.conf
+    val boundProjectList = GpuBindReferences.bindGpuReferencesTiered(
+      plan.projectList, plan.child.output, conf, plan.allMetrics,
+      enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
+      enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
+    val enablePreSplit = plan.enablePreSplit
+    val rdd = plan.child.executeColumnar()
+    // Use mapPartitionsNoClean's parent partition index so that when a downstream
+    // coalesce/union wraps this RDD, our lambda fires once per parent partition
+    // with that parent's index. GpuNondeterministic expressions
+    // (spark_partition_id / monotonically_increasing_id / rand) are reseeded
+    // per parent partition so their values stay stable across coalesce/union
+    // (SPARK-14393, #14156).
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
+      boundProjectList.initializeNondeterministic(partIndex)
+      val maybeSplitIter = if (enablePreSplit) {
+        new PreProjectSplitIterator(iter, boundProjectList, opTime, numPreSplit)
+      } else {
+        iter
+      }
+      // The streaming entry owns `sb` and may emit multiple pieces per input
+      // only when this project is allowed to change batch boundaries.
+      // Wrap next() so lazy projection work is counted in the project metric.
+      maybeSplitIter.flatMap { split =>
+        val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
+          val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+          boundProjectList.projectAndCloseStreamingWithSplitRetry(
+            sb, allowMultipleOutputBatches = enablePreSplit)
+        }
+        new Iterator[ColumnarBatch] {
+          override def hasNext: Boolean = pieces.hasNext
+          override def next(): ColumnarBatch = {
+            val ret = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
+              pieces.next()
+            }
+            numOutputBatches += 1
+            numOutputRows += ret.numRows()
+            ret
+          }
+        }
+      }
+    })
   }
 }
 
@@ -897,55 +1005,8 @@ case class GpuProjectExec(
       DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
     CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
 
-  override def internalDoExecuteColumnar() : RDD[ColumnarBatch] = {
-    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val numPreSplit = gpuLongMetric(KEY_NUM_PRE_SPLIT)
-    
-    val boundProjectList = GpuBindReferences.bindGpuReferencesTiered(
-      projectList, child.output, conf, allMetrics,
-      enableAst = RapidsConf.ENABLE_PROJECT_AST.get(conf),
-      enableAstJit = RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf))
-    val localEnablePreSplit = enablePreSplit
-
-    val rdd = child.executeColumnar()
-    // Use mapPartitionsWithIndex (not mapPartitions) so that when a downstream
-    // coalesce/union wraps this RDD, our lambda fires once per parent partition
-    // with that parent's index. GpuNondeterministic expressions
-    // (spark_partition_id / monotonically_increasing_id / rand) are reseeded
-    // per parent partition so their values stay stable across coalesce/union
-    // (SPARK-14393, #14156).
-    rdd.mapPartitionsWithIndex { (partIndex, iter) =>
-      GpuNondeterministic.initializeAll(boundProjectList.exprTiers.flatten, partIndex)
-      val maybeSplitIter = if (localEnablePreSplit) {
-        new PreProjectSplitIterator(iter, boundProjectList, opTime, numPreSplit)
-      } else {
-        iter
-      }
-      // The streaming entry owns `sb` and may emit multiple pieces per input
-      // only when this project is allowed to change batch boundaries.
-      // Wrap next() so lazy projection work is counted in the project metric.
-      maybeSplitIter.flatMap { split =>
-        val pieces = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-          val sb = SpillableColumnarBatch(split, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-          boundProjectList.projectAndCloseStreamingWithSplitRetry(
-            sb, allowMultipleOutputBatches = localEnablePreSplit)
-        }
-        new Iterator[ColumnarBatch] {
-          override def hasNext: Boolean = pieces.hasNext
-          override def next(): ColumnarBatch = {
-            val ret = NvtxIdWithMetrics(NvtxRegistry.PROJECT_EXEC, opTime) {
-              pieces.next()
-            }
-            numOutputBatches += 1
-            numOutputRows += ret.numRows()
-            ret
-          }
-        }
-      }
-    }
-  }
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
+    GpuProjectExec.execute(this)
 }
 
 /**
@@ -976,11 +1037,26 @@ case class GpuProjectExec(
   }
 
   /**
+   * Initialize all `GpuNondeterministic` expressions across all tiers for `partitionIndex`.
+   */
+  def initializeNondeterministic(partitionIndex: Int): Unit = {
+    exprTiers.foreach { tier =>
+      GpuNondeterministic.initializeAll(tier, partitionIndex)
+    }
+  }
+
+  /**
    * Is everything retryable. This can help with reliability in the common case.
    */
   lazy val areAllRetryable = !exprTiers.exists { tier =>
     tier.exists { expr =>
       !expr.retryable
+    }
+  }
+
+  lazy val areAllSplitRetryable: Boolean = !exprTiers.exists { tier =>
+    tier.exists { expr =>
+      !expr.splitRetryable
     }
   }
 
@@ -1034,7 +1110,7 @@ case class GpuProjectExec(
       // If all of the expressions are retryable we can just run everything and retry it
       // at the top level. If some things are not retryable we need to split them up and
       // do the processing in a way that makes it so retries are more likely to succeed.
-      if (RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get)) {
+      if (areAllSplitRetryable && RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get)) {
         // Split-retry path: on GPU OOM, halve the input batch by rows and
         // re-run the projection on each half. runWithSplitRetry takes
         // ownership of the SpillableColumnarBatch and closes it; if the
@@ -1060,6 +1136,7 @@ case class GpuProjectExec(
         }
       }
     } else {
+      val hasRetryables = retryables.nonEmpty
       @tailrec
       def recurse(
           boundExprs: Seq[Seq[GpuExpression]],
@@ -1069,9 +1146,9 @@ case class GpuProjectExec(
         case exprSet :: tail =>
           val projectSb = NvtxRegistry.PROJECT_TIER {
             val projectResult = if (recurseCloseInputBatch) {
-              GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprSet)
+              GpuProjectExec.projectAndCloseWithRetrySingleBatch(sb, exprSet, hasRetryables)
             } else {
-              GpuProjectExec.projectWithRetrySingleBatch(sb, exprSet)
+              GpuProjectExec.projectWithRetrySingleBatch(sb, exprSet, hasRetryables)
             }
             SpillableColumnarBatch(projectResult, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
           }
@@ -1113,7 +1190,7 @@ case class GpuProjectExec(
       sb: SpillableColumnarBatch,
       allowMultipleOutputBatches: Boolean): Iterator[ColumnarBatch] = closeOnExcept(sb) { _ =>
     if (allowMultipleOutputBatches &&
-        areAllRetryable &&
+        areAllSplitRetryable &&
         RapidsConf.PROJECT_SPLIT_RETRY_ENABLED.get(SQLConf.get)) {
       GpuProjectExec.runStreamingWithSplitRetry(sb, retryables, project(_))
     } else {
@@ -1191,13 +1268,37 @@ object GpuFilter {
       numOutputRows: GpuMetric,
       numOutputBatches: GpuMetric,
       filterTime: GpuMetric): Iterator[ColumnarBatch] = {
-    if (boundCondition.areAllRetryable) {
+    if (boundCondition.areAllSplitRetryable) {
       val sb = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
       filterAndCloseWithRetry(sb, boundCondition, numOutputRows, numOutputBatches, filterTime)
+    } else if (boundCondition.areAllRetryable) {
+      val sb = SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+      filterAndCloseWithRetryNoSplit(sb, boundCondition, numOutputRows, numOutputBatches,
+        filterTime)
     } else {
       filterAndCloseNoRetry(batch, boundCondition, numOutputRows, numOutputBatches,
         filterTime)
     }
+  }
+
+  private def filterAndCloseWithRetryNoSplit(input: SpillableColumnarBatch,
+      boundCondition: GpuTieredProject,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric): Iterator[ColumnarBatch] = {
+    val filteredBatch = withRetryNoSplit(input) { sb =>
+      boundCondition.retryables.foreach(_.checkpoint())
+      withResource(sb.getColumnarBatch()) { cb =>
+        withRestoreOnRetry(boundCondition.retryables) {
+          NvtxIdWithMetrics(NvtxRegistry.FILTER_BATCH, opTime) {
+            GpuFilter(cb, boundCondition)
+          }
+        }
+      }
+    }
+    numOutputRows += filteredBatch.numRows()
+    numOutputBatches += 1
+    Seq(filteredBatch).toIterator
   }
 
   private def filterAndCloseNoRetry(batch: ColumnarBatch,
@@ -1207,7 +1308,9 @@ object GpuFilter {
       filterTime: GpuMetric): Iterator[ColumnarBatch] = {
     NvtxIdWithMetrics(NvtxRegistry.FILTER_BATCH, filterTime) {
       val filteredBatch = withResource(batch) { batch =>
-        GpuFilter(batch, boundCondition)
+        GpuExpressionRetryable.withNoRetryContext(boundCondition.retryables) {
+          GpuFilter(batch, boundCondition)
+        }
       }
       numOutputBatches += 1
       numOutputRows += filteredBatch.numRows()
@@ -1315,6 +1418,27 @@ object GpuFilter {
     val checkedFilterMask = computeCheckedFilterMask(boundCondition, batch)
     doFilter(checkedFilterMask, batch)
   }
+
+  private[rapids] def execute(plan: GpuFilterExec): RDD[ColumnarBatch] = {
+    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val rdd = plan.child.executeColumnar()
+    val boundCondition = GpuBindReferences.bindGpuReferencesTiered(
+      Seq(plan.condition), plan.child.output, plan.conf, plan.allMetrics)
+    // Mirrors GpuProjectExec: use mapPartitionsNoClean's parent partition index
+    // so that when a downstream coalesce/union wraps this RDD, our lambda fires
+    // once per parent partition with that parent's index. GpuNondeterministic
+    // expressions inside the filter condition (e.g. rand(seed)) are reseeded
+    // per parent partition so their values stay stable across coalesce/union
+    // (SPARK-14393, #14156).
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
+      boundCondition.initializeNondeterministic(partIndex)
+      iter.flatMap { batch =>
+        GpuFilter.filterAndClose(batch, boundCondition, numOutputRows, numOutputBatches, opTime)
+      }
+    })
+  }
 }
 
 case class GpuFilterExecMeta(
@@ -1324,7 +1448,8 @@ case class GpuFilterExecMeta(
   rule: DataFromReplacementRule
 ) extends SparkPlanMeta[FilterExec](filter, conf, parentMetaOpt, rule) {
   override def convertToGpu(): GpuExec = {
-    GpuFilterExec(childExprs.head.convertToGpu(),
+    GpuFilterExec(
+      GpuNativeExpressionPlanner.wrapExpression(childExprs.head.convertToGpu(), conf),
       childPlans.head.convertIfNeeded())()
   }
 }
@@ -1374,27 +1499,8 @@ case class GpuFilterExec(
   override val outputRowsLevel: MetricsLevel = ESSENTIAL_LEVEL
   override val outputBatchesLevel: MetricsLevel = MODERATE_LEVEL
 
-  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val rdd = child.executeColumnar()
-    val boundCondition = GpuBindReferences.bindGpuReferencesTiered(Seq(condition), child.output,
-      conf, allMetrics)
-    // Mirrors GpuProjectExec: mapPartitionsWithIndex (not flatMap) so that
-    // when a downstream coalesce/union wraps this RDD, our lambda fires once
-    // per parent partition with that parent's index. GpuNondeterministic
-    // expressions inside the filter condition (e.g. rand(seed)) are reseeded
-    // per parent partition so their values stay stable across coalesce/union
-    // (SPARK-14393, #14156).
-    rdd.mapPartitionsWithIndex { (partIndex, iter) =>
-      GpuNondeterministic.initializeAll(boundCondition.exprTiers.flatten, partIndex)
-      iter.flatMap { batch =>
-        GpuFilter.filterAndClose(batch, boundCondition, numOutputRows,
-          numOutputBatches, opTime)
-      }
-    }
-  }
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
+    GpuFilter.execute(this)
 }
 
 class GpuSampleExecMeta(
@@ -1765,7 +1871,22 @@ case class GpuRangeExec(
 }
 
 
-case class GpuUnionExec(children: Seq[SparkPlan]) extends ShimSparkPlan with GpuExec {
+object GpuUnionExec {
+  // GpuUnionExecShim implementations retain Spark's SQLConf-based API. Use a private snapshot
+  // that always enables partitioning when this node was stamped non-plain, rather than consulting
+  // the live session conf again.
+  private lazy val partitioningAwareUnionConf = {
+    val snapshot = new SQLConf()
+    snapshot.setConfString("spark.sql.unionOutputPartitioning", "true")
+    snapshot
+  }
+}
+
+case class GpuUnionExec(children: Seq[SparkPlan])(
+    val isPlainUnion: Boolean) extends ShimSparkPlan with GpuExec {
+
+  override def otherCopyArgs: Seq[AnyRef] =
+    Seq[AnyRef](isPlainUnion.asInstanceOf[java.lang.Boolean])
 
   // updating nullability to make all the children consistent
   override def output: Seq[Attribute] = {
@@ -1783,7 +1904,12 @@ case class GpuUnionExec(children: Seq[SparkPlan]) extends ShimSparkPlan with Gpu
   }
 
   override def outputPartitioning: Partitioning =
-    GpuUnionExecShim.getOutputPartitioning(children, output, conf)
+    if (isPlainUnion) {
+      UnknownPartitioning(0)
+    } else {
+      GpuUnionExecShim.getOutputPartitioning(
+        children, output, GpuUnionExec.partitioningAwareUnionConf)
+    }
 
   // The smallest of our children
   override def outputBatching: CoalesceGoal =
@@ -1795,11 +1921,16 @@ case class GpuUnionExec(children: Seq[SparkPlan]) extends ShimSparkPlan with Gpu
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
+    // Read this before creating child RDDs. A child such as an adaptive cache scan can sharpen
+    // its partitioning when executed, but this invocation must build the same union RDD that its
+    // caller observed from outputPartitioning.
+    val partitioning = outputPartitioning
+    val rdds = children.map(_.executeColumnar())
 
     GpuUnionExecShim.unionColumnarRdds(
       sparkContext,
-      children.map(_.executeColumnar()),
-      outputPartitioning,
+      rdds,
+      partitioning,
       numOutputRows,
       numOutputBatches)
   }

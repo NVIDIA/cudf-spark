@@ -227,7 +227,7 @@ class GpuDeltaParquetFileFormatBase2(
       options)
   }
 
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
@@ -237,7 +237,7 @@ class GpuDeltaParquetFileFormatBase2(
       hadoopConf: Configuration,
       metrics: Map[String, GpuMetric])
   : PartitionedFile => Iterator[InternalRow] = {
-    super.buildReaderWithPartitionValuesAndMetrics(
+    super.buildReaderWithConstantValuesAndMetrics(
       sparkSession,
       dataSchema,
       partitionSchema,
@@ -273,11 +273,12 @@ class GpuDeltaParquetFileFormatBase2(
       metrics.get(FILTER_TIME).foreach {
         _ += (System.nanoTime() - startTime)
       }
+      metrics.get(ROW_GROUPS_FETCHED).foreach(_ += singleFileInfo.numRowGroups)
       new DeltaParquetPartitionReader(fileIO, conf, file, singleFileInfo.filePath,
         singleFileInfo.blocks, singleFileInfo.schema, isCaseSensitive, readDataSchema,
-        debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows, maxReadBatchSizeBytes,
-        targetSizeBytes, useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes,
-        skipReadEstimate, compressCfg,
+        partitionSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
+        maxReadBatchSizeBytes, targetSizeBytes, useChunkedReader,
+        maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate, compressCfg,
         metrics, singleFileInfo.dateRebaseMode, singleFileInfo.timestampRebaseMode,
         singleFileInfo.hasInt96Timestamps, readUseFieldId)
     }
@@ -292,6 +293,7 @@ class GpuDeltaParquetFileFormatBase2(
       clippedParquetSchema: MessageType,
       override val isSchemaCaseSensitive: Boolean,
       readDataSchema: StructType,
+      partitionSchema: StructType,
       debugDumpPrefix: Option[String],
       debugDumpAlways: Boolean,
       maxReadBatchSizeRows: Integer,
@@ -307,28 +309,29 @@ class GpuDeltaParquetFileFormatBase2(
       hasInt96Timestamps: Boolean,
       useFieldId: Boolean) extends AbstractParquetPartitionReader(
     fileIO, conf, split, filePath, clippedBlocks, clippedParquetSchema, isSchemaCaseSensitive,
-    readDataSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows, maxReadBatchSizeBytes,
-    skipReadEstimate, compressCfg, execMetrics, useFieldId) {
+    readDataSchema, partitionSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
+    maxReadBatchSizeBytes, targetBatchSizeBytes, skipReadEstimate, compressCfg, execMetrics,
+    useFieldId) {
 
     override protected def computeNumRowsAlive(
         totalNumRows: Long,
-        chunkedBlocks: Seq[BlockMetaData]): Int = {
+        chunkedBlocks: Seq[BlockMetaData]): Long = {
       if (totalNumRows == 0 || tablePath.isEmpty) {
-        Math.toIntExact(totalNumRows)
+        totalNumRows
       } else {
         val dvDescriptorOpt = split.otherConstantMetadataColumnValues
           .get(FILE_ROW_INDEX_FILTER_ID_ENCODED).asInstanceOf[Option[String]]
         val filterTypeOpt = split.otherConstantMetadataColumnValues
           .get(FILE_ROW_INDEX_FILTER_TYPE).asInstanceOf[Option[RowIndexFilterType]]
         if (dvDescriptorOpt.isEmpty && filterTypeOpt.isEmpty) {
-          Math.toIntExact(totalNumRows)
+          totalNumRows
         } else {
           withResource(RapidsDeletionVectors.loadDeletionVector(
               fileIO, dvDescriptorOpt, filterTypeOpt, tablePath.get)) { serializedBitmap =>
             val (rowGroupOffsets, rowGroupNumRows) =
               RapidsDeletionVectors.getRowGroupMetadata(chunkedBlocks)
-            Math.toIntExact(computeNumRowsAliveWithDeletionVector(serializedBitmap, filterTypeOpt,
-              rowGroupOffsets, rowGroupNumRows, maxReadBatchSizeRows))
+            computeNumRowsAliveWithDeletionVector(serializedBitmap, filterTypeOpt,
+              rowGroupOffsets, rowGroupNumRows, maxReadBatchSizeRows)
           }
         }
       }
@@ -811,7 +814,7 @@ class GpuDeltaParquetFileFormatBase2(
               batchIter.flatMap { batch =>
                 // we have to add partition values here for this batch, we already verified that
                 // its not different for all the blocks in this batch
-                BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+                BatchWithConstantDataUtils.addConstantRowToBatch(batch,
                   partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
               }
             }
@@ -1062,7 +1065,7 @@ class GpuDeltaParquetFileFormatBase2(
     override protected def computeNumRowsAlive(
         totalNumRows: Long,
         metadata: HostMemoryBuffersWithMetaDataBase
-    ): Int = {
+    ): Long = {
       // totalNumRows can be 0 if the file is not found but ignoreMissingFiles is true,
       // or the file is empty.
       if (totalNumRows == 0) {
@@ -1101,7 +1104,7 @@ class GpuDeltaParquetFileFormatBase2(
       require(numDeletedRows <= totalNumRows,
         s"Deletion vector cardinality ($numDeletedRows) exceeds " +
           s"partition row count ($totalNumRows)")
-      Math.toIntExact(totalNumRows - numDeletedRows)
+      totalNumRows - numDeletedRows
     }
   }
 
@@ -1513,23 +1516,23 @@ case class DeltaParquetTableReader(
   override protected def additionalResources: Seq[AutoCloseable] =
     dvInfos.map(_.serializedBitmap)
 
-  private val rowIndexColumn =
+  private val rowIndexColumnIndex =
     GpuDeltaParquetFileFormatBase2.findGpuRowIndexColumn(readDataSchema)
 
   override protected def postProcessChunk(chunk: Table): Table = {
     // Keep the prepended cuDF physical index through schema evolution when Delta requests it.
-    if (rowIndexColumn >= 0) chunk else RapidsDeletionVectors.dropFirstColumn(chunk)
+    if (rowIndexColumnIndex >= 0) chunk else RapidsDeletionVectors.dropFirstColumn(chunk)
   }
 
   override protected def evolveSchemaAndClose(table: Table): Table = {
-    if (rowIndexColumn < 0) {
+    if (rowIndexColumnIndex < 0) {
       super.evolveSchemaAndClose(table)
     } else {
       withResource(MakeParquetTableWithDVProducer.castPhysicalRowIndex(table)) { physicalRowIndex =>
         val dataTable = RapidsDeletionVectors.dropFirstColumn(table)
         val evolvedTable = super.evolveSchemaAndClose(dataTable)
         RapidsDeletionVectors.replaceColumnAndClose(
-          evolvedTable, rowIndexColumn, physicalRowIndex)
+          evolvedTable, rowIndexColumnIndex, physicalRowIndex)
       }
     }
   }
@@ -1602,9 +1605,9 @@ object MakeParquetTableWithDVProducer extends Logging {
         }
       }
       // Preserve cuDF physical row indexes only for Delta internal row-index scans.
-      val rowIndexColumn =
+      val rowIndexColumnIndex =
         GpuDeltaParquetFileFormatBase2.findGpuRowIndexColumn(readDataSchema)
-      val physicalRowIndex = if (rowIndexColumn >= 0) {
+      val physicalRowIndex = if (rowIndexColumnIndex >= 0) {
         Some(castPhysicalRowIndex(table))
       } else {
         None
@@ -1624,7 +1627,8 @@ object MakeParquetTableWithDVProducer extends Logging {
         val evolvedSchemaTable = ParquetSchemaUtils.evolveSchemaIfNeededAndClose(tableWithoutIndex,
           clippedParquetSchema, readDataSchema, isSchemaCaseSensitive, useFieldId)
         val tableWithRowIndex = physicalRowIndex.map { index =>
-          RapidsDeletionVectors.replaceColumnAndClose(evolvedSchemaTable, rowIndexColumn, index)
+          RapidsDeletionVectors.replaceColumnAndClose(
+            evolvedSchemaTable, rowIndexColumnIndex, index)
         }.getOrElse(evolvedSchemaTable)
         val outputTable = GpuParquetScan.rebaseDateTime(tableWithRowIndex, dateRebaseMode,
           timestampRebaseMode)

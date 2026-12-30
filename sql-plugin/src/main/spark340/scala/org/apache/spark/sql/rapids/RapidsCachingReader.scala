@@ -17,7 +17,7 @@
 /*** spark-rapids-shim-json-lines
 {"spark":["340"],"carryForward":"sameMinor"}
 {"spark":["350","400","420"],"carryForward":"all"}
-{"spark":["350db143","400db173","410db183"],"carryForward":"none"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
 spark-rapids-shim-json-lines ***/
 
 package org.apache.spark.sql.rapids
@@ -123,16 +123,9 @@ class RapidsCachingReader[K, C](
           require(
             blockManagerId.topologyInfo.isDefined &&
               blockManagerId.topologyInfo.get
-                .startsWith(s"${RapidsShuffleTransport.BLOCK_MANAGER_ID_TOPO_PREFIX}="), {
-              val enabledHint = if (rapidsConf.isUCXShuffleManagerMode) {
-                "The shuffle transport is disabled. " +
-                    s"Please set ${RapidsConf.SHUFFLE_MANAGER_MODE.key}=UCX to enable " +
-                    "fetching remote blocks."
-              } else {
-                "This is unexpected behavior!"
-              }
-              s"Attempting to handle non-rapids enabled blocks from $blockManagerId. ${enabledHint}"
-            })
+                .startsWith(s"${RapidsShuffleTransport.BLOCK_MANAGER_ID_TOPO_PREFIX}="),
+            s"Attempting to handle non-rapids enabled blocks from $blockManagerId. " +
+              "This is unexpected behavior!")
           blocksForRapidsTransport.append((blockManagerId, blockInfos))
         }
       })

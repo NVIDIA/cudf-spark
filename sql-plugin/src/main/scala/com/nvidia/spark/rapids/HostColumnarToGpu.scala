@@ -22,7 +22,7 @@ import java.util.function.LongFunction
 import scala.collection.JavaConverters._
 
 import ai.rapids.cudf.HostColumnVector
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.{GpuTypeShims, ShimUnaryExecNode}
 import org.apache.arrow.vector.{BaseFixedWidthVector, BaseVariableWidthVector, BigIntVector,
@@ -33,7 +33,8 @@ import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Attribute, SortOrder}
+import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
 import org.apache.spark.sql.types._
@@ -92,12 +93,12 @@ object HostColumnarToGpu extends Logging {
   /** Copies the host pieces of a column to the GPU and concatenates them there. */
   def concatenateOnDevice(
       pieces: java.util.List[HostColumnVector]): ai.rapids.cudf.ColumnVector = {
+    require(pieces != null && !pieces.isEmpty, "pieces cannot be null or empty")
     if (pieces.size() == 1) {
       pieces.get(0).copyToDevice()
     } else {
-      withResource(pieces.asScala.toSeq.safeMap(_.copyToDevice())) { onDevice =>
-        ai.rapids.cudf.ColumnVector.concatenate(onDevice: _*)
-      }
+      HostColumnarBatchWithRowRange.concatenateOnDevice(
+        pieces.toArray(new Array[HostColumnVector](pieces.size())))
     }
   }
 
@@ -209,6 +210,17 @@ object HostColumnarToGpu extends Logging {
   }
 }
 
+// Defines who closes a host input batch after HostToGpuCoalesceIterator consumes it.
+sealed trait HostBatchCleanupPolicy extends Serializable
+
+object HostBatchCleanupPolicy {
+  // The producer retains ownership of the batch.
+  case object ProducerCloses extends HostBatchCleanupPolicy
+
+  // The consumer closes the batch after its synchronous copy.
+  case object CloseAfterCopy extends HostBatchCleanupPolicy
+}
+
 /**
  * This iterator builds GPU batches from host batches. The host batches potentially use Spark's
  * UnsafeRow so it is not safe to cache these batches. Rows must be read and immediately written
@@ -227,6 +239,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
     opTime: GpuMetric,
     opName: String,
     useArrowCopyOpt: Boolean,
+    inputBatchCleanup: HostBatchCleanupPolicy,
     releaseSemaphoreWhilePulling: Boolean = false)
   extends AbstractGpuCoalesceIterator(iter,
     goal,
@@ -244,6 +257,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
 
   var batchBuilder: GpuColumnVector.GpuColumnarBatchBuilderBase = _
   var totalRows = 0
+  private val dataTypes = GpuColumnVector.extractTypes(schema)
 
   // Arrow vectors of these types are copied in bulk, see HostColumnarToGpu.arrowBulkCopy
   private def arrowTypesSupported(schema: StructType): Boolean = {
@@ -253,7 +267,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
 
   /**
    * Initialize the builders using an estimated row count based on the schema and the desired
-   * batch size defined by [[RapidsConf.GPU_BATCH_SIZE_BYTES]].
+   * batch size defined by `RapidsConf.GPU_BATCH_SIZE_BYTES`.
    */
   override def initNewBatch(batch: ColumnarBatch): Unit = {
     if (batchBuilder != null) {
@@ -289,12 +303,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   }
 
 
-  /**
-   * addBatchToConcat for HostToGpuCoalesceIterator does not need to close `batch`
-   * because the batch is closed by the producer iterator.
-   * See: https://github.com/NVIDIA/spark-rapids/issues/6995
-   * @param batch the batch to add in.
-   */
+  /** Copy `batch` into the GPU batch builder, then apply its configured cleanup policy. */
   override def addBatchToConcat(batch: ColumnarBatch): Unit = {
     withResource(new MetricRange(copyBufTime)) { _ =>
       val rows = batch.numRows()
@@ -307,6 +316,7 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
         batchRowLimit = GpuBatchUtils.estimateRowCount(goal.targetSizeBytes, bytesCopied, rows)
       }
     }
+    cleanupInputBatch(batch)
   }
 
   override def getBatchDataSize(batch: ColumnarBatch): Long = {
@@ -316,37 +326,39 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
   override def hasAnyToConcat: Boolean = totalRows > 0
 
   // Pulling the host batches of a GPU batch is CPU work, such as decoding a file, so next()
-  // can give up the semaphore while it does that, and concatAllAndPutOnGPU acquires it again.
-  // hasNext leaves it alone, as operators above may call it while they still use the GPU.
+  // can give up the semaphore until the host batch is ready to transfer. hasNext leaves it
+  // alone, as operators above may call it while they still use the GPU.
   // Off by default: the released task keeps its device memory, which the GPU concurrency
   // does not account for.
   override def next(): ColumnarBatch = {
-    if (releaseSemaphoreWhilePulling) {
+    if (hasPendingCoalesceBatches) {
+      GpuSemaphore.acquireIfNecessary(TaskContext.get())
+    } else if (releaseSemaphoreWhilePulling) {
       GpuSemaphore.releaseIfNecessary(TaskContext.get())
     }
     super.next()
   }
 
-  override def concatAllAndPutOnGPU(): ColumnarBatch = {
-    // About to place data back on the GPU
-    GpuSemaphore.acquireIfNecessary(TaskContext.get())
-
-    val ret = RmmRapidsRetryIterator.withRetryNoSplit[ColumnarBatch]{
-      batchBuilder.tryBuild(totalRows)
+  private def buildHostBatch(): HostColumnarBatchWithRowRange = {
+    val hostPieces = RmmRapidsRetryIterator.withRetryNoSplit {
+      batchBuilder.buildHostColumnPieces()
     }
-    val maxDeviceMemory = GpuColumnVector.getTotalDeviceMemoryUsed(ret)
-
-    // refine the estimate for number of rows based on this batch
-    batchRowLimit = GpuBatchUtils.estimateRowCount(goal.targetSizeBytes, maxDeviceMemory,
-      ret.numRows())
-    ret
+    val hostBatch = HostColumnarBatchWithRowRange.fromOwnedPieces(hostPieces, totalRows, dataTypes)
+    closeOnExcept(hostBatch) { batch =>
+      GpuSemaphore.acquireIfNecessary(TaskContext.get())
+      batch
+    }
   }
 
-  override val supportsRetryIterator: Boolean = false
+  override def concatAllAndPutOnGPU(): ColumnarBatch = {
+    RmmRapidsRetryIterator.withRetryNoSplit(buildHostBatch())(_.copyToGpu())
+  }
 
   override def getCoalesceRetryIterator: Iterator[ColumnarBatch] = {
-    throw new UnsupportedOperationException(
-      "HostColumnarToGpu iterator does not support retry iterators")
+    RmmRapidsRetryIterator.withRetry(
+        buildHostBatch(), HostColumnarBatchWithRowRange.splitInHalf _) { batch =>
+      batch.copyToGpu()
+    }
   }
 
   override def cleanupConcatIsDone(): Unit = {
@@ -371,14 +383,23 @@ class HostToGpuCoalesceIterator(iter: Iterator[ColumnarBatch],
     ret
   }
   override protected def cleanupInputBatch(batch: ColumnarBatch): Unit = {
-    // Host batches are closed by the producer not the consumer, so nothing to do.
+    inputBatchCleanup match {
+      case HostBatchCleanupPolicy.ProducerCloses =>
+        // Host batches are normally closed by the producer, not the consumer.
+        // See: https://github.com/NVIDIA/spark-rapids/issues/6995
+      case HostBatchCleanupPolicy.CloseAfterCopy =>
+        batch.close()
+    }
   }
 }
 
 /**
  * Put columnar formatted data on the GPU.
  */
-case class HostColumnarToGpu(child: SparkPlan, goal: CoalesceSizeGoal)
+case class HostColumnarToGpu(
+    child: SparkPlan,
+    goal: CoalesceSizeGoal,
+    inputBatchCleanup: HostBatchCleanupPolicy = HostBatchCleanupPolicy.ProducerCloses)
   extends ShimUnaryExecNode
   with GpuExec {
   import GpuMetric._
@@ -394,6 +415,10 @@ case class HostColumnarToGpu(child: SparkPlan, goal: CoalesceSizeGoal)
     )
 
   override def output: Seq[Attribute] = child.output
+
+  override def outputPartitioning: Partitioning = child.outputPartitioning
+
+  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
 
   override def supportsColumnar: Boolean = true
 
@@ -425,17 +450,18 @@ case class HostColumnarToGpu(child: SparkPlan, goal: CoalesceSizeGoal)
 
     // cache in a local to avoid serializing the plan
     val outputSchema = schema
+    val coalesceGoal = goal
+    val cleanupPolicy = inputBatchCleanup
 
     val batches = child.executeColumnar()
 
-    val rapidsConf = new RapidsConf(child.conf)
-    val confUseArrow = rapidsConf.useArrowCopyOptimization
-    val releaseSemaphore = rapidsConf.hostColumnarToGpuReleaseSemaphore
+    val confUseArrow = RapidsConf.USE_ARROW_OPT.get(child.conf)
+    val releaseSemaphore = RapidsConf.HOST_COLUMNAR_TO_GPU_RELEASE_SEMAPHORE.get(child.conf)
     batches.mapPartitions { iter =>
-      new HostToGpuCoalesceIterator(iter, goal, outputSchema,
+      new HostToGpuCoalesceIterator(iter, coalesceGoal, outputSchema,
         numInputRows, numInputBatches, numOutputRows, numOutputBatches,
         streamTime, concatTime, copyBufTime, opTime,
-        "HostColumnarToGpu", confUseArrow, releaseSemaphore)
+        "HostColumnarToGpu", confUseArrow, cleanupPolicy, releaseSemaphore)
     }
   }
 }

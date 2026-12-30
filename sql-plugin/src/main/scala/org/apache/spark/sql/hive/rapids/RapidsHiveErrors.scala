@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -52,8 +52,8 @@ object RapidsHiveErrors {
        """.stripMargin)
   }
 
-  def cannotResolveAttributeError(name: String, outputStr: String): Throwable = {
-    throw RapidsErrorUtils.cannotResolveAttributeError(name, outputStr)
+  def cannotResolveAttributeError(name: String, outputNames: Seq[String]): Throwable = {
+    RapidsErrorUtils.cannotResolveAttributeError(name, outputNames)
   }
 
   def writePartitionExceedConfigSizeWhenDynamicPartitionError(

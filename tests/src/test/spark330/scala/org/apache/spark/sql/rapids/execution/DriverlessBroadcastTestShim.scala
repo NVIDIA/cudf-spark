@@ -21,13 +21,20 @@ package org.apache.spark.sql.rapids.execution
 import com.nvidia.spark.rapids.GpuBuildRight
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan, SubqueryAdaptiveBroadcastExec}
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 
 /** Isolates Spark constructor and cancellation differences used by the shared tests. */
 object DriverlessBroadcastTestShim {
+  def adaptiveSubquery(
+      keys: Seq[Expression],
+      logical: LogicalPlan,
+      child: SparkPlan): SubqueryAdaptiveBroadcastExec =
+    SubqueryAdaptiveBroadcastExec("dpp", 0, true, logical, keys, child)
+
   def scan(output: Seq[Attribute], rows: Seq[InternalRow]): LocalTableScanExec =
     LocalTableScanExec(output, rows)
 

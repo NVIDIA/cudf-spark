@@ -21,7 +21,7 @@ import java.util.Optional
 
 import scala.collection.mutable.ArrayBuffer
 
-import ai.rapids.cudf.{BinaryOp, CaptureGroups, ColumnVector, ColumnView, DType, RegexProgram, Scalar}
+import ai.rapids.cudf.{ast, BinaryOp, CaptureGroups, ColumnVector, ColumnView, DType, RegexProgram, Scalar}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{Arithmetic, CastException, CastStrings, DecimalUtils, GpuTimeZoneDB, RoundMode}
@@ -87,6 +87,92 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
   val fromType: DataType = cast.child.dataType
   val toType: DataType = cast.dataType
 
+  private def isGpuDecimalScaleSupported(decimalType: DecimalType): Boolean = {
+    val cudfScale = -decimalType.scale.toLong
+    val wholeNumberPrecision = decimalType.precision.toLong - decimalType.scale.toLong
+    cudfScale.isValidInt && wholeNumberPrecision.isValidInt
+  }
+
+  private def isGpuDecimalScaleChangeSupported(
+      fromType: DecimalType,
+      toType: DecimalType): Boolean = {
+    val scaleChange = math.abs(fromType.scale.toLong - toType.scale.toLong)
+    scaleChange <= DecimalType.MAX_PRECISION
+  }
+
+  private def areGpuDecimalScalesSupported(dataType: DataType): Boolean = dataType match {
+    case decimalType: DecimalType => isGpuDecimalScaleSupported(decimalType)
+    case ArrayType(elementType, _) => areGpuDecimalScalesSupported(elementType)
+    case MapType(keyType, valueType, _) =>
+      areGpuDecimalScalesSupported(keyType) && areGpuDecimalScalesSupported(valueType)
+    case structType: StructType =>
+      structType.forall(field => areGpuDecimalScalesSupported(field.dataType))
+    case _ => true
+  }
+
+  private def areGpuDecimalScaleChangesSupported(
+      fromType: DataType,
+      toType: DataType): Boolean = (fromType, toType) match {
+    case (from: DecimalType, to: DecimalType) =>
+      isGpuDecimalScaleChangeSupported(from, to)
+    case (ArrayType(from, _), ArrayType(to, _)) =>
+      areGpuDecimalScaleChangesSupported(from, to)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      areGpuDecimalScaleChangesSupported(fromKey, toKey) &&
+          areGpuDecimalScaleChangesSupported(fromValue, toValue)
+    case (from: StructType, to: StructType) =>
+      from.zip(to).forall { case (fromField, toField) =>
+        areGpuDecimalScaleChangesSupported(fromField.dataType, toField.dataType)
+      }
+    case _ => true
+  }
+
+  private def decimalCastTargetsSatisfy(
+      fromType: DataType,
+      toType: DataType)(
+      check: (DataType, DecimalType) => Boolean): Boolean = (fromType, toType) match {
+    case (_, to: DecimalType) => check(fromType, to)
+    case (ArrayType(from, _), ArrayType(to, _)) =>
+      decimalCastTargetsSatisfy(from, to)(check)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      decimalCastTargetsSatisfy(fromKey, toKey)(check) &&
+          decimalCastTargetsSatisfy(fromValue, toValue)(check)
+    case (from: StructType, to: StructType) =>
+      from.zip(to).forall { case (fromField, toField) =>
+        decimalCastTargetsSatisfy(fromField.dataType, toField.dataType)(check)
+      }
+    case _ => true
+  }
+
+  private def isGpuDecimalCastSupported(
+      fromType: DataType,
+      toType: DataType): Boolean = {
+    areGpuDecimalScalesSupported(fromType) &&
+        areGpuDecimalScalesSupported(toType) &&
+        areGpuDecimalScaleChangesSupported(fromType, toType) &&
+        decimalCastTargetsSatisfy(fromType, toType) {
+          case (StringType | FloatType | DoubleType, to) =>
+            GpuCast.isNativeDecimalTargetSupported(to)
+          case (_, to) => to.precision > 0
+        }
+  }
+
+  // Spark can return different results for compact and BigDecimal-backed inputs when
+  // casting to precision zero. GPU-to-row conversions, including the bridge, can change
+  // the input's representation, so let Spark run the input plan as well as the cast.
+  private[rapids] lazy val requiresCpuDecimalInputs: Boolean =
+    !decimalCastTargetsSatisfy(fromType, toType) {
+      case (_: DecimalType, to) => to.precision > 0
+      case _ => true
+    }
+
+  override def isBridgeCompatible: Boolean = {
+    super.isBridgeCompatible &&
+        areGpuDecimalScalesSupported(fromType) &&
+        areGpuDecimalScalesSupported(toType) &&
+        !requiresCpuDecimalInputs
+  }
+
   override def isTimeZoneSupported: Boolean = {
     (fromType, toType) match {
       case (TimestampType, DateType) => true // this is for to_date(...)
@@ -108,6 +194,10 @@ abstract class CastExprMetaBase[INPUT <: UnaryLike[Expression] with TimeZoneAwar
     if (depth > 0 &&
         !checks.gpuCanCast(fromDataType, toDataType)) {
       willNotWorkOnGpu(s"Casting child type $fromDataType to $toDataType is not supported")
+    }
+    if (depth == 0 && !isGpuDecimalCastSupported(fromDataType, toDataType)) {
+      willNotWorkOnGpu(s"Casting $fromDataType to $toDataType uses a decimal type or scale " +
+          "that is not supported on the GPU")
     }
 
     (fromDataType, toDataType) match {
@@ -284,6 +374,25 @@ class CastOptions(
 }
 
 object GpuCast {
+  // Use Spark for nonpositive precision. The JNI conversions also require scales in [-38, 38].
+  private[rapids] def isNativeDecimalTargetSupported(decimalType: DecimalType): Boolean =
+    decimalType.precision > 0 && math.abs(decimalType.scale.toLong) <= DecimalType.MAX_PRECISION
+
+  private def hasFloatingPointToDecimalCast(from: DataType, to: DataType): Boolean =
+    (from, to) match {
+      case (FloatType | DoubleType, _: DecimalType) => true
+      case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
+        hasFloatingPointToDecimalCast(fromElement, toElement)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        hasFloatingPointToDecimalCast(fromKey, toKey) ||
+            hasFloatingPointToDecimalCast(fromValue, toValue)
+      case (fromStruct: StructType, toStruct: StructType) =>
+        fromStruct.zip(toStruct).exists { case (fromField, toField) =>
+          hasFloatingPointToDecimalCast(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    }
+
   private val BIG_DECIMAL_LONG_MIN = BigDecimal(Long.MinValue)
   private val BIG_DECIMAL_LONG_MAX = BigDecimal(Long.MaxValue)
 
@@ -1649,7 +1758,8 @@ case class GpuCast(
         timeZoneId = timeZoneId)
 
   // when ansi mode is enabled, some cast expressions can throw exceptions on invalid inputs
-  override def hasSideEffects: Boolean = super.hasSideEffects || {
+  override def hasSideEffects: Boolean = super.hasSideEffects ||
+      (ansiMode && GpuCast.hasFloatingPointToDecimalCast(child.dataType, dataType)) || {
     (child.dataType, dataType) match {
       case (StringType, _) if ansiMode => true
       case (TimestampType, ByteType | ShortType | IntegerType) if ansiMode => true
@@ -1710,6 +1820,29 @@ case class GpuCast(
     // converting back to SQL query string.
     case _: ArrayType | _: MapType | _: StructType => child.sql
     case _ => s"CAST(${child.sql} AS ${dataType.sql})"
+  }
+
+  // Integral widening is exact and cannot fail, so AST JIT can keep it inside a consumer's kernel
+  // instead of materializing the widened column.
+  private def astJitCastOperator: Option[ast.JitOperator] = (child.dataType, dataType) match {
+    case (ByteType, ShortType) => Some(ast.JitOperator.CAST_TO_INT16)
+    case (ByteType | ShortType, IntegerType) => Some(ast.JitOperator.CAST_TO_INT32)
+    case (ByteType | ShortType | IntegerType, LongType) => Some(ast.JitOperator.CAST_TO_INT64)
+    case _ => None
+  }
+
+  override def selfSupportsAstJit: Boolean = astJitCastOperator.isDefined
+
+  override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
+
+  // A cast alone is not worth compiling.
+  override def selfTriggersAstJit: Boolean = false
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
+    val jitOp = astJitCastOperator.getOrElse(
+      throw new IllegalStateException(s"$this is not supported by AST"))
+    new ast.JitOperation(jitOp,
+      child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
   }
 
   override def doColumnar(input: GpuColumnVector): ColumnVector = {

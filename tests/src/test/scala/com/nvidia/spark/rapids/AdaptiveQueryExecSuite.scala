@@ -184,6 +184,17 @@ class AdaptiveQueryExecSuite
         ShimLoader.newGpuQueryStagePrepOverrides(spark).apply(cpuPlan)
         assert(org.apache.spark.sql.SparkSession.getActiveSession.isEmpty)
 
+        // Also cover the applyWithContext branch in GpuQueryStagePrepOverrides when
+        // driverless broadcast is enabled so scan construction and LORE tagging stay
+        // verified without an active session.
+        spark.conf.set(RapidsConf.DRIVERLESS_BROADCAST_ENABLED.key, "true")
+        try {
+          ShimLoader.newGpuQueryStagePrepOverrides(spark).apply(cpuPlan)
+          assert(org.apache.spark.sql.SparkSession.getActiveSession.isEmpty)
+        } finally {
+          spark.conf.unset(RapidsConf.DRIVERLESS_BROADCAST_ENABLED.key)
+        }
+
         val columnarRules = ShimLoader.newColumnarOverrideRules(spark)
         val gpuPlan = columnarRules.preColumnarTransitions.apply(cpuPlan)
         val gpuScan = gpuPlan.find(_.isInstanceOf[GpuFileSourceScanExec]).get

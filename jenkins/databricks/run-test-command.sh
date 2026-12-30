@@ -47,7 +47,8 @@ trap 'exit 143' TERM
 
 # Create the file before either child can run, including on a fresh cluster.
 : > testout || exit "$?"
-setsid "$@" >> testout 2>&1 &
+# Direct CI drivers inherit the measured split. The SSH launcher's child env keeps its legacy split.
+DB_TEST_LAYOUT="${DB_TEST_LAYOUT:-timed}" setsid "$@" >> testout 2>&1 &
 test_pid=$!
 tail --pid="$test_pid" --sleep-interval=0.2 -n +1 -f testout &
 log_pid=$!

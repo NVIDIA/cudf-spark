@@ -28,7 +28,7 @@ import com.nvidia.spark.rapids.shims.{ShimExpression, ShimUnaryExecNode}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -300,6 +300,8 @@ abstract class AbstractGpuCoalesceIterator(
     OpNameNvtxMap.get(s"$opName: collect").getOrElse(NvtxRegistry.GPU_COALESCE_ITERATOR),
     inputIter, streamTime)
 
+  private val concatNvtxId =
+    OpNameNvtxMap.get(s"$opName concat").getOrElse(NvtxRegistry.CONCAT_PENDING)
   private var batchInitialized: Boolean = false
 
   /**
@@ -307,6 +309,8 @@ abstract class AbstractGpuCoalesceIterator(
    * and so might retry and split given OOMs
    */
   private var coalesceBatchIterator: Iterator[ColumnarBatch] = Iterator.empty
+
+  protected def hasPendingCoalesceBatches: Boolean = coalesceBatchIterator.hasNext
 
   /**
    * This is defined iff `goal` is `RequireSingleBatchWithFilter` and we have
@@ -623,7 +627,23 @@ abstract class AbstractGpuCoalesceIterator(
     isLastBatch
   }
 
-  var wasLastBatch: Boolean = false
+  private var wasLastBatch: Boolean = false
+
+  private def nextRetryBatch(isLastBatch: Boolean): ColumnarBatch = {
+    val batch = coalesceBatchIterator.next()
+    if (!coalesceBatchIterator.hasNext) {
+      // Drop the exhausted iterator before decoding the next group of input batches.
+      coalesceBatchIterator = Iterator.empty
+      if (isLastBatch) {
+        GpuColumnVector.tagAsFinalBatch(batch)
+      }
+    } else {
+      wasLastBatch = isLastBatch
+    }
+    numOutputRows += batch.numRows()
+    numOutputBatches += 1
+    batch
+  }
 
   /**
    * Each call to next() will combine batches according to the goal specified.
@@ -644,46 +664,21 @@ abstract class AbstractGpuCoalesceIterator(
   override def next(): ColumnarBatch = withResource(
     new MetricRange(Seq(opTime), excludeMetric = Seq(streamTime))) { _ =>
     if (coalesceBatchIterator.hasNext) {
-      val batch = coalesceBatchIterator.next()
-      if (wasLastBatch) {
-        // if the coalesce iterator is empty, and nothing is left on deck
-        if (!hasNext) {
-          GpuColumnVector.tagAsFinalBatch(batch)
-        } // else, we already marked `wasLastBatch`, will check it again
-          // next time.
+      NvtxIdWithMetrics(concatNvtxId, concatTime) {
+        nextRetryBatch(wasLastBatch)
       }
-      numOutputRows += batch.numRows()
-      numOutputBatches += 1
-      batch
     } else {
       // reset batch state
       batchInitialized = false
       batchRowLimit = 0
 
       try {
-        val isLastBatch = if (!coalesceBatchIterator.hasNext) {
-          populateCandidateBatches()
-        } else {
-          wasLastBatch
-        }
-
-        NvtxIdWithMetrics(
-            OpNameNvtxMap.get(s"$opName concat").getOrElse(NvtxRegistry.CONCAT_PENDING),
-            concatTime) {
+        val isLastBatch = populateCandidateBatches()
+        NvtxIdWithMetrics(concatNvtxId, concatTime) {
           goal match {
             case _: SplittableGoal if supportsRetryIterator =>
               coalesceBatchIterator = getCoalesceRetryIterator
-              val batch = coalesceBatchIterator.next()
-              if (isLastBatch) {
-                if (!hasNext) {
-                  GpuColumnVector.tagAsFinalBatch(batch)
-                } else {
-                  wasLastBatch = true // but couldn't mark this one because there are leftovers
-                }
-              }
-              numOutputRows += batch.numRows()
-              numOutputBatches += 1
-              batch
+              nextRetryBatch(isLastBatch)
             case _ =>
               val singleBatch = concatAllAndPutOnGPU()
               if (isLastBatch) {
@@ -929,9 +924,9 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
   import GpuMetric._
 
   private[this] val (codecConfigs, maxDecompressBatchMemory) = {
-    val rapidsConf = new RapidsConf(child.conf)
-    (TableCompressionCodec.makeCodecConfig(rapidsConf),
-     rapidsConf.shuffleCompressionMaxBatchMemory)
+    val sqlConf = child.conf
+    (TableCompressionCodec.makeCodecConfig(sqlConf),
+     RapidsConf.SHUFFLE_COMPRESSION_MAX_BATCH_MEMORY.get(sqlConf))
   }
 
   protected override val outputBatchesLevel: MetricsLevel = MODERATE_LEVEL
@@ -966,45 +961,77 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
       child.outputOrdering
   }
 
-  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    val numInputRows = gpuLongMetric(NUM_INPUT_ROWS)
-    val numInputBatches = gpuLongMetric(NUM_INPUT_BATCHES)
-    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val concatTime = gpuLongMetric(CONCAT_TIME)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] =
+    GpuCoalesceBatches.execute(this, codecConfigs, maxDecompressBatchMemory)
+}
 
-    // cache in local vars to avoid serializing the plan
-    val outputSchema = schema
-    val dataTypes = GpuColumnVector.extractTypes(outputSchema)
-    val decompressMemoryTarget = maxDecompressBatchMemory
+object GpuCoalesceBatches {
+  private def rowsOnlyBatches(
+      iter: Iterator[ColumnarBatch],
+      canSplit: Boolean): Iterator[ColumnarBatch] = new Iterator[ColumnarBatch] {
+    private var pendingRows = 0L
+    private var emitted = false
 
-    val batches = child.executeColumnar()
-    val localCodecConfigs = codecConfigs
-    if (outputSchema.isEmpty) {
-      batches.mapPartitions { iter =>
-        val numRows = iter.map(_.numRows).sum
-        val combinedCb = new ColumnarBatch(Array.empty, numRows)
-        Iterator.single(combinedCb)
+    private def fill(): Unit = {
+      while ((!canSplit || pendingRows < Int.MaxValue) && iter.hasNext) {
+        pendingRows += withResource(iter.next())(_.numRows().toLong)
+        if (!canSplit && pendingRows > Int.MaxValue) {
+          throw new IllegalStateException("A single batch is required for this " +
+            s"operation, but cuDF only supports ${Int.MaxValue} rows. " +
+            s"At least $pendingRows are in this partition. Please try increasing " +
+            "your partition count.")
+        }
       }
+    }
+
+    override def hasNext: Boolean = {
+      fill()
+      pendingRows > 0 || !emitted
+    }
+
+    override def next(): ColumnarBatch = {
+      if (!hasNext) {
+        throw new NoSuchElementException()
+      }
+      val batchRows = math.min(pendingRows, Int.MaxValue.toLong).toInt
+      pendingRows -= batchRows
+      emitted = true
+      new ColumnarBatch(Array.empty, batchRows)
+    }
+  }
+
+  private[rapids] def execute(
+      plan: GpuCoalesceBatches,
+      codecConfigs: TableCompressionCodecConfig,
+      decompressMemoryTarget: Long): RDD[ColumnarBatch] = {
+    val outputSchema = plan.schema
+    val batches = plan.child.executeColumnar()
+    if (outputSchema.isEmpty) {
+      val canSplit = plan.goal.isInstanceOf[SplittableGoal]
+      GpuRddUtils.mapPartitionsNoClean(batches, (_, _, iter: Iterator[ColumnarBatch]) =>
+        rowsOnlyBatches(iter, canSplit))
     } else {
-      goal match {
+      val numInputRows = plan.gpuLongMetric(GpuMetric.NUM_INPUT_ROWS)
+      val numInputBatches = plan.gpuLongMetric(GpuMetric.NUM_INPUT_BATCHES)
+      val numOutputRows = plan.gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
+      val numOutputBatches = plan.gpuLongMetric(GpuMetric.NUM_OUTPUT_BATCHES)
+      val concatTime = plan.gpuLongMetric(GpuMetric.CONCAT_TIME)
+      val opTime = plan.gpuLongMetric(GpuMetric.OP_TIME_LEGACY)
+      plan.goal match {
         case sizeGoal: CoalesceSizeGoal =>
-          batches.mapPartitions { iter =>
+          val dataTypes = GpuColumnVector.extractTypes(outputSchema)
+          GpuRddUtils.mapPartitionsNoClean(batches, (_, _, iter: Iterator[ColumnarBatch]) =>
             new GpuCompressionAwareCoalesceIterator(
               iter, dataTypes, sizeGoal, decompressMemoryTarget,
               numInputRows, numInputBatches, numOutputRows, numOutputBatches, NoopMetric,
-              concatTime, opTime, "GpuCoalesceBatches",
-              localCodecConfigs)
-          }
+              concatTime, opTime, "GpuCoalesceBatches", codecConfigs))
         case batchingGoal: BatchedByKey =>
-          val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
-          val f = GpuKeyBatchingIterator.makeFunc(batchingGoal.gpuOrder, output.toArray, targetSize,
-            numInputRows, numInputBatches, numOutputRows, numOutputBatches,
-            concatTime, opTime, allMetrics)
-          batches.mapPartitions { iter =>
-            f(iter)
-          }
+          val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(plan.conf)
+          val f = GpuKeyBatchingIterator.makeFunc(batchingGoal.gpuOrder, plan.output.toArray,
+            targetSize, numInputRows, numInputBatches, numOutputRows, numOutputBatches,
+            concatTime, opTime, plan.allMetrics)
+          GpuRddUtils.mapPartitionsNoClean(batches,
+            (_, _, iter: Iterator[ColumnarBatch]) => f(iter))
       }
     }
   }

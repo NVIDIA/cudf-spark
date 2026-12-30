@@ -22,7 +22,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf.{ColumnVector, ColumnView, DType, Table}
-import com.nvidia.spark.rapids.{CastOptions, GpuCast, GpuColumnVector, SchemaUtils}
+import com.nvidia.spark.rapids.{CastOptions, DecimalUtil, GpuCast, GpuColumnVector, SchemaUtils}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.shims.parquet.ParquetFieldRequestShims
 import com.nvidia.spark.rapids.shims.parquet.ParquetSchemaClipShims
@@ -38,6 +38,7 @@ import org.apache.spark.sql.types._
 object ParquetSchemaUtils {
   // Copied from Spark
   private val SPARK_PARQUET_SCHEMA_NAME = "spark_schema"
+  private final val INVALID_PARQUET_SCHEMA_PREFIX = "Invalid Parquet schema. "
   // Copied from Spark
   val EMPTY_MESSAGE: MessageType = Types.buildMessage().named(SPARK_PARQUET_SCHEMA_NAME)
 
@@ -254,13 +255,13 @@ object ParquetSchemaUtils {
         // TODO: When we drop Spark 3.1.x, this should use Parquet's LogicalTypeAnnotation
         //parquetList.getLogicalTypeAnnotation.isInstanceOf[ListLogicalTypeAnnotation],
         parquetList.getOriginalType == OriginalType.LIST,
-        "Invalid Parquet schema. " +
+        INVALID_PARQUET_SCHEMA_PREFIX +
             "Logical type annotation of annotated Parquet lists must be " +
             "ListLogicalTypeAnnotation: " + parquetList.toString)
 
       assert(
         parquetList.getFieldCount == 1 && parquetList.getType(0).isRepetition(Repetition.REPEATED),
-        "Invalid Parquet schema. " +
+        INVALID_PARQUET_SCHEMA_PREFIX +
             "LIST-annotated group should only have exactly one repeated field: " +
             parquetList)
 
@@ -617,14 +618,14 @@ object ParquetSchemaUtils {
         // TODO: When we drop Spark 3.1.x, this should use Parquet's LogicalTypeAnnotation
         //parquetList.getLogicalTypeAnnotation.isInstanceOf[ListLogicalTypeAnnotation],
         parquetList.getOriginalType == OriginalType.LIST,
-        "Invalid Parquet schema. " +
+        INVALID_PARQUET_SCHEMA_PREFIX +
             "Logical type annotation of annotated Parquet lists must be " +
             "ListLogicalTypeAnnotation: " + parquetList.toString)
 
       assert(
         parquetListGroup.getFieldCount == 1 &&
             parquetListGroup.getType(0).isRepetition(Repetition.REPEATED),
-        "Invalid Parquet schema. " +
+        INVALID_PARQUET_SCHEMA_PREFIX +
             "LIST-annotated group should only have exactly one repeated field: " +
             parquetList)
 
@@ -780,12 +781,15 @@ object ParquetSchemaUtils {
     )
   }
 
-  private def needDecimalCast(cv: ColumnView, dt: DataType): Boolean = {
+  private def needDecimalCast(
+      cv: ColumnView, dt: DataType, originalFromDt: DataType): Boolean = {
     // UINT64 is casted to Decimal(20,0) by Spark to accommodate
     // the largest possible values this type can take. Other Unsigned data types are converted to
     // basic types like LongType, this is analogous to that except we spill over to large
     // decimal/ints.
-    cv.getType.isDecimalType && !GpuColumnVector.getNonNestedRapidsType(dt).equals(cv.getType()) ||
+    cv.getType.isDecimalType &&
+        (!GpuColumnVector.getNonNestedRapidsType(dt).equals(cv.getType) ||
+          DecimalUtil.narrowsPrecision(originalFromDt, dt)) ||
         cv.getType.equals(DType.UINT64)
   }
 
@@ -836,7 +840,7 @@ object ParquetSchemaUtils {
     // This code needs to be kept in sync with
     // GpuParquetFileFilterHandler.checkSchemaCompat or more specifically
     // GpuParquetFileFilterHandler.checkPrimitiveCompat
-    if (needDecimalCast(cv, dt)) {
+    if (needDecimalCast(cv, dt, originalFromDt)) {
       val fromDecimal = originalFromDt.asInstanceOf[DecimalType]
       val toDecimal = dt.asInstanceOf[DecimalType]
       val ansiMode = CastOptions.DEFAULT_CAST_OPTIONS.isAnsiMode

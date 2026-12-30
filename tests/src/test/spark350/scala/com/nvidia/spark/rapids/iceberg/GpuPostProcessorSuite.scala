@@ -16,14 +16,14 @@
 
 /*** spark-rapids-shim-json-lines
 {"spark":["350"],"carryForward":"sameMinor"}
-{"spark":["400","401","402","403","404"],"carryForward":"none"}
-{"spark":["411"],"carryForward":"sameMinor"}
+{"spark":["400","411"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.iceberg
 
 import java.util.{HashMap => JHashMap}
 
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 import ai.rapids.cudf.{ColumnVector => CudfColumnVector}
 import com.nvidia.spark.rapids.{GpuColumnVector, RapidsConf}
@@ -57,11 +57,8 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
  * ColumnAction tree is built based on schema comparison.
  */
 class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
-
-  private lazy val supportsRowLineageInheritance = {
-    val majorMinor = IcebergProvider.detectedVersion.split("\\.").take(2).mkString(".")
-    Set("1.10", "1.11").contains(majorMinor)
-  }
+  import GpuPostProcessorSuite.supportsRowLineageInheritance
+  import IcebergDefaultTestUtils.fieldWithDefaults
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -89,7 +86,7 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     val info = ParquetFileInfoWithBlockMeta(
       filePath = new Path("/test/file.parquet"),
       blocks = Seq(block),
-      partValues = InternalRow.empty,
+      constantValues = InternalRow.empty,
       schema = ShimUtils.getParquetUnshader().unshade(shadedSchema),
       readSchema = StructType(Seq.empty),
       dateRebaseMode = null,
@@ -104,20 +101,32 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
    * Build a `ParquetFileInfoWithBlockMeta` that simulates a split scan task whose blocks
    * begin somewhere in the middle of the file (i.e. `blocksFirstRowIndices` does not start
    * at 0). `firstFileGlobalRowIndex` is the file-global first-row index of the first block
-   * in `blockRowCounts`; subsequent blocks are placed contiguously after it.
+   * in `blockRowCounts`. By default subsequent blocks are placed contiguously after it; when
+   * `blockFirstRowIndices` is supplied, its explicit offsets (e.g. across pruned row groups)
+   * are used instead and its first element (if non-empty) must match `firstFileGlobalRowIndex`.
    */
   private def createMultiBlockParquetInfo(
       shadedSchema: ShadedMessageType,
       blockRowCounts: Seq[Long],
-      firstFileGlobalRowIndex: Long): (ParquetFileInfoWithBlockMeta, ShadedMessageType) = {
+      firstFileGlobalRowIndex: Long,
+      blockFirstRowIndices: Option[Seq[Long]] = None
+  ): (ParquetFileInfoWithBlockMeta, ShadedMessageType) = {
+    require(
+      blockFirstRowIndices.forall(_.headOption.forall(_ == firstFileGlobalRowIndex)),
+      s"First element of blockFirstRowIndices ($blockFirstRowIndices) must match " +
+        s"firstFileGlobalRowIndex ($firstFileGlobalRowIndex)")
     val blocks = blockRowCounts.map(createBlockMetaData)
-    val firstRowIndices = blockRowCounts
-      .scanLeft(firstFileGlobalRowIndex)(_ + _)
-      .dropRight(1)
+    val firstRowIndices = blockFirstRowIndices.getOrElse {
+      blockRowCounts.scanLeft(firstFileGlobalRowIndex)(_ + _).dropRight(1)
+    }
+    require(
+      firstRowIndices.length == blockRowCounts.length,
+      s"blockFirstRowIndices length (${firstRowIndices.length}) must match " +
+        s"blockRowCounts length (${blockRowCounts.length})")
     val info = ParquetFileInfoWithBlockMeta(
       filePath = new Path("/test/file.parquet"),
       blocks = blocks,
-      partValues = InternalRow.empty,
+      constantValues = InternalRow.empty,
       schema = ShimUtils.getParquetUnshader().unshade(shadedSchema),
       readSchema = StructType(Seq.empty),
       dateRebaseMode = null,
@@ -374,7 +383,10 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
       arrayOfStructType, structWithArrayType, mapType, mixedStructType).asJava)
 
     // Build expected Iceberg schema
-    val expectedSchema = new Schema(
+    val defaultField = fieldWithDefaults(
+      500, "default_col", Types.IntegerType.get(), required = true,
+      initialDefault = Some(Int.box(7)))
+    val baseSchema = new Schema(
       // Passthrough primitive columns
       Types.NestedField.optional(ptLongId, "pt_long", Types.LongType.get()),
       Types.NestedField.optional(ptDoubleId, "pt_double", Types.DoubleType.get()),
@@ -423,6 +435,9 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
           Types.NestedField.optional(msFieldBId, "b", Types.LongType.get())
         ))
     )
+
+    val expectedSchema = new Schema(
+      (baseSchema.columns().asScala ++ defaultField).asJava)
 
     val idToConstant = new JHashMap[Integer, Any]()
     idToConstant.put(constColId, 42L)
@@ -490,7 +505,25 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
         |      field[1] (input[1]):
         |        UpCast(int -> bigint)""".stripMargin
 
-    assert(processor.displayActionPlan() == expected)
+    val defaultPlan = defaultField.map(_ =>
+      "\n  default_col (generated):\n    FillDefault(fieldId=500, int)").getOrElse("")
+    assert(processor.displayActionPlan() == expected + defaultPlan)
+
+    // Exercise FillDefault as well as planning it. Older runtimes still run the other actions.
+    defaultField.foreach { field =>
+      val emptySchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+      val (info, shaded) = createParquetInfo(emptySchema)
+      val defaultProcessor = new GpuParquetReaderPostProcessor(
+        info, new JHashMap[Integer, Any](), new Schema(field), shaded, Map.empty)
+      withResource(defaultProcessor.process(new ColumnarBatch(
+          Array.empty[org.apache.spark.sql.vectorized.ColumnVector], 3))) { output =>
+        assert(output.numRows() == 3)
+        assert(output.numCols() == 1)
+        withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+          (0 until output.numRows()).foreach(row => assert(host.getBase.getInt(row) == 7))
+        }
+      }
+    }
   }
 
   /**
@@ -902,6 +935,47 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
+  test("Present struct children take precedence over defaults for missing children") {
+    val structId = 1
+    val presentId = 2
+    val defaultId = 3
+    val defaultField = fieldWithDefaults(
+      defaultId,
+      "added",
+      Types.IntegerType.get(),
+      required = true,
+      initialDefault = Some(Int.box(11))).getOrElse {
+      cancel("Iceberg runtime does not expose v3 field defaults")
+    }
+
+    val presentParquetField =
+      ShadedTypes.primitive(ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL)
+        .id(presentId).named("present")
+    val parquetStruct = ShadedTypes.optionalGroup().addField(presentParquetField)
+      .id(structId).named("s")
+    val parquetSchema = new ShadedMessageType("test", Seq[ShadedType](parquetStruct).asJava)
+    val expectedSchema = new Schema(
+      Types.NestedField.optional(structId, "s", Types.StructType.of(
+        Types.NestedField.optional(presentId, "present", Types.LongType.get()),
+        defaultField)))
+    val (parquetInfo, shadedSchema) = createParquetInfo(parquetSchema)
+    val processor = new GpuParquetReaderPostProcessor(
+      parquetInfo,
+      new JHashMap[Integer, Any](),
+      expectedSchema,
+      shadedSchema,
+      Map.empty)
+
+    assert(processor.displayActionPlan() ==
+      s"""ProcessStruct
+         |  s (input[0]):
+         |    ProcessStruct
+         |      field[0] (input[0]):
+         |        PassThrough
+         |      field[1] (generated):
+         |        FillDefault(fieldId=$defaultId, int)""".stripMargin)
+  }
+
   test("Whole-struct constants build a FetchConstant action") {
     val structFieldId = 1
     val fieldAId = 2
@@ -1010,10 +1084,177 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(ShimUtils.lastUpdatedSequenceNumberFieldId() == 2147483539)
   }
 
+  test("FetchRowPosition generates ranges across filtered row-group gaps") {
+    import org.apache.spark.sql.vectorized.{ColumnVector => SparkColumnVector}
+
+    val rowPosId = MetadataColumns.ROW_POSITION.fieldId()
+    val parquetSchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+    val expectedSchema = new Schema(
+      Types.NestedField.optional(rowPosId, "_pos", Types.LongType.get()))
+
+    // The row group between file positions 600 and 899 was filtered out. The last two
+    // selected row groups are adjacent so their position ranges can be coalesced.
+    val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+      parquetSchema,
+      blockRowCounts = Seq(100L, 100L, 50L),
+      firstFileGlobalRowIndex = 500L,
+      blockFirstRowIndices = Some(Seq(500L, 900L, 1000L)))
+    val processor = new GpuParquetReaderPostProcessor(
+      parquetInfo,
+      new JHashMap[Integer, Any](),
+      expectedSchema,
+      shadedSchema,
+      Map.empty)
+
+    def emptyBatch(rows: Int): ColumnarBatch =
+      new ColumnarBatch(Array.empty[SparkColumnVector], rows)
+
+    def assertPositions(batch: ColumnarBatch, expected: Seq[Long]): Unit = {
+      assert(batch.numRows() == expected.length)
+      withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { hostCol =>
+        val base = hostCol.getBase
+        expected.zipWithIndex.foreach { case (position, index) =>
+          assert(base.getLong(index) == position,
+            s"_pos[$index] expected $position, got ${base.getLong(index)}")
+        }
+      }
+    }
+
+    // This batch expands two non-contiguous file-position ranges through JNI.
+    val gapPlan = processor.planRowPositions(150)
+    assert(gapPlan.starts.toSeq == Seq(500L, 900L))
+    assert(gapPlan.sizes.toSeq == Seq(100, 50))
+    withResource(processor.process(emptyBatch(150))) { batch =>
+      assertPositions(batch, (500L until 600L) ++ (900L until 950L))
+    }
+
+    // This batch crosses two adjacent selected row groups and coalesces into one range.
+    val coalescedPlan = processor.planRowPositions(100)
+    assert(coalescedPlan.starts.toSeq == Seq(950L))
+    assert(coalescedPlan.sizes.toSeq == Seq(100))
+    withResource(processor.process(emptyBatch(100))) { batch =>
+      assertPositions(batch, 950L until 1050L)
+    }
+  }
+
+  test("Row lineage directly generates inherited IDs across row-group gaps") {
+    import org.apache.spark.sql.vectorized.{ColumnVector => SparkColumnVector}
+
+    assume(supportsRowLineageInheritance,
+      "The selected Iceberg runtime does not support row lineage inheritance")
+    val rowIdFieldId = ShimUtils.rowIdFieldId()
+    val parquetSchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+    val expectedSchema = new Schema(
+      Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get()))
+    val constants = new JHashMap[Integer, Any]()
+    constants.put(rowIdFieldId, 1000L)
+
+    val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+      parquetSchema,
+      blockRowCounts = Seq(100L, 100L, 50L),
+      firstFileGlobalRowIndex = 500L,
+      blockFirstRowIndices = Some(Seq(500L, 900L, 1000L)))
+    val processor = new GpuParquetReaderPostProcessor(
+      parquetInfo, constants, expectedSchema, shadedSchema, Map.empty)
+
+    def emptyBatch(rows: Int): ColumnarBatch =
+      new ColumnarBatch(Array.empty[SparkColumnVector], rows)
+
+    def assertRowIds(batch: ColumnarBatch, expected: Seq[Long]): Unit = {
+      assert(batch.numRows() == expected.length)
+      withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { hostCol =>
+        val base = hostCol.getBase
+        expected.zipWithIndex.foreach { case (rowId, index) =>
+          assert(base.getLong(index) == rowId,
+            s"_row_id[$index] expected $rowId, got ${base.getLong(index)}")
+        }
+      }
+    }
+
+    // Generate row IDs directly from first_row_id + file position, including a filtered gap.
+    val gapPlan = processor.planRowPositions(150)
+    assert(gapPlan.starts.toSeq == Seq(500L, 900L))
+    assert(gapPlan.sizes.toSeq == Seq(100, 50))
+    withResource(processor.process(emptyBatch(150))) { batch =>
+      assertRowIds(batch, (1500L until 1600L) ++ (1900L until 1950L))
+    }
+
+    // Adjacent position ranges are coalesced into one direct GPU sequence.
+    val coalescedPlan = processor.planRowPositions(100)
+    assert(coalescedPlan.starts.toSeq == Seq(950L))
+    assert(coalescedPlan.sizes.toSeq == Seq(100))
+    withResource(processor.process(emptyBatch(100))) { batch =>
+      assertRowIds(batch, 1950L until 2050L)
+    }
+  }
+
+  test("Row position planning skips empty row groups") {
+    import org.apache.spark.sql.vectorized.{ColumnVector => SparkColumnVector}
+
+    val parquetSchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+    val expectedPositions = Seq(500L, 501L, 900L, 901L, 902L)
+
+    def emptyBatch(rows: Int): ColumnarBatch =
+      new ColumnarBatch(Array.empty[SparkColumnVector], rows)
+
+    def assertValues(
+        fieldId: Int,
+        fieldName: String,
+        offset: Long,
+        includeConstant: Boolean): Unit = {
+      val expectedSchema = new Schema(
+        Types.NestedField.optional(fieldId, fieldName, Types.LongType.get()))
+      val constants = new JHashMap[Integer, Any]()
+      if (includeConstant) {
+        constants.put(fieldId, offset)
+      }
+      val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+        parquetSchema,
+        blockRowCounts = Seq(0L, 2L, 0L, 3L),
+        firstFileGlobalRowIndex = 500L,
+        blockFirstRowIndices = Some(Seq(500L, 500L, 900L, 900L)))
+      val processor = new GpuParquetReaderPostProcessor(
+        parquetInfo, constants, expectedSchema, shadedSchema, Map.empty)
+
+      withResource(processor.process(emptyBatch(0))) { batch =>
+        assert(batch.numRows() == 0)
+      }
+      withResource(processor.process(emptyBatch(expectedPositions.length))) { batch =>
+        assert(batch.numRows() == expectedPositions.length)
+        withResource(batch.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { hostCol =>
+          val actual = (0 until batch.numRows()).map(i => hostCol.getBase.getLong(i))
+          assert(actual == expectedPositions.map(_ + offset))
+        }
+      }
+      withResource(processor.process(emptyBatch(0))) { batch =>
+        assert(batch.numRows() == 0)
+      }
+
+      // A fully pruned file has no blocks; the numRows == 0 early return must handle it safely.
+      val (emptyFileInfo, emptyFileSchema) = createMultiBlockParquetInfo(
+        parquetSchema,
+        blockRowCounts = Seq.empty,
+        firstFileGlobalRowIndex = 0L,
+        blockFirstRowIndices = Some(Seq.empty))
+      val emptyFileProcessor = new GpuParquetReaderPostProcessor(
+        emptyFileInfo, constants, expectedSchema, emptyFileSchema, Map.empty)
+      val emptyPlan = emptyFileProcessor.planRowPositions(0)
+      assert(emptyPlan.starts.isEmpty && emptyPlan.sizes.isEmpty && emptyPlan.maxPosition == -1L)
+      withResource(emptyFileProcessor.process(emptyBatch(0))) { batch =>
+        assert(batch.numRows() == 0)
+      }
+    }
+
+    assertValues(MetadataColumns.ROW_POSITION.fieldId(), "_pos", offset = 0L,
+      includeConstant = false)
+    if (supportsRowLineageInheritance) {
+      assertValues(ShimUtils.rowIdFieldId(), "_row_id", offset = 1000L,
+        includeConstant = true)
+    }
+  }
+
   test("Row lineage reuses file-global positions and materializes missing columns") {
-    import com.nvidia.spark.rapids.Arm.withResource
-    import com.nvidia.spark.rapids.GpuColumnVector
-    import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColumnVector}
+    import org.apache.spark.sql.vectorized.{ColumnVector => SparkColumnVector}
 
     assume(supportsRowLineageInheritance,
       "The selected Iceberg runtime does not support row lineage inheritance")
@@ -1110,6 +1351,223 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
             Seq(1500L, 900L, 1502L))
           assert((0 until 3).map(i => actualSeqs.getBase.getLong(i)) == Seq(7L, 3L, 7L))
         }
+      }
+    }
+  }
+
+  test("Physical row IDs advance inheritance positions across batches") {
+    assume(supportsRowLineageInheritance,
+      "The selected Iceberg runtime does not support row lineage inheritance")
+    val rowIdFieldId = ShimUtils.rowIdFieldId()
+    val rowIdType = ShadedTypes
+      .primitive(ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL)
+      .id(rowIdFieldId).named("_row_id")
+    val parquetSchema = new ShadedMessageType("test", Seq[ShadedType](rowIdType).asJava)
+    val expectedSchema = new Schema(
+      Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get()))
+    val constants = new JHashMap[Integer, Any]()
+    constants.put(rowIdFieldId, 1000L)
+    val (parquetInfo, shadedSchema) =
+      createMultiBlockParquetInfo(parquetSchema, Seq(6L), firstFileGlobalRowIndex = 500L)
+    val processor = new GpuParquetReaderPostProcessor(
+      parquetInfo, constants, expectedSchema, shadedSchema, Map.empty)
+
+    def processAndCheck(inputValues: Seq[java.lang.Long], expected: Seq[Long]): Unit = {
+      val rowIds = closeOnExcept(CudfColumnVector.fromBoxedLongs(inputValues: _*)) { cudf =>
+        GpuColumnVector.from(cudf, LongType)
+      }
+      val input = new ColumnarBatch(Array(rowIds), inputValues.length)
+      withResource(processor.process(input)) { output =>
+        withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { actual =>
+          assert(expected.indices.map(i => actual.getBase.getLong(i)) == expected)
+        }
+      }
+    }
+
+    // Even when no values need inheritance, the first batch must advance position state.
+    processAndCheck(
+      Seq[java.lang.Long](900L, 901L, 902L), Seq(900L, 901L, 902L))
+    processAndCheck(
+      Seq[java.lang.Long](null, 904L, null), Seq(1503L, 904L, 1505L))
+  }
+
+  test("Physical non-null row IDs share _pos and enforce overflow across batches") {
+    assume(supportsRowLineageInheritance,
+      "The selected Iceberg runtime does not support row lineage inheritance")
+    val rowIdFieldId = ShimUtils.rowIdFieldId()
+    val rowPosFieldId = MetadataColumns.ROW_POSITION.fieldId()
+    val rowIdType = ShadedTypes
+      .primitive(ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL)
+      .id(rowIdFieldId).named("_row_id")
+    val parquetSchema = new ShadedMessageType("test", Seq[ShadedType](rowIdType).asJava)
+    val rowIdField = Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get())
+    val rowPosField = Types.NestedField.optional(rowPosFieldId, "_pos", Types.LongType.get())
+
+    def physicalRowIdBatch(values: Seq[java.lang.Long]): ColumnarBatch = {
+      val rowIds = closeOnExcept(CudfColumnVector.fromBoxedLongs(values: _*)) { cudf =>
+        GpuColumnVector.from(cudf, LongType)
+      }
+      new ColumnarBatch(Array(rowIds), values.length)
+    }
+
+    val schemas = Seq(
+      (new Schema(rowIdField, rowPosField), 0, 1),
+      (new Schema(rowPosField, rowIdField), 1, 0))
+    schemas.foreach { case (expectedSchema, rowIdColIdx, posColIdx) =>
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, 1000L)
+      val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+        parquetSchema,
+        blockRowCounts = Seq(2L, 3L),
+        firstFileGlobalRowIndex = 500L,
+        blockFirstRowIndices = Some(Seq(500L, 900L)))
+      val processor = new GpuParquetReaderPostProcessor(
+        parquetInfo, constants, expectedSchema, shadedSchema, Map.empty)
+
+      withResource(processor.process(
+        physicalRowIdBatch(Seq[java.lang.Long](10L, 11L)))) { output =>
+        withResource(output.column(rowIdColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+          assert((0 until 2).map(i => ids.getBase.getLong(i)) == Seq(10L, 11L))
+        }
+        withResource(output.column(posColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { pos =>
+          assert((0 until 2).map(i => pos.getBase.getLong(i)) == Seq(500L, 501L))
+        }
+      }
+
+      withResource(processor.process(
+        physicalRowIdBatch(Seq[java.lang.Long](null, 20L, null)))) { output =>
+        withResource(output.column(rowIdColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+          assert((0 until 3).map(i => ids.getBase.getLong(i)) == Seq(1900L, 20L, 1902L))
+        }
+        withResource(output.column(posColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { pos =>
+          assert((0 until 3).map(i => pos.getBase.getLong(i)) == Seq(900L, 901L, 902L))
+        }
+      }
+
+      // Shared physical non-null `_row_id` + `_pos` enforces 64-bit overflow in both orders,
+      // and first_row_id == 0L shares positions without GPU addition.
+      val maxSharedPos = 902L
+      val exactSharedMaxFirstRowId = Long.MaxValue - maxSharedPos
+      def newSharedProcessor(firstRowId: Long): GpuParquetReaderPostProcessor = {
+        val c = new JHashMap[Integer, Any]()
+        c.put(rowIdFieldId, firstRowId)
+        val (pInfo, sSchema) = createMultiBlockParquetInfo(
+          parquetSchema,
+          blockRowCounts = Seq(2L, 3L),
+          firstFileGlobalRowIndex = 500L,
+          blockFirstRowIndices = Some(Seq(500L, 900L)))
+        new GpuParquetReaderPostProcessor(pInfo, c, expectedSchema, sSchema, Map.empty)
+      }
+
+      val sharedNonNullIds = Seq[java.lang.Long](10L, 11L, 12L, 13L, 14L)
+      withResource(newSharedProcessor(exactSharedMaxFirstRowId).process(
+        physicalRowIdBatch(sharedNonNullIds))) { output =>
+        withResource(output.column(rowIdColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+          assert((0 until 5).map(i => ids.getBase.getLong(i)) == Seq(10L, 11L, 12L, 13L, 14L))
+        }
+        withResource(output.column(posColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { pos =>
+          assert((0 until 5).map(i => pos.getBase.getLong(i)) == Seq(500L, 501L, 900L, 901L, 902L))
+        }
+      }
+      val sharedOverflow = intercept[ArithmeticException] {
+        newSharedProcessor(exactSharedMaxFirstRowId + 1L).process(
+          physicalRowIdBatch(sharedNonNullIds))
+      }
+      assert(sharedOverflow.getMessage.contains("Iceberg row ID overflow"))
+      assert(sharedOverflow.getMessage.contains(s"_pos=$maxSharedPos"))
+
+      // first_row_id == 0L with all-null physical `_row_id` + `_pos` shares positions directly.
+      withResource(newSharedProcessor(0L).process(
+        physicalRowIdBatch(Seq[java.lang.Long](null, null, null, null, null)))) { output =>
+        withResource(output.column(rowIdColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+          assert((0 until 5).map(i => ids.getBase.getLong(i)) == Seq(500L, 501L, 900L, 901L, 902L))
+        }
+        withResource(output.column(posColIdx).asInstanceOf[GpuColumnVector].copyToHost()) { pos =>
+          assert((0 until 5).map(i => pos.getBase.getLong(i)) == Seq(500L, 501L, 900L, 901L, 902L))
+        }
+      }
+    }
+
+    // Physical non-null `_row_id`-only batches still enforce the 64-bit overflow check.
+    val rowIdOnlySchema = new Schema(rowIdField)
+    val maxPos = 902L
+    val exactMaxFirstRowId = Long.MaxValue - maxPos
+    def newRowIdOnlyProcessor(firstRowId: Long): GpuParquetReaderPostProcessor = {
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, firstRowId)
+      val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+        parquetSchema,
+        blockRowCounts = Seq(2L, 3L),
+        firstFileGlobalRowIndex = 500L,
+        blockFirstRowIndices = Some(Seq(500L, 900L)))
+      new GpuParquetReaderPostProcessor(
+        parquetInfo, constants, rowIdOnlySchema, shadedSchema, Map.empty)
+    }
+
+    val nonNullIds = Seq[java.lang.Long](10L, 11L, 12L, 13L, 14L)
+    withResource(newRowIdOnlyProcessor(exactMaxFirstRowId).process(
+      physicalRowIdBatch(nonNullIds))) { output =>
+      withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+        assert((0 until 5).map(i => ids.getBase.getLong(i)) == Seq(10L, 11L, 12L, 13L, 14L))
+      }
+    }
+    val directOverflow = intercept[ArithmeticException] {
+      newRowIdOnlyProcessor(exactMaxFirstRowId + 1L).process(physicalRowIdBatch(nonNullIds))
+    }
+    assert(directOverflow.getMessage.contains("Iceberg row ID overflow"))
+    assert(directOverflow.getMessage.contains(s"_pos=$maxPos"))
+
+    // Native deletion-vector path with physical `_row_id` (non-null overflow, mixed nulls, and
+    // all-null with first_row_id == 0L).
+    val nativePositions = Seq(0L, 2L, 5L)
+    val nativeMaxPos = nativePositions.last
+    val exactNativeMaxFirstRowId = Long.MaxValue - nativeMaxPos
+    def newNativeDvProcessor(firstRowId: Long): GpuParquetReaderPostProcessor = {
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, firstRowId)
+      val (parquetInfo, shadedSchema) = createParquetInfo(parquetSchema, rowCount = 6)
+      new GpuParquetReaderPostProcessor(
+        parquetInfo,
+        constants,
+        rowIdOnlySchema,
+        GpuIcebergParquetReaderUtils.withNativeRowIndex(shadedSchema),
+        Map.empty)
+    }
+    def nativeDvPhysicalBatch(values: Seq[java.lang.Long]): ColumnarBatch = {
+      val rowPositions = closeOnExcept(CudfColumnVector.fromLongs(nativePositions: _*)) { col =>
+        GpuColumnVector.from(col, LongType)
+      }
+      val rowIds = closeOnExcept(rowPositions) { _ =>
+        closeOnExcept(CudfColumnVector.fromBoxedLongs(values: _*)) { col =>
+          GpuColumnVector.from(col, LongType)
+        }
+      }
+      new ColumnarBatch(Array(rowPositions, rowIds), values.length)
+    }
+
+    withResource(newNativeDvProcessor(exactNativeMaxFirstRowId).process(
+      nativeDvPhysicalBatch(Seq[java.lang.Long](30L, 31L, 32L)))) { output =>
+      withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+        assert((0 until 3).map(i => ids.getBase.getLong(i)) == Seq(30L, 31L, 32L))
+      }
+    }
+    val nativeOverflow = intercept[ArithmeticException] {
+      newNativeDvProcessor(exactNativeMaxFirstRowId + 1L).process(
+        nativeDvPhysicalBatch(Seq[java.lang.Long](30L, 31L, 32L)))
+    }
+    assert(nativeOverflow.getMessage.contains("Iceberg row ID overflow"))
+    assert(nativeOverflow.getMessage.contains(s"_pos=$nativeMaxPos"))
+
+    withResource(newNativeDvProcessor(1000L).process(
+      nativeDvPhysicalBatch(Seq[java.lang.Long](null, 31L, null)))) { output =>
+      withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+        assert((0 until 3).map(i => ids.getBase.getLong(i)) == Seq(1000L, 31L, 1005L))
+      }
+    }
+    withResource(newNativeDvProcessor(0L).process(
+      nativeDvPhysicalBatch(Seq[java.lang.Long](null, null, null)))) { output =>
+      withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { ids =>
+        assert((0 until 3).map(i => ids.getBase.getLong(i)) == nativePositions)
       }
     }
   }
@@ -1546,27 +2004,151 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
-  test("Inherited row ID checks 64-bit overflow") {
-    import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector => SparkColumnVector}
+  test("Inherited row ID enforces 64-bit boundary on direct generation") {
+    import org.apache.spark.sql.vectorized.{ColumnVector => SparkColumnVector}
 
     assume(supportsRowLineageInheritance,
       "The selected Iceberg runtime does not support row lineage inheritance")
     val rowIdFieldId = ShimUtils.rowIdFieldId()
-
     val parquetSchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
     val expectedSchema = new Schema(
       Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get()))
-    val constants = new JHashMap[Integer, Any]()
-    constants.put(rowIdFieldId, Long.MaxValue - 1L)
-    val (parquetInfo, shadedSchema) =
-      createMultiBlockParquetInfo(parquetSchema, Seq(1L), firstFileGlobalRowIndex = 2L)
-    val processor = new GpuParquetReaderPostProcessor(
-      parquetInfo, constants, expectedSchema, shadedSchema, Map.empty)
+    val expectedPositions = Seq(500L, 501L, 900L, 901L, 902L)
+    val maxPos = expectedPositions.last
+
+    def newProcessor(firstRowId: Long): GpuParquetReaderPostProcessor = {
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, firstRowId)
+      val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+        parquetSchema,
+        blockRowCounts = Seq(2L, 3L),
+        firstFileGlobalRowIndex = 500L,
+        blockFirstRowIndices = Some(Seq(500L, 900L)))
+      new GpuParquetReaderPostProcessor(
+        parquetInfo, constants, expectedSchema, shadedSchema, Map.empty)
+    }
+
+    val exactMaxFirstRowId = Long.MaxValue - maxPos
+    withResource(newProcessor(exactMaxFirstRowId).process(
+      new ColumnarBatch(Array.empty[SparkColumnVector], expectedPositions.length))) { output =>
+      withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { hostCol =>
+        val actual = (0 until output.numRows()).map(i => hostCol.getBase.getLong(i))
+        assert(actual == expectedPositions.map(_ + exactMaxFirstRowId))
+        assert(actual.last == Long.MaxValue)
+      }
+    }
 
     val error = intercept[ArithmeticException] {
-      processor.process(new ColumnarBatch(Array.empty[SparkColumnVector], 1))
+      newProcessor(exactMaxFirstRowId + 1L).process(
+        new ColumnarBatch(Array.empty[SparkColumnVector], expectedPositions.length))
     }
     assert(error.getMessage.contains("Iceberg row ID overflow"))
+    assert(error.getMessage.contains(s"_pos=$maxPos"))
+  }
+
+  test("Inherited row ID enforces 64-bit boundary when sharing _pos") {
+    import org.apache.spark.sql.vectorized.{ColumnVector => SparkColumnVector}
+
+    assume(supportsRowLineageInheritance,
+      "The selected Iceberg runtime does not support row lineage inheritance")
+    val rowIdFieldId = ShimUtils.rowIdFieldId()
+    val rowPosFieldId = MetadataColumns.ROW_POSITION.fieldId()
+    val parquetSchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+    val expectedPositions = Seq(500L, 501L, 900L, 901L, 902L)
+    val maxPos = expectedPositions.last
+    val exactMaxFirstRowId = Long.MaxValue - maxPos
+
+    val rowIdField = Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get())
+    val rowPosField = Types.NestedField.optional(rowPosFieldId, "_pos", Types.LongType.get())
+    val schemas = Seq(
+      (new Schema(rowIdField, rowPosField), 0, 1),
+      (new Schema(rowPosField, rowIdField), 1, 0))
+
+    schemas.foreach { case (expectedSchema, rowIdColIdx, posColIdx) =>
+      def newProcessor(firstRowId: Long): GpuParquetReaderPostProcessor = {
+        val constants = new JHashMap[Integer, Any]()
+        constants.put(rowIdFieldId, firstRowId)
+        val (parquetInfo, shadedSchema) = createMultiBlockParquetInfo(
+          parquetSchema,
+          blockRowCounts = Seq(2L, 3L),
+          firstFileGlobalRowIndex = 500L,
+          blockFirstRowIndices = Some(Seq(500L, 900L)))
+        new GpuParquetReaderPostProcessor(
+          parquetInfo, constants, expectedSchema, shadedSchema, Map.empty)
+      }
+
+      withResource(newProcessor(exactMaxFirstRowId).process(
+        new ColumnarBatch(Array.empty[SparkColumnVector], expectedPositions.length))) { output =>
+        withResource(output.column(rowIdColIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
+          rowIds =>
+            val actualIds = (0 until output.numRows()).map(i => rowIds.getBase.getLong(i))
+            assert(actualIds == expectedPositions.map(_ + exactMaxFirstRowId))
+            assert(actualIds.last == Long.MaxValue)
+        }
+        withResource(output.column(posColIdx).asInstanceOf[GpuColumnVector].copyToHost()) {
+          positions =>
+            val actualPositions = (0 until output.numRows()).map(i => positions.getBase.getLong(i))
+            assert(actualPositions == expectedPositions)
+        }
+      }
+
+      val error = intercept[ArithmeticException] {
+        newProcessor(exactMaxFirstRowId + 1L).process(
+          new ColumnarBatch(Array.empty[SparkColumnVector], expectedPositions.length))
+      }
+      assert(error.getMessage.contains("Iceberg row ID overflow"))
+      assert(error.getMessage.contains(s"_pos=$maxPos"))
+    }
+  }
+
+  test("Inherited row ID enforces 64-bit boundary with native deletion-vector positions") {
+    assume(supportsRowLineageInheritance,
+      "The selected Iceberg runtime does not support row lineage inheritance")
+    val rowIdFieldId = ShimUtils.rowIdFieldId()
+    val parquetSchema = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+    val expectedSchema = new Schema(
+      Types.NestedField.optional(rowIdFieldId, "_row_id", Types.LongType.get()))
+    val nativePositions = Seq(0L, 2L, 5L)
+    val maxPos = nativePositions.last
+    val exactMaxFirstRowId = Long.MaxValue - maxPos
+
+    def newProcessor(firstRowId: Long): GpuParquetReaderPostProcessor = {
+      val constants = new JHashMap[Integer, Any]()
+      constants.put(rowIdFieldId, firstRowId)
+      val (parquetInfo, shadedSchema) = createParquetInfo(parquetSchema, rowCount = 6)
+      new GpuParquetReaderPostProcessor(
+        parquetInfo,
+        constants,
+        expectedSchema,
+        GpuIcebergParquetReaderUtils.withNativeRowIndex(shadedSchema),
+        Map.empty)
+    }
+
+    def nativePositionBatch(positions: Seq[Long]): ColumnarBatch = {
+      val rowPositions = closeOnExcept(CudfColumnVector.fromLongs(positions: _*)) { column =>
+        GpuColumnVector.from(column, LongType)
+      }
+      new ColumnarBatch(Array(rowPositions), positions.length)
+    }
+
+    withResource(newProcessor(exactMaxFirstRowId).process(
+      nativePositionBatch(nativePositions))) { output =>
+      withResource(output.column(0).asInstanceOf[GpuColumnVector].copyToHost()) { hostCol =>
+        val actual = (0 until output.numRows()).map(i => hostCol.getBase.getLong(i))
+        assert(actual == nativePositions.map(_ + exactMaxFirstRowId))
+        assert(actual.last == Long.MaxValue)
+      }
+    }
+
+    withResource(newProcessor(Long.MaxValue).process(nativePositionBatch(Seq.empty))) { output =>
+      assert(output.numRows() == 0)
+    }
+
+    val error = intercept[ArithmeticException] {
+      newProcessor(exactMaxFirstRowId + 1L).process(nativePositionBatch(nativePositions))
+    }
+    assert(error.getMessage.contains("Iceberg row ID overflow"))
+    assert(error.getMessage.contains(s"_pos=$maxPos"))
   }
 
   test("Constant struct with required children does not throw") {
@@ -1835,4 +2417,16 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(metric.value == 0)
   }
 
+}
+
+object GpuPostProcessorSuite {
+  lazy val supportsRowLineageInheritance: Boolean = {
+    IcebergProvider.detectedVersion.split("\\.") match {
+      case Array(major, minor, _*) =>
+        Try((major.toInt, minor.toInt)).toOption.exists {
+          case (maj, min) => maj > 1 || (maj == 1 && min >= 10)
+        }
+      case _ => false
+    }
+  }
 }

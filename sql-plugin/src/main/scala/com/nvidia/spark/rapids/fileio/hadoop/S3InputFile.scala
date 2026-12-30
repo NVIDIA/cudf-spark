@@ -67,6 +67,7 @@ class S3InputFile private (
         hadoopConf, output, fileUri, ranges,
         taskMetrics.perfioS3RequestLimiterMetricsRecorder).isDefined,
       "expected to use PerfIO to read")
+    taskMetrics.recordPerfioS3BackendOnce()
   }
 
   /**
@@ -88,6 +89,7 @@ class S3InputFile private (
         hadoopConf, output, fileUri, ranges,
         taskMetrics.perfioS3RequestLimiterMetricsRecorder).isDefined,
       "expected to use PerfIO to read")
+    taskMetrics.recordPerfioS3BackendOnce()
   }
 }
 
@@ -95,5 +97,10 @@ object S3InputFile {
   @throws[IOException]
   def create(filePath: Path, conf: Configuration): S3InputFile = {
     new S3InputFile(HadoopInputFile.create(filePath, conf), filePath.toUri, conf)
+  }
+
+  @throws[IOException]
+  def create(filePath: Path, conf: Configuration, length: Long): S3InputFile = {
+    new S3InputFile(HadoopInputFile.create(filePath, conf, length), filePath.toUri, conf)
   }
 }
