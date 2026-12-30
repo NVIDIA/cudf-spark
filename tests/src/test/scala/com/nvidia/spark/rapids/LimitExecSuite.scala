@@ -49,6 +49,20 @@ class LimitExecSuite extends SparkQueryCompareTestSuite {
     frame => frame.limit(2).selectExpr("pi()")
   }
 
+  testSparkResultsAreEqualWithCapture("TopN projection uses its own partition under union",
+      spark => spark.range(0, 10, 1, 1).toDF(), repart = 0) { df =>
+    val top = df.orderBy(df("id").desc)
+      .selectExpr("id", "spark_partition_id() AS pid", "monotonically_increasing_id() AS mid")
+      .limit(2)
+    top.union(top)
+  } { (_, gpuPlan) =>
+    val projections = gpuPlan.collect {
+      case top: GpuTopN if top.projectList.exists(_.exists(_.isInstanceOf[GpuSparkPartitionID])) =>
+        top
+    }
+    assert(projections.size == 2, gpuPlan.treeString)
+  }
+
   IGNORE_ORDER_testSparkResultsAreEqual("collect with limit", testData,
     conf = enableCollectLimitExec()) {
     frame => {

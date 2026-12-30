@@ -74,6 +74,12 @@ trait DeltaProvider {
 
   def getReadFileFormat(relation: HadoopFsRelation, rapidsConf: RapidsConf): FileFormat
 
+  // SparkPlanMeta is loaded by a child classloader, so inspect it only in implementations.
+  def supportsRowTrackingRead(meta: SparkPlanMeta[FileSourceScanExec]): Boolean = false
+
+  def getRowTrackingReadFileFormat(
+      meta: SparkPlanMeta[FileSourceScanExec]): Option[FileFormat] = None
+
   def isSupportedCatalog(catalogClass: Class[_ <: StagingTableCatalog]): Boolean
 
   def tagForGpu(

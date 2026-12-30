@@ -86,7 +86,7 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     val info = ParquetFileInfoWithBlockMeta(
       filePath = new Path("/test/file.parquet"),
       blocks = Seq(block),
-      partValues = InternalRow.empty,
+      constantValues = InternalRow.empty,
       schema = ShimUtils.getParquetUnshader().unshade(shadedSchema),
       readSchema = StructType(Seq.empty),
       dateRebaseMode = null,
@@ -126,7 +126,7 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     val info = ParquetFileInfoWithBlockMeta(
       filePath = new Path("/test/file.parquet"),
       blocks = blocks,
-      partValues = InternalRow.empty,
+      constantValues = InternalRow.empty,
       schema = ShimUtils.getParquetUnshader().unshade(shadedSchema),
       readSchema = StructType(Seq.empty),
       dateRebaseMode = null,

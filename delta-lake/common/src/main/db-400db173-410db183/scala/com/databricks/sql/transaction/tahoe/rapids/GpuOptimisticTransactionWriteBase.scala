@@ -159,7 +159,6 @@ abstract class GpuOptimisticTransactionWriteBase(
 
       val (statsDataSchema, statsCollectionSchema) = getStatsSchema(output, partitionSchema)
 
-      val indexedCols = DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.fromMetaData(metadata)
       val prefixLength =
         spark.sessionState.conf.getConf(DeltaSQLConf.DATA_SKIPPING_STRING_PREFIX_LENGTH)
       val tableSchema = {
@@ -172,15 +171,17 @@ abstract class GpuOptimisticTransactionWriteBase(
           statsDataSchema.toStructType
         }
       }
+      val statsColumnSelection =
+        GpuStatsColumnSelection.fromMetadata(metadata, tableSchema)
 
       val _spark = spark
       val statsCollection = new GpuStatisticsCollection {
         override val spark = _spark
         override val deletionVectorsSupported: Boolean =
           DeletionVectorUtils.deletionVectorsWritable(snapshot, newProtocol, newMetadata)
-        override val tableDataSchema = tableSchema
+        override val tableDataSchema = statsColumnSelection.tableDataSchema
         override val dataSchema = statsDataSchema.toStructType
-        override val numIndexedCols = indexedCols
+        override val numIndexedCols = statsColumnSelection.numIndexedCols
         override val stringPrefixLength: Int = prefixLength
       }
 

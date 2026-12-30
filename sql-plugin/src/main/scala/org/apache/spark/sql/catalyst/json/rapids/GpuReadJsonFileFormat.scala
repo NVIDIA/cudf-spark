@@ -38,7 +38,7 @@ import org.apache.spark.util.SerializableConfiguration
  * A FileFormat that allows reading JSON files with the GPU.
  */
 class GpuReadJsonFileFormat extends JsonFileFormat with GpuReadFileFormatWithMetrics {
-  override def buildReaderWithPartitionValuesAndMetrics(
+  override def buildReaderWithConstantValuesAndMetrics(
       sparkSession: SparkSession,
       dataSchema: StructType,
       partitionSchema: StructType,
