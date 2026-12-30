@@ -25,8 +25,9 @@ import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetry
 import com.nvidia.spark.rapids.jni.GpuSplitAndRetryOOM
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.types.{StringType, StructType}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * A row of constant values and the number of batch rows that receive those values.
@@ -242,8 +243,15 @@ object BatchWithConstantDataUtils {
    * ]
    * }}}
    *
+   * @param constantRows          Ordered per-group row counts and constant values.
+   * @param constantSchema        Spark schema of the constant columns.
+   * @param maxGpuColumnSizeBytes Maximum allowed byte size per variable-width GPU column in a
+   *                              single output batch.
    * @return An array of batches, containing (row counts, constant values) pairs,
    *         such that each batch's size is less than column size limit.
+   * @throws java.lang.IllegalArgumentException if any single non-null variable-width constant
+   *                                            value (or nested struct child) exceeds
+   *                                            `maxGpuColumnSizeBytes`.
    */
   def splitConstantDataIntoGroups(
       constantRows: Array[ConstantRowData],
@@ -267,7 +275,9 @@ object BatchWithConstantDataUtils {
       // Splitting occurs if for any column, maximum rows we can fit is less than rows in the group.
       splitOccurred = maxRows < rowsInGroup
       if (splitOccurred) {
-        currentBatch.append(ConstantRowData(constantValues, maxRows))
+        if (maxRows > 0) {
+          currentBatch.append(ConstantRowData(constantValues, maxRows))
+        }
         resultBatches.append(currentBatch.toArray)
         currentBatch.clear()
         java.util.Arrays.fill(sizeOfBatch, 0)
@@ -294,18 +304,39 @@ object BatchWithConstantDataUtils {
   }
 
   /**
+   * Bytes a single constant value adds to its largest variable-width cuDF column. Struct
+   * children are separate cuDF columns, so a struct value is sized by its largest child.
+   */
+  private def variableWidthSize(value: Any, dataType: DataType): Long = (value, dataType) match {
+    case (s: UTF8String, _) => s.numBytes
+    case (b: Array[Byte], _) => b.length
+    case (row: InternalRow, st: StructType) =>
+      st.fields.indices.foldLeft(0L) { (maxSize, i) =>
+        if (row.isNullAt(i)) {
+          maxSize
+        } else {
+          math.max(maxSize, variableWidthSize(row.get(i, st(i).dataType), st(i).dataType))
+        }
+      }
+    case _ => 0L
+  }
+
+  private def valueSizes(values: InternalRow, constantSchema: StructType): Seq[Long] =
+    constantSchema.zipWithIndex.map { case (field, colIndex) =>
+      if (values.isNullAt(colIndex)) {
+        0L
+      } else {
+        variableWidthSize(values.get(colIndex, field.dataType), field.dataType)
+      }
+    }
+
+  /**
    * Calculates the size of a group for each column as 'size of single value * number of rows'
    */
   private def calculateConstantColumnSizes(rowNum: Int, values: InternalRow,
       constantSchema: StructType): Seq[Long] = {
-    constantSchema.zipWithIndex.map {
-      case (field, colIndex) if field.dataType == StringType
-        && !values.isNullAt(colIndex) =>
-        // Assumption: Columns of other data type would not have fit already. Do nothing.
-        val sizeOfSingleValue = values.getUTF8String(colIndex).numBytes
-        rowNum * sizeOfSingleValue
-      case _ => 0L
-    }
+    // Assumption: Columns of fixed-width data types would have fit already.
+    valueSizes(values, constantSchema).map(rowNum.toLong * _)
   }
 
   /**
@@ -314,20 +345,18 @@ object BatchWithConstantDataUtils {
    */
   private def calculateMaxRows(rowNum: Int, values: InternalRow, constantSchema: StructType,
       sizeOfBatch: Array[Long], maxGpuColumnSizeBytes: Long): Int = {
-    constantSchema.zipWithIndex.map {
-      case (field, colIndex) if field.dataType == StringType
-        && !values.isNullAt(colIndex) =>
-        val sizeOfSingleValue = values.getUTF8String(colIndex).numBytes
-        if (sizeOfSingleValue == 0) {
-          // All rows can fit
-          rowNum
-        } else {
-          val availableSpace = maxGpuColumnSizeBytes - sizeOfBatch(colIndex)
-          val maxRows = (availableSpace / sizeOfSingleValue).toInt
-          // Cap it at rowNum to ensure it doesn't exceed the available rows in the group
-          Math.min(maxRows, rowNum)
-        }
-      case _ => rowNum
+    valueSizes(values, constantSchema).zipWithIndex.map { case (sizeOfSingleValue, colIndex) =>
+      if (sizeOfSingleValue == 0 || rowNum == 0) {
+        rowNum
+      } else {
+        require(sizeOfSingleValue <= maxGpuColumnSizeBytes,
+          s"Constant value of $sizeOfSingleValue bytes exceeds max GPU column size " +
+            s"$maxGpuColumnSizeBytes bytes")
+        val availableSpace = maxGpuColumnSizeBytes - sizeOfBatch(colIndex)
+        val maxRows = math.min(Int.MaxValue.toLong, availableSpace / sizeOfSingleValue).toInt
+        // Cap it at rowNum to ensure it doesn't exceed the available rows in the group
+        Math.min(maxRows, rowNum)
+      }
     }.min
   }
 

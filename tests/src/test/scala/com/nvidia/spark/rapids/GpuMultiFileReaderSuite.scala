@@ -501,7 +501,8 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
   private class CoalescingSkippedFileReader(
       blocks: Seq[TestCoalescingSingleBlock],
       skippedFiles: Set[Path],
-      partSchema: StructType)
+      partSchema: StructType,
+      extraMetrics: Map[String, GpuMetric] = Map.empty)
       extends MultiFileCoalescingPartitionReaderBase(
         new Configuration(false),
         blocks,
@@ -512,7 +513,7 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         maxGpuColumnSizeBytes = 1L << 20,
         skipReadEstimate = true,
         poolConf = new ThreadPoolConfBuilder(2, false, 1L << 20, 10000L, false).build(),
-        execMetrics = Map("bufferTime" -> NoopMetric)) {
+        execMetrics = Map("bufferTime" -> NoopMetric) ++ extraMetrics) {
 
     val updatedChunks = ArrayBuffer[(Seq[Path], ExtraInfo)]()
     val preparedChunks = ArrayBuffer[(Seq[Path], ExtraInfo)]()
@@ -886,6 +887,162 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
         assert(reader.allocatedBuffers.forall(_.getRefCount == 0))
       }
       assert(SpillFramework.stores.hostStore.numHandles == handlesBefore)
+    }
+  }
+
+  test("coalescing reader records combined files and combined reads metrics") {
+    val readSchema = StructType(Seq(StructField("id", IntegerType, nullable = false)))
+    val partSchema = StructType(Seq(StructField("p", IntegerType, nullable = false)))
+    val f1 = new Path("file:///tmp/p=1/f1")
+    val f2 = new Path("file:///tmp/p=2/f2")
+    val f3 = new Path("file:///tmp/p=3/f3")
+    val f4 = new Path("file:///tmp/p=4/f4")
+    val blocks = Seq(
+      TestCoalescingSingleBlock(f1, InternalRow(1), TestCoalescingBlock(Seq(10, 11)), readSchema),
+      TestCoalescingSingleBlock(f2, InternalRow(2), TestCoalescingBlock(Seq(20, 21)), readSchema),
+      TestCoalescingSingleBlock(f3, InternalRow(3), TestCoalescingBlock(Seq(30, 31)), readSchema,
+        splitAfter = true),
+      TestCoalescingSingleBlock(f4, InternalRow(4), TestCoalescingBlock(Seq(40, 41)), readSchema))
+
+    SparkSession.builder.appName("multiFileReaderTests").master("local[1]").getOrCreate()
+    GpuSemaphore.shutdown()
+    GpuSemaphore.initialize(1)
+    GpuDeviceManager.setRmmTaskInitEnabled(false)
+    val tc = new MockTaskContext(1L, 0)
+    TrampolineUtil.setTaskContext(tc)
+    try {
+      def runWithSkipped(skipped: Set[Path]): (Long, Long) = {
+        val combinedFiles = new LocalGpuMetric()
+        val combinedReads = new LocalGpuMetric()
+        val metricMap = Map(
+          GpuMetric.NUM_COMBINED_FILES -> combinedFiles,
+          GpuMetric.NUM_COMBINED_READS -> combinedReads)
+        withResource(new CoalescingSkippedFileReader(blocks, skipped, partSchema, metricMap)) {
+          reader => readAllIntPairs(reader)
+        }
+        (combinedFiles.value, combinedReads.value)
+      }
+
+      // Chunk 1 combines 3 files; chunk 2 has 1 file and does not increment combine metrics.
+      assertResult((3L, 1L))(runWithSkipped(Set.empty))
+      // Skipping 1 file in chunk 1 leaves 2 combined files in chunk 1.
+      assertResult((2L, 1L))(runWithSkipped(Set(f1)))
+      // Skipping 2 files in chunk 1 leaves only single-file chunks -> 0 combined.
+      assertResult((0L, 0L))(runWithSkipped(Set(f1, f2)))
+    } finally {
+      GpuSemaphore.releaseIfNecessary(tc)
+      TrampolineUtil.unsetTaskContext()
+    }
+  }
+
+  test("multithreaded cloud reader records combined files and combined reads metrics") {
+    case class TestCloudBuffer(
+        override val partitionedFile: PartitionedFile,
+        numRows: Long,
+        group: Int,
+        override val allPartValues: Option[Array[(Long, InternalRow)]] = None)
+      extends HostMemoryBuffersWithMetaDataBase {
+      override def memBuffersAndSizes: Array[SingleHMBAndMeta] =
+        Array(SingleHMBAndMeta.empty(numRows))
+      override def bytesRead: Long = 0L
+    }
+
+    def runCloudCombine(specs: Seq[(String, Long, Int)]): (Long, Long) = {
+      val files = specs.map { case (name, _, group) =>
+        PartitionedFileUtilsShim.newPartitionedFile(InternalRow(group), name, 0, 1)
+      }.toArray
+      val rowsByPath = specs.map { case (name, rows, _) => name -> rows }.toMap
+      val groupByPath = specs.map { case (name, _, group) => name -> group }.toMap
+      val combinedFiles = new LocalGpuMetric()
+      val combinedReads = new LocalGpuMetric()
+      val metricMap = Map(
+        GpuMetric.NUM_COMBINED_FILES -> combinedFiles,
+        GpuMetric.NUM_COMBINED_READS -> combinedReads)
+      val poolConf = new ThreadPoolConfBuilder(
+        maxThreadNumber = 2,
+        isMemoryBounded = false,
+        memoryCapacityFromDriver = 1L << 20,
+        timeoutMs = 10000L,
+        stageLevelPool = false).build()
+
+      val reader = new MultiFileCloudPartitionReaderBase(
+        new Configuration(false),
+        inputFiles = files,
+        poolConf = poolConf,
+        maxNumFileProcessed = files.length,
+        filters = Array.empty,
+        execMetrics = metricMap,
+        maxReadBatchSizeRows = 1000,
+        maxReadBatchSizeBytes = 1L << 20,
+        keepReadsInOrder = true,
+        combineConf = CombineConf(1L << 20, 5000)) {
+
+        override def canUseCombine: Boolean = true
+
+        override def getFileFormatShortName: String = "TEST"
+
+        override def getBatchRunner(
+            tc: TaskContext,
+            file: PartitionedFile,
+            conf: Configuration,
+            filters: Array[Filter]): AsyncRunner[HostMemoryBuffersWithMetaDataBase] = {
+          AsyncRunner.newUnboundedTask { () =>
+            val path = file.filePath.toString()
+            TestCloudBuffer(file, rowsByPath(path), groupByPath(path))
+          }
+        }
+
+        override def combineHMBs(
+            results: Array[HostMemoryBuffersWithMetaDataBase]
+        ): HostMemoryBuffersWithMetaDataBase = {
+          val typed = results.map(_.asInstanceOf[TestCloudBuffer])
+          val firstGroup = typed.head.group
+          val (selected, leftOvers) = typed.span(_.group == firstGroup)
+          combineLeftOverFiles = if (leftOvers.nonEmpty) Some(leftOvers.toArray) else None
+          if (selected.length == 1) {
+            selected.head
+          } else {
+            val partValues = selected.map(b => (b.numRows, b.partitionedFile.partitionValues))
+            TestCloudBuffer(selected.head.partitionedFile, selected.map(_.numRows).sum,
+              firstGroup, Some(partValues))
+          }
+        }
+
+        override def readBatches(
+            fileBufsAndMeta: HostMemoryBuffersWithMetaDataBase): Iterator[ColumnarBatch] = {
+          val rows = fileBufsAndMeta.memBuffersAndSizes.map(_.numRows).sum.toInt
+          Iterator.single(new ColumnarBatch(Array.empty, rows))
+        }
+      }
+
+      withResource(reader) { r =>
+        while (r.next()) {
+          withResource(r.get()) { _ => }
+        }
+      }
+      (combinedFiles.value, combinedReads.value)
+    }
+
+    val tc = new MockTaskContext(1L, 0)
+    TrampolineUtil.setTaskContext(tc)
+    try {
+      // Group 1 combines 2 non-empty files + 1 zero-row file (= 2 combined files);
+      // Group 2 is combined via handleLeftOverCombineFiles (= 2 combined files);
+      // Group 3 is a single file (not combined).
+      assertResult((4L, 2L))(runCloudCombine(Seq(
+        ("file:///tmp/f1", 2L, 1),
+        ("file:///tmp/f2", 0L, 1),
+        ("file:///tmp/f3", 3L, 1),
+        ("file:///tmp/f4", 4L, 2),
+        ("file:///tmp/f5", 5L, 2),
+        ("file:///tmp/f6", 6L, 3))))
+
+      // 1 non-empty file + 1 zero-row file is not a multi-file combine.
+      assertResult((0L, 0L))(runCloudCombine(Seq(
+        ("file:///tmp/f1", 2L, 1),
+        ("file:///tmp/f2", 0L, 1))))
+    } finally {
+      TrampolineUtil.unsetTaskContext()
     }
   }
 }

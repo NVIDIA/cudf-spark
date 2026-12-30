@@ -32,7 +32,7 @@ import com.nvidia.spark.rapids.iceberg.parquet._
 import com.nvidia.spark.rapids.parquet.ParquetFileInfoWithBlockMeta
 import com.nvidia.spark.rapids.spill.SpillFramework
 import org.apache.hadoop.fs.Path
-import org.apache.iceberg.{MetadataColumns, Schema}
+import org.apache.iceberg.{MetadataColumns, PartitionSpec, Schema}
 import org.apache.iceberg.shaded.org.apache.parquet.schema.{
   MessageType => ShadedMessageType,
   Type => ShadedType,
@@ -2415,6 +2415,169 @@ class GpuPostProcessorSuite extends AnyFunSuite with BeforeAndAfterAll {
     withResource(processor.process(
       FuzzerUtils.createColumnarBatch(withPos, rowCount = 3, seed = 42))) { _ => }
     assert(metric.value == 0)
+  }
+
+  test("Partition values bind as appended file columns and gate combining") {
+    import com.nvidia.spark.rapids.FuzzerUtils
+    import org.apache.spark.sql.types.{IntegerType, StructField}
+
+    val dataField = Types.NestedField.optional(1, "data_col", Types.LongType.get())
+    val partField = Types.NestedField.optional(2, "part_col", Types.IntegerType.get())
+    val tableSchema = new Schema(dataField, partField)
+    val specWithPart = PartitionSpec.builderFor(tableSchema).identity("part_col").build()
+    val unpartSpec = PartitionSpec.unpartitioned()
+    val expected = new Schema(dataField, partField, MetadataColumns.SPEC_ID)
+    val specId = MetadataColumns.SPEC_ID.fieldId()
+    def constants(entries: (Int, Any)*): JHashMap[Integer, Any] = {
+      val map = new JHashMap[Integer, Any]()
+      entries.foreach { case (id, value) => map.put(id, value) }
+      map
+    }
+    val day1 = constants(2 -> 2451545, specId -> 0)
+    val day2 = constants(2 -> 2451546, specId -> 1)
+    // After partition spec evolution, part_col has no partition value in this file.
+    val unpartitioned = constants(specId -> 1)
+    val projection = IcebergPartitionProjection.create(expected, Seq(specWithPart, unpartSpec))
+    assert(projection.partitionSchema.fieldNames.toSeq == Seq("part_col", "_spec_id"))
+    def requiredNames(consts: JHashMap[Integer, Any]): Seq[String] =
+      projection.parquetRequiredSchema(expected, consts).columns().asScala.map(_.name()).toSeq
+    assert(requiredNames(day1) == Seq("data_col"))
+    assert(requiredNames(unpartitioned) == Seq("data_col", "part_col"))
+
+    def parquetSchema(withPart: Boolean): ShadedMessageType = {
+      val dataCol: ShadedType = ShadedTypes.primitive(
+        ShadedPrimitiveTypeName.INT64, ShadedRepetition.OPTIONAL).id(1).named("data_col")
+      val partCol: ShadedType = ShadedTypes.primitive(
+        ShadedPrimitiveTypeName.INT32, ShadedRepetition.OPTIONAL).id(2).named("part_col")
+      new ShadedMessageType("test", (if (withPart) Seq(dataCol, partCol) else Seq(dataCol)).asJava)
+    }
+    def processor(fileSchema: ShadedMessageType,
+        consts: JHashMap[Integer, Any]): GpuParquetReaderPostProcessor = {
+      val (info, shaded) = createParquetInfo(fileSchema)
+      new GpuParquetReaderPostProcessor(
+        info, consts, expected, shaded, Map.empty, projection.partitionIcebergSchema)
+    }
+
+    val p1 = processor(parquetSchema(withPart = false), day1)
+    val p2 = processor(parquetSchema(withPart = false), day2)
+    assert(p1.displayActionPlan() == "PassThrough")
+    assert(p1.compatibleForCombining(p2) && p2.compatibleForCombining(p1))
+
+    // Same Parquet read schema as p1, with part_col absent from both Parquet and constants:
+    // partitionValues supplies the fallback (null or v3 initialDefault), so it binds via
+    // PassThrough and can combine with p1.
+    val missing = processor(parquetSchema(withPart = false), unpartitioned)
+    assert(missing.displayActionPlan() == "PassThrough")
+    assert(p1.compatibleForCombining(missing) && missing.compatibleForCombining(p1))
+    val missingPartValues = projection.partitionValues(unpartitioned)
+    assert(missingPartValues.isNullAt(0))
+    assert(missingPartValues.getInt(1) == 1)
+
+    // When a pushed field has an Iceberg v3 initialDefault, partitionValues uses it when absent
+    // from constants while preserving explicit null partition values.
+    IcebergDefaultTestUtils.fieldWithDefaults(
+      id = 2,
+      name = "part_col",
+      icebergType = Types.IntegerType.get(),
+      required = false,
+      initialDefault = Some(Int.box(42))).foreach { partWithDefault =>
+      val defaultTable = new Schema(dataField, partWithDefault)
+      val defaultSpec = PartitionSpec.builderFor(defaultTable).identity("part_col").build()
+      val defaultExpected = new Schema(dataField, partWithDefault, MetadataColumns.SPEC_ID)
+      val defaultProj = IcebergPartitionProjection.create(
+        defaultExpected, Seq(defaultSpec, unpartSpec))
+      val fallbackRow = defaultProj.partitionValues(unpartitioned)
+      assert(fallbackRow.getInt(0) == 42)
+      assert(fallbackRow.getInt(1) == 1)
+      val nullPartRow = defaultProj.partitionValues(constants(2 -> null, specId -> 0))
+      assert(nullPartRow.isNullAt(0))
+      assert(nullPartRow.getInt(1) == 0)
+      val activeRow = defaultProj.partitionValues(day1)
+      assert(activeRow.getInt(0) == 2451545)
+      assert(activeRow.getInt(1) == 0)
+    }
+
+    // A physical part_col is decoded from Parquet and the trailing partition slot is dropped.
+    val physical = processor(parquetSchema(withPart = true), unpartitioned)
+    assert(physical.displayActionPlan() ==
+      """ProcessStruct
+        |  data_col (input[0]):
+        |    PassThrough
+        |  part_col (input[1]):
+        |    PassThrough
+        |  _spec_id (input[3]):
+        |    PassThrough""".stripMargin)
+    val batchSchema = StructType(Array(
+      StructField("data_col", LongType, true),
+      StructField("part_col", IntegerType, true),
+      StructField("part_col_slot", IntegerType, true),
+      StructField("_spec_id", IntegerType, true)))
+    val input = FuzzerUtils.createColumnarBatch(batchSchema, rowCount = 10, seed = 3)
+    def hostInts(batch: ColumnarBatch, col: Int): Seq[Option[Int]] =
+      withResource(batch.column(col).asInstanceOf[GpuColumnVector].copyToHost()) { host =>
+        (0 until batch.numRows()).map(i => if (host.isNullAt(i)) None else Some(host.getInt(i)))
+      }
+    val (expectedPart, expectedSpec) = closeOnExcept(input) { _ =>
+      (hostInts(input, 1), hostInts(input, 3))
+    }
+    withResource(physical.process(input)) { out =>
+      assert(out.numCols() == 3)
+      assert(hostInts(out, 1) == expectedPart)
+      assert(hostInts(out, 2) == expectedSpec)
+    }
+
+    // Even when Parquet alone matches expectedSchema, a trailing partition slot must be dropped
+    // instead of passing through the wider batch.
+    val noMetaExpected = new Schema(dataField, partField)
+    val noMetaProj = IcebergPartitionProjection.create(
+      noMetaExpected, Seq(specWithPart, unpartSpec))
+    val (physInfo, physShaded) = createParquetInfo(parquetSchema(withPart = true))
+    val dropSlotProc = new GpuParquetReaderPostProcessor(
+      physInfo,
+      constants(),
+      noMetaExpected,
+      physShaded,
+      Map.empty,
+      noMetaProj.partitionIcebergSchema)
+    assert(dropSlotProc.displayActionPlan() ==
+      """ProcessStruct
+        |  data_col (input[0]):
+        |    PassThrough
+        |  part_col (input[1]):
+        |    PassThrough""".stripMargin)
+    val dropSlotBatch = FuzzerUtils.createColumnarBatch(
+      StructType(Array(
+        StructField("data_col", LongType, true),
+        StructField("part_col", IntegerType, true),
+        StructField("part_col_slot", IntegerType, true))),
+      rowCount = 5,
+      seed = 7)
+    val expectedDropPart = closeOnExcept(dropSlotBatch)(hostInts(_, 1))
+    withResource(dropSlotProc.process(dropSlotBatch)) { out =>
+      assert(out.numCols() == 2)
+      assert(hostInts(out, 1) == expectedDropPart)
+    }
+
+    // `_partition` with reassigned child field IDs (as built by SparkScanBuilder) binds cleanly.
+    val partExpected = new Schema(
+      Types.NestedField.optional(MetadataColumns.PARTITION_COLUMN_ID, "_partition",
+        Types.StructType.of(
+          Types.NestedField.optional(3, "a_bucket", Types.IntegerType.get()),
+          Types.NestedField.optional(4, "b_bucket", Types.IntegerType.get()))))
+    val partProj = IcebergPartitionProjection.create(partExpected, Seq(unpartSpec))
+    val partStruct = partProj.partitionSchema.fields.head.dataType.asInstanceOf[StructType]
+    assert(partStruct.fieldNames.toSeq == Seq("a_bucket", "b_bucket"))
+    val partConst = constants(MetadataColumns.PARTITION_COLUMN_ID -> InternalRow(10, 20))
+    val emptyFile = new ShadedMessageType("test", Seq.empty[ShadedType].asJava)
+    val (emptyInfo, _) = createParquetInfo(emptyFile)
+    val partProc = new GpuParquetReaderPostProcessor(
+      emptyInfo,
+      partConst,
+      partExpected,
+      emptyFile,
+      Map.empty,
+      partProj.partitionIcebergSchema)
+    assert(partProc.displayActionPlan() == "PassThrough")
   }
 
 }

@@ -222,7 +222,8 @@ public interface IcebergShimUtils {
      * Variant-enabled shims supply the additional callback.
      */
     default SchemaWithPartnerVisitor<Type, ColumnAction> newActionBuildingVisitor(
-            Map<Integer, ?> idToConstant) {
-        return new BaseActionBuildingVisitor(idToConstant);
+            Map<Integer, ?> idToConstant,
+            Schema partitionSchema) {
+        return new BaseActionBuildingVisitor(idToConstant, partitionSchema);
     }
 }

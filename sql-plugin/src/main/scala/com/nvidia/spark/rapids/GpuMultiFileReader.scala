@@ -384,6 +384,13 @@ abstract class FilePartitionReaderBase(conf: Configuration, execMetrics: Map[Str
     batchIter = EmptyGpuColumnarBatchIterator
     isDone = true
   }
+
+  protected def recordCombinedFilesMetric(numFiles: Int): Unit = {
+    if (numFiles > 1) {
+      metrics.get(NUM_COMBINED_FILES).foreach(_ += numFiles)
+      metrics.get(NUM_COMBINED_READS).foreach(_ += 1)
+    }
+  }
 }
 
 class ThreadPoolConfBuilder(
@@ -766,6 +773,14 @@ abstract class MultiFileCloudPartitionReaderBase(
     }
   }
 
+  private def combineHMBsAndRecordMetrics(
+      results: Array[HostMemoryBuffersWithMetaDataBase]): HostMemoryBuffersWithMetaDataBase = {
+    val combined = combineHMBs(results)
+    val numFiles = combined.allPartValues.map(_.count(_._1 > 0)).getOrElse(1)
+    recordCombinedFilesMetric(numFiles)
+    combined
+  }
+
   private def getNextBuffersAndMetaAndCombine(): HostMemoryBuffersWithMetaDataBase = {
     var sizeRead = 0L
     var numRowsRead = 0L
@@ -790,7 +805,7 @@ abstract class MultiFileCloudPartitionReaderBase(
         // check if more are ready as well
         readReadyFiles(sizeRead, numRowsRead, results)
       }
-      combineHMBs(results.toArray)
+      combineHMBsAndRecordMetrics(results.toArray)
     }
   }
 
@@ -827,7 +842,7 @@ abstract class MultiFileCloudPartitionReaderBase(
         val curSize = leftOvers.map(_.memBuffersAndSizes.map(_.bytes).sum).sum
         val curNumRows = leftOvers.map(_.memBuffersAndSizes.map(_.numRows).sum).sum
         readReadyFiles(curSize, curNumRows, results)
-        combineHMBs(leftOvers ++ results)
+        combineHMBsAndRecordMetrics(leftOvers ++ results)
       }
     }
 
@@ -1366,6 +1381,7 @@ abstract class MultiFileCoalescingPartitionReaderBase(
     NvtxRegistry.FILE_FORMAT_READ_BATCH {
       val currentChunkMeta = populateCurrentBlockChunk()
       val (batchIter, effectiveMeta, effectiveRows) = readBatchData(currentChunkMeta)
+      recordCombinedFilesMetric(effectiveMeta.currentChunk.groupsByFile.size)
       new GpuColumnarBatchWithPartitionValuesIterator(batchIter, effectiveMeta.allPartValues,
         effectiveRows,
         partitionSchema, maxGpuColumnSizeBytes).map { withParts =>

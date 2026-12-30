@@ -102,7 +102,8 @@ public class ShimUtilsImpl extends Iceberg19PlusShimUtils {
 
     @Override
     public SchemaWithPartnerVisitor<Type, ColumnAction> newActionBuildingVisitor(
-            Map<Integer, ?> idToConstant) {
-        return new ActionBuildingVisitor(idToConstant);
+            Map<Integer, ?> idToConstant,
+            Schema partitionSchema) {
+        return new ActionBuildingVisitor(idToConstant, partitionSchema);
     }
 }

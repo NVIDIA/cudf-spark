@@ -19,8 +19,9 @@ import pytest
 
 from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture, \
     assert_equal_with_local_sort, assert_gpu_and_cpu_are_equal_collect, \
-    assert_gpu_and_cpu_row_counts_equal, assert_gpu_fallback_collect, assert_spark_exception
-from conftest import is_iceberg_remote_catalog, is_iceberg_rest_catalog, is_not_utc
+    assert_gpu_and_cpu_row_counts_equal, assert_gpu_fallback_collect, assert_spark_exception, \
+    collect_plan_nodes, plan_metric
+from conftest import is_iceberg_remote_catalog, is_iceberg_rest_catalog, is_not_utc, spark_jvm
 from data_gen import *
 from iceberg import (
     iceberg_format_versions, iceberg_mor_format_versions, iceberg_read_enabled_conf,
@@ -1930,6 +1931,57 @@ def _create_iceberg_add_files_identity_partition_table(format_version, spark_tmp
     return target_table
 
 
+def _create_iceberg_identity_partition_evolution_table(format_version, spark_tmp_table_factory):
+    table = get_full_table_name(spark_tmp_table_factory)
+    create_iceberg_table(
+        table,
+        df_gen=lambda spark: spark.createDataFrame([], 'a long, b string'),
+        format_version=format_version)
+
+    def append(spark, rows, schema):
+        spark.createDataFrame(rows, schema).coalesce(1).writeTo(table).append()
+
+    def setup_iceberg_table(spark):
+        # Written before `c` exists, so these files read `c` as null (or initial default in v3).
+        for batch_id in range(2):
+            append(spark, [(batch_id * 10 + i, f"pre-{batch_id}-{i}") for i in range(4)],
+                   'a long, b string')
+        if format_version == '3':
+            jvm = spark_jvm()
+            iceberg_table = jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(
+                spark._jsparkSession, table)
+            iceberg_table.updateSchema().addColumn(
+                'c', jvm.org.apache.iceberg.types.Types.StringType.get(),
+                jvm.org.apache.iceberg.expressions.Literal.of('init')).commit()
+            spark.sql(f"REFRESH TABLE {table}")
+        else:
+            spark.sql(f"ALTER TABLE {table} ADD COLUMN c STRING")
+        spark.sql(f"ALTER TABLE {table} ADD PARTITION FIELD c")
+        # Identity-partitioned files supply `c`, including a null value, from partition values.
+        part_values = [None, 'p1', 'p2', 'p3', 'p4', 'p5']
+        for batch_id in range(2):
+            append(spark,
+                   [(100 + batch_id * 20 + i, f"part-{batch_id}-{i}", part_values[i % len(part_values)])
+                    for i in range(len(part_values) * 2)],
+                   'a long, b string, c string')
+        spark.sql(f"ALTER TABLE {table} DROP PARTITION FIELD c")
+        # Later files store `c` physically and have no partition value for it.
+        for batch_id in range(2):
+            append(spark,
+                   [(200 + batch_id * 10 + i, f"post-{batch_id}-{i}", f"c-{i % 2}")
+                    for i in range(4)],
+                   'a long, b string, c string')
+        spark.sql(
+            f"ALTER TABLE {table} SET TBLPROPERTIES ("
+            "'read.split.target-size' = '268435456', "
+            "'read.split.planning-lookback' = '100')")
+        spark.sql(f"REFRESH TABLE {table}")
+
+    with_cpu_session(setup_iceberg_table)
+
+    return table
+
+
 def _set_iceberg_open_file_cost_to_zero(table):
     def configure_scan(spark):
         spark.sql(
@@ -1981,18 +2033,71 @@ def test_iceberg_metadata_only_with_partition_spec_evolution(
     _assert_iceberg_metadata_only_small_file_combine(table, '_spec_id, _partition', reader_type)
 
 
+# scenario -> (table factory, projections)
+_iceberg_partition_value_combine_scenarios = {
+    # Imported Hive partitions are identity partitions absent from the Parquet files.
+    'add_files_identity': (
+        _create_iceberg_add_files_identity_partition_table,
+        ['a, b', 'b, a', 'b, _spec_id, a, _partition']),
+    # Bucket partitions with spec evolution reach the output only through metadata columns.
+    'transform_spec_evolution': (
+        _create_iceberg_partition_spec_evolution_table,
+        ['a, b, c, _spec_id, _partition', '_partition, c, _spec_id', '_partition.b_bucket_10, _spec_id, c']),
+    # `c` is missing, then an identity partition value, then physical as the spec evolves.
+    'identity_spec_evolution': (
+        _create_iceberg_identity_partition_evolution_table,
+        ['a, b, c', 'c, _spec_id, a, _partition']),
+}
+
+
 @iceberg
 @ignore_order(local=True)
-@pytest.mark.parametrize('reader_type', rapids_reader_types)
-@pytest.mark.skipif(is_iceberg_remote_catalog(), reason = "S3tables catalog is managed")
+@pytest.mark.parametrize('scenario', list(_iceberg_partition_value_combine_scenarios))
+@pytest.mark.parametrize('reader_type', [rt for rt in rapids_reader_types if rt != 'PERFILE'])
+@pytest.mark.skipif(is_iceberg_remote_catalog(),
+                   reason="Requires control of Iceberg scan split planning")
 @pytest.mark.parametrize("format_version", iceberg_read_format_versions)
-def test_iceberg_small_file_combine_with_add_files_identity_partition(
-        format_version, spark_tmp_table_factory, reader_type):
-    table = _create_iceberg_add_files_identity_partition_table(format_version, spark_tmp_table_factory)
-    # Imported partitioned Parquet files materialize `a` from the path, not the file payload.
-    assert_gpu_and_cpu_are_equal_collect(
-        lambda spark: spark.sql(f"SELECT a, b FROM {table}"),
-        conf={**iceberg_read_enabled_conf, 'spark.rapids.sql.format.parquet.reader.type': reader_type})
+def test_iceberg_small_file_combine_across_partition_values(
+        format_version, spark_tmp_table_factory, reader_type, scenario):
+    create_table, projections = _iceberg_partition_value_combine_scenarios[scenario]
+    table = create_table(format_version, spark_tmp_table_factory)
+    _set_iceberg_open_file_cost_to_zero(table)
+    num_files, num_partitions = with_cpu_session(lambda spark: (
+        spark.table(f"{table}.files").count(),
+        spark.table(f"{table}.files").select("spec_id", "partition").distinct().count()))
+    max_same_partition_merges = num_files - num_partitions
+    for projection in projections:
+        def read_table(spark):
+            df = spark.sql(f"SELECT {projection} FROM {table}")
+            # Files with different partition values must share a scan task to combine.
+            assert df.rdd.getNumPartitions() == 1
+            return df
+
+        def assert_combined(_cpu_plan, gpu_plan):
+            scans = [node for node in collect_plan_nodes(gpu_plan, include_wrapped=True)
+                     if node.getClass().getSimpleName() == 'GpuBatchScanExec']
+            assert len(scans) == 1, f"Expected 1 GpuBatchScanExec, got {len(scans)}"
+            combined_files = plan_metric(scans[0], 'numCombinedFiles')
+            combined_reads = plan_metric(scans[0], 'numCombinedReads')
+            assert combined_files is not None and combined_reads is not None, (
+                f"Expected combine metrics on GpuBatchScanExec, got "
+                f"numCombinedFiles={combined_files}, numCombinedReads={combined_reads}")
+            # Without cross-partition combining, merges cannot exceed num_files - num_partitions.
+            merges = combined_files - combined_reads
+            assert merges > max_same_partition_merges, (
+                f"Expected files from {num_partitions} distinct partitions to combine for "
+                f"'{projection}', got numCombinedFiles={combined_files}, "
+                f"numCombinedReads={combined_reads} out of {num_files} files")
+
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            read_table,
+            conf={
+                **iceberg_read_enabled_conf,
+                'spark.rapids.sql.metrics.level': 'MODERATE',
+                'spark.rapids.sql.format.parquet.reader.type': reader_type,
+                'spark.rapids.sql.reader.multithreaded.combine.sizeBytes': '64m',
+                'spark.rapids.sql.reader.multithreaded.combine.waitTime': '5000'},
+            gpu_plan_assertion=assert_combined)
 
 
 @iceberg
