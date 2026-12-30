@@ -356,7 +356,7 @@ run_delta_lake_tests() {
       if [[ "$v" == "4.2.0" || "$v" == "4.3.0" || "$v" == "4.3.1" || "$v" =~ ^4\.3\.2\.[0123456789]+$ ]]; then
         DELTA_SPARK_LINE=${SPARK_VER%.*}
         DELTA_MAIN_JAR="io.delta:delta-spark_${DELTA_SPARK_LINE}_${SCALA_BINARY_VER}:$v"
-      elif [[ "$v" == "4.1.0" ]]; then
+      elif [[ "$v" == "4.1.0" || "$v" =~ ^4\.1\.1\.[0123456789]+$ ]]; then
         DELTA_MAIN_JAR="io.delta:delta-spark_4.1_${SCALA_BINARY_VER}:$v"
       elif [[ "$v" == "3.3.0" || "$v" == "3.3.3" || "$v" == "4.0.0" || \
           "$v" == "4.0.1" ]]; then

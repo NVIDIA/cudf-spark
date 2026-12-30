@@ -188,8 +188,7 @@ case class GpuInsertIntoHiveTable(
 
     val partitionAttributes = partitionColumnNames.takeRight(numDynamicPartitions).map { name =>
       val attr = query.resolve(name :: Nil, sparkSession.sessionState.analyzer.resolver).getOrElse {
-        throw RapidsHiveErrors.cannotResolveAttributeError(
-          name, query.output.map(_.name).mkString(", "))
+        throw RapidsHiveErrors.cannotResolveAttributeError(name, query.output.map(_.name))
       }.asInstanceOf[Attribute]
       // SPARK-28054: Hive metastore is not case preserving and keeps partition columns
       // with lower cased names. Hive will validate the column names in the partition directories

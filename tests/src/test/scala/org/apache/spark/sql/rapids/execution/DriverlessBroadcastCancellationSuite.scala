@@ -18,7 +18,7 @@ package org.apache.spark.sql.rapids.execution
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
-import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCoalesceBatches, GpuMetric, GpuOverrides, GpuOverridesListener, GpuQueryStagePrepOverrides, GpuRangeExec, GpuSinglePartitioning, GpuTransitionOverrides, JustRowsColumnarBatch, RapidsConf, RowBasedShuffleChecksumConf, ShimLoader, ShuffleBufferCatalog, SpillableColumnarBatch, TargetSize}
+import com.nvidia.spark.rapids.{DatabricksShimVersion, GpuCoalesceBatches, GpuCpuBridgeExpression, GpuMetric, GpuOverrides, GpuOverridesListener, GpuQueryStagePrepOverrides, GpuRangeExec, GpuSinglePartitioning, GpuTransitionOverrides, JustRowsColumnarBatch, RapidsConf, RowBasedShuffleChecksumConf, ShimLoader, ShuffleBufferCatalog, SpillableColumnarBatch, TargetSize}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.shims.BroadcastExchangeShims
 import org.scalatest.BeforeAndAfterAll
@@ -28,18 +28,20 @@ import org.apache.spark.{SparkEnv, SparkException}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{FileUtils, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, BindReferences, Expression, ExprId, Literal}
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.catalyst.plans.physical.IdentityBroadcastMode
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{DriverlessBroadcastPlanInfoTestSupport, InputAdapter, LeafExecNode, RangeExec, SparkPlan, UnionExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{DriverlessBroadcastPlanInfoTestSupport, ExecSubqueryExpression, InputAdapter, InSubqueryExec, LeafExecNode, ProjectExec, RangeExec, ReusedSubqueryExec, ScalarSubquery, SparkPlan, SubqueryAdaptiveBroadcastExec, SubqueryExec, UnionExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, ReusedExchangeExec}
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode}
-import org.apache.spark.sql.rapids.GpuShuffleEnv
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelationBroadcastMode, HashJoin}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuScalarSubquery, GpuShuffleEnv}
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -248,6 +250,104 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
     }
   }
 
+  test("only scalar subqueries pass the Driverless expression check") {
+    session.withActive {
+      val child = DriverlessBroadcastTestShim.scan(Seq(AttributeReference("k", LongType)()), Nil)
+      val subquery = SubqueryExec("scalar", child)
+      val cpu = ScalarSubquery(subquery, ExprId(1))
+      val gpu = GpuScalarSubquery(subquery, ExprId(2))
+      val bridge = GpuCpuBridgeExpression(Seq.empty, cpu, LongType, outputNullable = true)
+
+      def unsupported(expr: Expression): Boolean = {
+        DriverlessBroadcastEligibility.hasUnsupportedSubquery(
+          ProjectExec(Seq(Alias(expr, "s")()), child))
+      }
+
+      assert(!unsupported(cpu))
+      assert(!unsupported(gpu))
+      assert(!unsupported(bridge))
+      assert(unsupported(InSubqueryExec(Literal(1L), subquery, ExprId(3))))
+    }
+  }
+
+  test("an eligible join inside a reused adaptive scalar keeps its build Driverless") {
+    val spark = session.newSession()
+    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    spark.withActive {
+      val plan = spark.sql("""SELECT /*+ BROADCAST(b) */ MAX(a.id)
+        FROM range(10) a JOIN range(7) b ON a.id = b.id""").queryExecution.executedPlan
+        .asInstanceOf[AdaptiveSparkPlanExec]
+      plan.executedPlan.foreach {
+        case exchange: BroadcastExchangeExec =>
+          exchange.setTagValue(DriverlessBroadcastStage.eligible, true)
+        case _ =>
+      }
+      val scalar = ScalarSubquery(ReusedSubqueryExec(SubqueryExec("shared", plan)), ExprId(1))
+      val outer = ProjectExec(Seq(Alias(scalar, "s")()), EmptyColumnarPlan())
+      assert(DriverlessBroadcastEligibility.sharedBuilds(outer).isEmpty)
+    }
+  }
+
+  test("a payload consumer inside a reused adaptive scalar blocks its build only with reuse") {
+    val spark = session.newSession()
+    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    spark.withActive {
+      val plan = spark.sql("""SELECT MAX(a.id) FROM range(10) a
+        WHERE a.id NOT IN (SELECT id FROM range(7))""").queryExecution.executedPlan
+        .asInstanceOf[AdaptiveSparkPlanExec]
+      val scalar = ScalarSubquery(ReusedSubqueryExec(SubqueryExec("shared", plan)), ExprId(1))
+      val outer = ProjectExec(Seq(Alias(scalar, "s")()), EmptyColumnarPlan())
+      assert(DriverlessBroadcastEligibility.sharedBuilds(outer).nonEmpty)
+      spark.conf.set("spark.sql.exchange.reuse", "false")
+      assert(DriverlessBroadcastEligibility.sharedBuilds(outer).isEmpty)
+    }
+  }
+
+  test("a nested DPP placeholder protects only its own adaptive plan") {
+    val spark = session.newSession()
+    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    spark.conf.set("spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly", "true")
+    spark.withActive {
+      FileUtils.withTempPath { dir =>
+        val factPath = s"$dir/fact"
+        val dimensionPath = s"$dir/dimension"
+        spark.range(8).selectExpr("id AS v", "id % 2 AS k").write.partitionBy("k")
+          .parquet(factPath)
+        spark.range(2).selectExpr("id AS k", "id AS tag").write.parquet(dimensionPath)
+        val dimension = spark.read.parquet(dimensionPath).filter("tag = 1").hint("merge")
+        // Without a matching broadcast join in this plan, Spark drops the DPP.
+        val plan = spark.read.parquet(factPath).join(dimension, "k").selectExpr("max(v)")
+          .queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+        assert(plan.executedPlan.exists(_.expressions.exists(_.exists {
+          case subquery: ExecSubqueryExpression =>
+            subquery.plan.isInstanceOf[SubqueryAdaptiveBroadcastExec]
+          case _ => false
+        })))
+        val scalar = ScalarSubquery(SubqueryExec("nested", plan), ExprId(1))
+        val outer = ProjectExec(Seq(Alias(scalar, "s")()), EmptyColumnarPlan())
+        assert(DriverlessBroadcastEligibility.sharedBuilds(plan.executedPlan).nonEmpty)
+        assert(DriverlessBroadcastEligibility.sharedBuilds(outer).isEmpty)
+      }
+    }
+  }
+
+  test("adaptive DPP protects its build before Spark inserts the exchange") {
+    val spark = session.newSession()
+    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    spark.withActive {
+      val frame = spark.range(7).repartition(2)
+      val adaptive = frame.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+      val keys = Seq(adaptive.output.head)
+      val dpp = DriverlessBroadcastTestShim.adaptiveSubquery(
+        keys, frame.queryExecution.optimizedPlan, adaptive)
+      val build = adaptive.executedPlan
+      val bound = BindReferences.bindReferences(HashJoin.rewriteKeyExpr(keys), build.output)
+      val expected = BroadcastExchangeExec(HashedRelationBroadcastMode(bound), build)
+      assert(DriverlessBroadcastEligibility.sharedBuilds(dpp)
+        .exists(_.fastEquals(expected.canonicalized)))
+    }
+  }
+
   test("a CPU consumer keeps an equivalent shared GPU build on standard broadcast") {
     session.withActive {
       val key = AttributeReference("key", LongType)()
@@ -260,8 +360,13 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
       val standard = BroadcastHashJoinExec(Seq(key), reused.output, Inner, BuildRight,
         None, probe, reused, false)
       Seq(Seq(gpu, standard), Seq(standard, gpu)).foreach { consumers =>
-        val blocked = DriverlessBroadcastEligibility.sharedBuilds(UnionExec(consumers))
-        assert(blocked.exists(_.fastEquals(cpu.canonicalized)))
+        val plan = UnionExec(consumers)
+        val scalar = ScalarSubquery(SubqueryExec("mixed", ProjectExec(Seq(key), plan)), ExprId(4))
+        val outer = ProjectExec(Seq(Alias(scalar, "s")()), probe)
+        Seq(plan, outer).foreach { consumer =>
+          val blocked = DriverlessBroadcastEligibility.sharedBuilds(consumer)
+          assert(blocked.exists(_.fastEquals(cpu.canonicalized)))
+        }
       }
     }
   }
@@ -290,6 +395,49 @@ class DriverlessBroadcastCancellationSuite extends AnyFunSuite with BeforeAndAft
           .isInstanceOf[GpuDriverlessBroadcastHashJoinExec])
       }
       assert(GpuDriverlessBroadcastHashJoinExec.rewrite(standard, conf) eq standard)
+    }
+  }
+
+  test("driverless eligibility SQLConf overload respects hash-table reuse and GPU shuffle") {
+    session.withActive {
+      val key = AttributeReference("key", LongType)()
+      val probe = GpuRangeExec(0, 4, 1, 1, Seq(key), 1024)
+      val child = GpuRangeExec(0, 2, 1, 1, Seq(key.newInstance()), 1024)
+      val cpu = BroadcastExchangeExec(IdentityBroadcastMode, child)
+      val gpu = DriverlessBroadcastTestShim.join(probe,
+        GpuBroadcastExchangeExec(IdentityBroadcastMode, child)(cpu))
+
+      def makeSqlConf(shuffleEnabled: Boolean, hashTableReuse: Boolean): SQLConf = {
+        val sqlConf = new SQLConf()
+        sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_ENABLED.key, shuffleEnabled.toString)
+        sqlConf.setConfString(RapidsConf.SHUFFLE_MANAGER_MODE.key, "UCX")
+        sqlConf.setConfString(RapidsConf.HASH_TABLE_REUSE.key, hashTableReuse.toString)
+        sqlConf
+      }
+
+      val eligibleConf = makeSqlConf(shuffleEnabled = true, hashTableReuse = false)
+      assert(GpuShuffleEnv.useGPUShuffle(eligibleConf))
+      val eligibleAnalysis = DriverlessBroadcastEligibility.analyze(gpu, eligibleConf)
+      assert(eligibleAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(eligibleConf)).reasons)
+      if (isDatabricks) {
+        assert(eligibleAnalysis.reasons.exists(_.contains("Databricks")))
+      } else {
+        assert(eligibleAnalysis.reasons.isEmpty)
+      }
+
+      val reuseConf = makeSqlConf(shuffleEnabled = true, hashTableReuse = true)
+      val reuseAnalysis = DriverlessBroadcastEligibility.analyze(gpu, reuseConf)
+      assert(reuseAnalysis.reasons.contains("hash-table reuse is enabled"))
+      assert(reuseAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(reuseConf)).reasons)
+
+      val disabledConf = makeSqlConf(shuffleEnabled = false, hashTableReuse = false)
+      assert(!GpuShuffleEnv.useGPUShuffle(disabledConf))
+      val disabledAnalysis = DriverlessBroadcastEligibility.analyze(gpu, disabledConf)
+      assert(disabledAnalysis.reasons.contains("GPU shuffle is unavailable"))
+      assert(disabledAnalysis.reasons ===
+        DriverlessBroadcastEligibility.analyze(gpu, new RapidsConf(disabledConf)).reasons)
     }
   }
 

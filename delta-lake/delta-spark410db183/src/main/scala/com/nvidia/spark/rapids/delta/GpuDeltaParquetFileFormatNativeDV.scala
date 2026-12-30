@@ -39,4 +39,5 @@ case class GpuDeltaParquetFileFormatNativeDV(
     tablePath, isCDCRead,
     GpuDeltaParquetFileFormat.isLowShuffleMergeDiscoveryScan(relation.options),
     relation.options.getOrElse(
-      GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_ROW_INDEX_COLUMN_OPTION, METADATA_ROW_IDX_COL))
+      GpuDeltaParquetFileFormat.LOW_SHUFFLE_MERGE_ROW_INDEX_COLUMN_OPTION, METADATA_ROW_IDX_COL),
+    GpuDeltaParquetFileFormat.isLowShuffleMergeRetentionScan(relation.options))

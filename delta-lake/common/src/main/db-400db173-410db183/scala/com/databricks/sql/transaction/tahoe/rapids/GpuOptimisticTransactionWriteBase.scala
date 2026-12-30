@@ -159,7 +159,6 @@ abstract class GpuOptimisticTransactionWriteBase(
 
       val (statsDataSchema, statsCollectionSchema) = getStatsSchema(output, partitionSchema)
 
-      val indexedCols = DeltaConfigs.DATA_SKIPPING_NUM_INDEXED_COLS.fromMetaData(metadata)
       val prefixLength =
         spark.sessionState.conf.getConf(DeltaSQLConf.DATA_SKIPPING_STRING_PREFIX_LENGTH)
       val tableSchema = {
@@ -172,15 +171,17 @@ abstract class GpuOptimisticTransactionWriteBase(
           statsDataSchema.toStructType
         }
       }
+      val statsColumnSelection =
+        GpuStatsColumnSelection.fromMetadata(metadata, tableSchema)
 
       val _spark = spark
       val statsCollection = new GpuStatisticsCollection {
         override val spark = _spark
         override val deletionVectorsSupported: Boolean =
           DeletionVectorUtils.deletionVectorsWritable(snapshot, newProtocol, newMetadata)
-        override val tableDataSchema = tableSchema
+        override val tableDataSchema = statsColumnSelection.tableDataSchema
         override val dataSchema = statsDataSchema.toStructType
-        override val numIndexedCols = indexedCols
+        override val numIndexedCols = statsColumnSelection.numIndexedCols
         override val stringPrefixLength: Int = prefixLength
       }
 
@@ -205,7 +206,8 @@ abstract class GpuOptimisticTransactionWriteBase(
       isOptimizeOverride: Option[Boolean],
       keepPartitionIdTag: Boolean,
       forcePreserveInputOrder: Boolean,
-      context: Option[String]): (Seq[FileAction], QueryExecution) = {
+      context: Option[String],
+      onExecutedPlan: SparkPlan => Unit = _ => ()): (Seq[FileAction], QueryExecution) = {
     hasWritten = true
 
     val spark = inputData.sparkSession
@@ -333,6 +335,7 @@ abstract class GpuOptimisticTransactionWriteBase(
           partitionColumns = partitioningColumns,
           statsTrackers = optionalStatsTracker.toSeq ++ identityTracker.toSeq ++ statsTrackers,
           options = options)
+        onExecutedPlan(physicalPlan)
       } catch {
         case s: SparkException =>
           // Pull an InvariantViolationException up to the top level if it was the root cause.
@@ -374,6 +377,13 @@ abstract class GpuOptimisticTransactionWriteBase(
       additionalConstraints: Seq[Constraint]): Seq[FileAction] = {
     val (fileActions, _) =
       gpuWriteFiles(inputData, writeOptions, additionalConstraints, None, false, false, None)
+    fileActions
+  }
+
+  private[rapids] def writeFilesWithPlanHook(
+      inputData: Dataset[_])(onExecutedPlan: SparkPlan => Unit): Seq[FileAction] = {
+    val (fileActions, _) =
+      gpuWriteFiles(inputData, None, Seq.empty, None, false, false, None, onExecutedPlan)
     fileActions
   }
 }

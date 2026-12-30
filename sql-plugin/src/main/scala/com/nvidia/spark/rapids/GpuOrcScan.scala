@@ -38,7 +38,7 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.SchemaUtils._
-import com.nvidia.spark.rapids.filecache.FileCache
+import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, OrcColumnarInputFile}
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{CastStrings, GpuTimeZoneDB, RmmSpark}
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
@@ -293,7 +293,6 @@ object GpuOrcScan {
     }
   }
 
-
   /**
    * Cast the column to the target type for ORC schema evolution.
    * It is designed to support all the cases that `canCast` returns true.
@@ -463,8 +462,10 @@ object GpuOrcScan {
         GpuCast.doCast(col, fromDataType, targetType)
 
       case (DType.STRING, DType.STRING) if originalFromDt.isInstanceOf[CharType] =>
-        // Trim trailing whitespace off of output strings, to match CPU output.
-        col.rstrip()
+        // ORC CHAR padding is ASCII space. The default rstrip also removes tabs and newlines.
+        withResource(Scalar.fromString(" ")) { space =>
+          col.rstrip(space)
+        }
 
       // TODO more types, tracked in https://github.com/NVIDIA/spark-rapids/issues/5895
       case (f, t) =>
@@ -858,59 +859,11 @@ case class GpuOrcPartitionReaderFactory(
         maxReadBatchSizeBytes, targetBatchSizeBytes,
         useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate,
         metrics, filterHandler.isCaseSensitive)
-      ColumnarPartitionReaderWithPartitionValues.newReader(partFile, reader, partitionSchema,
+      ColumnarPartitionReaderWithConstantValues.newReader(partFile, reader, partitionSchema,
         maxGpuColumnSizeBytes)
     }
   }
 }
-
-/**
- * This class describes a stripe that will appear in the ORC output memory file.
- *
- * @param infoBuilder builder for output stripe info that has been populated with
- *                    all fields except those that can only be known when the file
- *                    is being written (e.g.: file offset, compressed footer length)
- * @param footer stripe footer
- * @param inputDataRanges input file ranges (based at file offset 0) of stripe data
- */
-case class OrcOutputStripe(
-    infoBuilder: OrcProto.StripeInformation.Builder,
-    footer: OrcProto.StripeFooter,
-    inputDataRanges: DiskRangeList)
-
-/**
- * This class holds fields needed to read and iterate over the OrcFile
- *
- * @param filePath  ORC file path
- * @param conf      the Hadoop configuration
- * @param fileSchema the schema of the whole ORC file
- * @param updatedReadSchema read schema mapped to the file's field names
- * @param evolution  infer and track the evolution between the schema as stored in the file and
- *                   the schema that has been requested by the reader.
- * @param fileTail   the ORC FileTail
- * @param compressionSize  the ORC compression size
- * @param compressionKind  the ORC compression type
- * @param readerOpts  options for creating a RecordReader.
- * @param blockIterator an iterator over the ORC output stripes
- * @param requestedMapping the optional requested column ids
- * @param writerTimezone the writer timezone ID from ORC stripe footers
- * @param writerUsedProlepticGregorian whether the writer used the proleptic Gregorian calendar
- */
-case class OrcPartitionReaderContext(
-    filePath: Path,
-    conf: Configuration,
-    fileSchema: TypeDescription,
-    updatedReadSchema: TypeDescription,
-    evolution: SchemaEvolution,
-    fileTail: OrcProto.FileTail,
-    compressionSize: Int,
-    compressionKind: CompressionKind,
-    readerOpts: Reader.Options,
-    blockIterator: BufferedIterator[OrcOutputStripe],
-    requestedMapping: Option[Array[Int]],
-    writerTimezone: String,
-    writerUsedProlepticGregorian: Boolean,
-    inputFile: RapidsInputFile)
 
 case class OrcBlockMetaForSplitCheck(
     filePath: Path,
@@ -993,11 +946,7 @@ trait OrcCommonFunctions extends OrcCodecWritingHelper { self: FilePartitionRead
       dataReader: GpuOrcDataReader,
       out: HostMemoryOutputStream,
       inputDataRanges: Seq[(Long, DiskRangeList)]): Unit = {
-
-    val start = System.nanoTime()
     dataReader.copyFileDataToHostStream(out, inputDataRanges)
-    val end = System.nanoTime()
-    metrics.get(READ_FS_TIME).foreach(_.add(end - start))
   }
 
   /** Get the ORC schema corresponding to the file being constructed for the GPU */
@@ -1591,9 +1540,11 @@ private case class GpuOrcFileFilterHandler(
     val filePath = new Path(new URI(partFile.filePath.toString()))
     val fs = filePath.getFileSystem(conf)
     val inputFile = fileIO.newInputFile(filePath)
+    val columnarInputFile = CachedColumnarInputFile.wrap(
+      new OrcColumnarInputFile(inputFile, filePath, metrics), metrics)
     val orcFileReaderOpts = OrcFile.readerOptions(conf)
         .filesystem(fs)
-        .orcTail(GpuOrcFileFilterHandler.getOrcTail(filePath, inputFile, metrics))
+        .orcTail(columnarInputFile.readFooter())
 
     // After getting the necessary information from ORC reader, we must close the ORC reader
     OrcShims.withReader(OrcFile.createReader(filePath, orcFileReaderOpts)) { orcReader =>
@@ -2117,50 +2068,17 @@ private[rapids] object GpuOrcTailReader {
       inputFile: RapidsInputFile): ByteBuffer = {
     GpuOrcFileFilterHandler.readOrcTailBuffer(filePath, inputFile)
   }
+
+  def loadOrcTailFromBuffer(bb: ByteBuffer): OrcTail = {
+    GpuOrcFileFilterHandler.loadOrcTailFromBuffer(bb)
+  }
 }
 
 private object GpuOrcFileFilterHandler {
   // footer buffer is prefixed by a file size and a file modification timestamp
   private val TAIL_PREFIX_SIZE = 2 * java.lang.Long.BYTES
 
-  private def getOrcTail(
-      filePath: Path,
-      inputFile: RapidsInputFile,
-      metrics: Map[String, GpuMetric]): OrcTail = {
-    val cachedFooter = FileCache.get.getFooter(inputFile)
-    val bb = cachedFooter.map { hmb =>
-      // ORC can only deal with on-heap buffers
-      val hmbLength = hmb.getLength
-      val bb = withResource(hmb) { _ =>
-        val bb = ByteBuffer.allocate(hmbLength.toInt)
-        hmb.getBytes(bb.array(), 0, 0, hmbLength.toInt)
-        bb
-      }
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_HITS, NoopMetric) += 1
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_HITS_SIZE, NoopMetric) += hmbLength
-      bb
-    }.getOrElse {
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES, NoopMetric) += 1
-      val bb = readOrcTailBuffer(filePath, inputFile)
-      val bbSize = bb.remaining()
-      metrics.getOrElse(GpuMetric.FILECACHE_FOOTER_MISSES_SIZE, NoopMetric) += bbSize
-      // footer was not cached, so try to cache it
-      // If we get a filecache token then we can complete the caching by providing the data.
-      // If we do not get a token then we should not cache this data.
-      val cacheToken = FileCache.get.startFooterCache(inputFile)
-      cacheToken.foreach { t =>
-        val hmb = closeOnExcept(HostMemoryBuffer.allocate(bbSize, false)) { hmb =>
-          hmb.setBytes(0, bb.array(), 0, bbSize)
-          hmb
-        }
-        t.complete(hmb)
-      }
-      bb
-    }
-    loadOrcTailFromBuffer(bb)
-  }
-
-  private def loadOrcTailFromBuffer(bb: ByteBuffer): OrcTail = {
+  def loadOrcTailFromBuffer(bb: ByteBuffer): OrcTail = {
     if (bb.remaining == 0) {
       buildEmptyTail()
     } else {
@@ -2559,6 +2477,9 @@ class MultiFileCloudOrcPartitionReader(
     if (queryUsesInputFile) {
       logDebug("Can't use combine mode because query uses 'input_file_xxx' function(s)")
       false
+    } else if (ignoreCorruptFiles) {
+      logDebug("Can't use combine mode because corrupt files are ignored")
+      false
     } else {
       val canUse = combineConf.combineThresholdSize > 0
       if (!canUse) {
@@ -2604,10 +2525,10 @@ class MultiFileCloudOrcPartitionReader(
         meta.allPartValues match {
           case Some(partRowsAndValues) =>
             val (rowsPerPart, partValues) = partRowsAndValues.unzip
-            BatchWithPartitionDataUtils.addPartitionValuesToBatch(batch, rowsPerPart,
+            BatchWithConstantDataUtils.addConstantValuesToBatch(batch, rowsPerPart,
               partValues, partitionSchema, maxGpuColumnSizeBytes)
           case None =>
-            BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+            BatchWithConstantDataUtils.addConstantRowToBatch(batch,
               meta.partitionedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
         }
 
@@ -2670,7 +2591,7 @@ class MultiFileCloudOrcPartitionReader(
         batchIter.flatMap { batch =>
           // we have to add partition values here for this batch, we already verified that
           // its not different for all the blocks in this batch
-          BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+          BatchWithConstantDataUtils.addConstantRowToBatch(batch,
             partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
         }
       }

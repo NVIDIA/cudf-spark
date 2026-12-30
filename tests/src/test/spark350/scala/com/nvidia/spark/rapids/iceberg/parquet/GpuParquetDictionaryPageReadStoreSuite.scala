@@ -31,8 +31,10 @@ import scala.util.Random
 import ai.rapids.cudf.HostMemoryBuffer
 import com.nvidia.spark.rapids.{GpuMetric, LocalGpuMetric, NoopMetric, RapidsConf}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.fileio.ParquetColumnarInputFile
 import com.nvidia.spark.rapids.fileio.iceberg.IcebergInputFile
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
+import org.apache.hadoop.fs.Path
 import org.apache.iceberg.io.{InputFile, SeekableInputStream}
 import org.apache.iceberg.shaded.org.apache.parquet.ParquetReadOptions
 import org.apache.iceberg.shaded.org.apache.parquet.bytes.{ByteBufferAllocator, BytesInput}
@@ -199,7 +201,8 @@ class GpuParquetDictionaryPageReadStoreSuite extends AnyFunSuite {
       loadTime: GpuMetric = NoopMetric,
       maxPageBytes: Int = defaultMaxPageBytes): GpuParquetDictionaryPageReadStore = {
     val options = ParquetReadOptions.builder().withAllocator(allocator).build()
-    GpuParquetDictionaryPageReadStore.factory(file, options, loadTime, headerReadBytes,
+    val columnarFile = new ParquetColumnarInputFile(file, new Path(file.path()), Map.empty)
+    GpuParquetDictionaryPageReadStore.factory(columnarFile, options, loadTime, headerReadBytes,
       maxInitialReadBytes, maxPageBytes).apply(block)
   }
 

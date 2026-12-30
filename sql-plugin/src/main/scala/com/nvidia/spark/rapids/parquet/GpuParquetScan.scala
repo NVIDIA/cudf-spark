@@ -16,10 +16,9 @@
 
 package com.nvidia.spark.rapids.parquet
 
-import java.io.{Closeable, EOFException, FileNotFoundException, InputStream, IOException, OutputStream}
+import java.io.{EOFException, FileNotFoundException, InputStream, IOException, OutputStream}
 import java.net.URI
 import java.nio.ByteBuffer
-import java.nio.channels.SeekableByteChannel
 import java.nio.charset.StandardCharsets
 import java.util.{Collections, Locale}
 
@@ -28,8 +27,7 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 import scala.language.implicitConversions
 
-import ai.rapids.cudf._
-import ai.rapids.cudf.{ParquetChunkedReader => JniParquetChunkedReader}
+import ai.rapids.cudf.{ParquetChunkedReader => JniParquetChunkedReader, _}
 import com.github.luben.zstd.ZstdDecompressCtx
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -37,12 +35,12 @@ import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.RapidsConf.ParquetFooterReaderType
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
-import com.nvidia.spark.rapids.filecache.FileCache
+import com.nvidia.spark.rapids.fileio.{CachedColumnarInputFile, ColumnarInputFile, ParquetColumnarInputFile}
 import com.nvidia.spark.rapids.io.async._
 import com.nvidia.spark.rapids.jni.{DateTimeRebase, ParquetFooter, RmmSpark}
 import com.nvidia.spark.rapids.jni.fileio.{RapidsFileIO, RapidsInputFile}
 import com.nvidia.spark.rapids.jni.fileio.RapidsInputFile.CopyRange
-import com.nvidia.spark.rapids.parquet.ParquetPartitionReader.{LocalCopy, PARQUET_MAGIC}
+import com.nvidia.spark.rapids.parquet.ParquetPartitionReader.PARQUET_MAGIC
 import com.nvidia.spark.rapids.perf.HistorySizedFileScan
 import com.nvidia.spark.rapids.shims.{ColumnDefaultValuesShims, GpuParquetCrypto, GpuTypeShims,
   ParquetMissingStructShims, ParquetVariantShims, ShimFilePartitionReaderFactory, SparkShimImpl}
@@ -355,62 +353,6 @@ object GpuParquetScan {
     }
   }
 
-  /**
-   * Read the given byte ranges from `inputFile` into `output` using the
-   * vectored API. Returns the total number of bytes read.
-   *
-   * Wall time is accumulated to READ_FS_TIME. WRITE_BUFFER_TIME has no
-   * analog on this path -- readVectored writes directly into `output` in
-   * a single bundled call -- and remains scoped to the CPU decompress
-   * path in copyAndUncompressBlocksData.
-   */
-  private[parquet] def readRangesToHostMemory(
-      inputFile: RapidsInputFile,
-      output: HostMemoryBuffer,
-      ranges: Seq[CopyRange],
-      metrics: Map[String, GpuMetric]): Long = {
-    if (ranges.isEmpty) {
-      0L
-    } else {
-      metrics.getOrElse(READ_FS_TIME, NoopMetric).ns {
-        inputFile.readVectored(output, ranges.asJava)
-      }
-      ranges.map(_.getLength).sum
-    }
-  }
-
-  private[parquet] def coalesceReads(ranges: Seq[CopyRange]): Seq[CopyRange] = {
-    val coalesced = new ArrayBuffer[CopyRange](ranges.length)
-    var currentRange: CopyRange = null
-    var currentRangeEnd = 0L
-
-    def addCurrentRange(): Unit = {
-      if (currentRange != null) {
-        val rangeLength = currentRangeEnd - currentRange.getInputOffset
-        if (rangeLength == currentRange.getLength) {
-          coalesced += currentRange
-        } else {
-          coalesced += new CopyRange(
-            currentRange.getInputOffset, rangeLength, currentRange.getOutputOffset)
-        }
-        currentRange = null
-        currentRangeEnd = 0L
-      }
-    }
-
-    ranges.foreach { c =>
-      if (c.getInputOffset == currentRangeEnd) {
-        currentRangeEnd += c.getLength
-      } else {
-        addCurrentRange()
-        currentRange = c
-        currentRangeEnd = c.getInputOffset + c.getLength
-      }
-    }
-    addCurrentRange()
-    coalesced.toSeq
-  }
-
   def throwIfRebaseNeededInExceptionMode(table: Table, dateRebaseMode: DateTimeRebaseMode,
       timestampRebaseMode: DateTimeRebaseMode): Unit = {
     (0 until table.getNumberOfColumns).foreach { i =>
@@ -487,7 +429,7 @@ object GpuParquetScan {
 
 // contains meta about all the blocks in a file
 case class ParquetFileInfoWithBlockMeta(filePath: Path, blocks: collection.Seq[BlockMetaData],
-    partValues: InternalRow, schema: MessageType, readSchema: StructType,
+    constantValues: InternalRow, schema: MessageType, readSchema: StructType,
     dateRebaseMode: DateTimeRebaseMode, timestampRebaseMode: DateTimeRebaseMode,
     hasInt96Timestamps: Boolean,
     // Row number of the first row in each block considering all rows in blocks.
@@ -703,15 +645,10 @@ protected case class GpuParquetFileFilterHandler(
     convertToParquetNative(schema).asInstanceOf[ParquetFooter.StructElement]
   }
 
-  private def getFooterBuffer(
-      inputFile: RapidsInputFile,
-      filePath: Path,
-      metrics: Map[String, GpuMetric]): HostMemoryBuffer = {
-    withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-        ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { hmb =>
-      // buffer includes header and trailing length and magic, stripped here
-      hmb.slice(MAGIC.length, hmb.getLength - Integer.BYTES - MAGIC.length)
-    }
+  private def sliceThriftFooter(buf: HostMemoryBuffer): HostMemoryBuffer = {
+    // Drop the leading magic and the trailing footer length and magic from the framed buffer.
+    val thriftFooterLength = buf.getLength - MAGIC.length - FOOTER_LENGTH_SIZE - MAGIC.length
+    buf.slice(MAGIC.length, thriftFooterLength)
   }
 
   /**
@@ -724,22 +661,17 @@ protected case class GpuParquetFileFilterHandler(
       filePath: Path,
       fileSize: Long = -1L): HostMemoryBuffer = {
     val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, fileSize)
-    withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-        ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { buf =>
-      // Drop the leading magic, and the trailing footer length and magic, to leave the thrift
-      // metadata the hybrid scan reader expects.
-      val thriftFooterLength = buf.getLength - MAGIC.length - FOOTER_LENGTH_SIZE - MAGIC.length
-      buf.slice(MAGIC.length, thriftFooterLength)
-    }
+    val columnarFile = CachedColumnarInputFile.wrap(
+      new ParquetColumnarInputFile(inputFile, filePath, metrics), metrics)
+    withResource(columnarFile.readFooterBuffer())(sliceThriftFooter)
   }
 
   private def readAndFilterFooter(
-      inputFile: RapidsInputFile,
+      columnarFile: ColumnarInputFile[ParquetMetadata],
       file: PartitionedFile,
-      readDataSchema: StructType,
-      filePath: Path): ParquetFooter = {
+      readDataSchema: StructType): ParquetFooter = {
     val footerSchema = convertToFooterSchema(readDataSchema)
-    val footerBuffer = getFooterBuffer(inputFile, filePath, metrics)
+    val footerBuffer = withResource(columnarFile.readFooterBuffer())(sliceThriftFooter)
     withResource(footerBuffer) { footerBuffer =>
       NvtxRegistry.PARQUET_PARSE_FILTER_FOOTER {
         // In the future, if we know we're going to read the entire file,
@@ -750,23 +682,6 @@ protected case class GpuParquetFileFilterHandler(
 
         ParquetFooter.readAndFilter(footerBuffer, file.start, len,
           footerSchema, !isCaseSensitive)
-      }
-    }
-  }
-
-  @scala.annotation.nowarn(
-    "msg=method readFooter in class ParquetFileReader is deprecated"
-  )
-  private def readAndSimpleFilterFooter(
-      inputFile: RapidsInputFile,
-      file: PartitionedFile,
-      filePath: Path): ParquetMetadata = {
-    //noinspection ScalaDeprecation
-    NvtxRegistry.PARQUET_READ_FOOTER {
-      withResource(ParquetFooterUtils.getFooterBuffer(inputFile, metrics,
-          ParquetFooterUtils.readFooterBufferFromInputFile(inputFile, filePath))) { hmb =>
-        ParquetFileReader.readFooter(new HMBInputFile(hmb),
-          ParquetMetadataConverter.range(file.start, file.start + file.length))
       }
     }
   }
@@ -790,12 +705,15 @@ protected case class GpuParquetFileFilterHandler(
         }
       }
       val inputFile = GpuParquetScan.openInputFile(fileIO, filePath, file.fileSize)
+      val metadataFilter = ParquetMetadataConverter.range(file.start, file.start + file.length)
+      val columnarFile: ColumnarInputFile[ParquetMetadata] = CachedColumnarInputFile.wrap(
+        new ParquetColumnarInputFile(inputFile, filePath, metadataFilter, metrics), metrics)
       val footer: ParquetMetadata = try {
         footerReader match {
           case reader
               if GpuParquetFileFilterHandler.useNativeFooterReader(reader, readDataSchema) =>
-            val (serialized, rowIndexOffsets) = withResource(readAndFilterFooter(inputFile, file,
-              readDataSchema, filePath)) { tableFooter =>
+            val (serialized, rowIndexOffsets) = withResource(readAndFilterFooter(columnarFile, file,
+              readDataSchema)) { tableFooter =>
                 if (tableFooter.getNumColumns <= 0) {
                   // Special case because java parquet reader does not like having 0 columns.
                   val offsets = tableFooter.getRowIndexOffsets
@@ -846,7 +764,7 @@ protected case class GpuParquetFileFilterHandler(
             }
             footer
           case _ =>
-            readAndSimpleFilterFooter(inputFile, file, filePath)
+            columnarFile.readFooter()
         }
       } catch {
         case e if GpuParquetCrypto.isColumnarCryptoException(e) =>
@@ -1570,7 +1488,8 @@ case class GpuParquetMultiFilePartitionReaderFactory(
       new HybridScanMultithreadedParquetPartitionReader(fileIO, conf, files,
         HybridScanContext(readDataSchema, config.filters, config.filterKeepThreshold,
           config.maxH2DPackSize, config.minH2DPackSize, execMetrics,
-          RapidsConf.GpuDirectStorageMode.OFF),
+          RapidsConf.GpuDirectStorageMode.OFF, maxReadBatchSizeRows, maxReadBatchSizeBytes,
+          skipReadEstimate),
         readFooter,
         maxReadBatchSizeRows = maxReadBatchSizeRows,
         maxReadBatchSizeBytes = maxReadBatchSizeBytes,
@@ -1614,7 +1533,7 @@ abstract class GpuParquetPartitionReaderFactoryBase(
     broadcastedConf: Broadcast[SerializableConfiguration],
     dataSchema: StructType,
     readDataSchema: StructType,
-    partitionSchema: StructType,
+    constantSchema: StructType,
     rapidsConf: RapidsConf,
     metrics: Map[String, GpuMetric],
     params: Map[String, String])
@@ -1652,7 +1571,7 @@ abstract class GpuParquetPartitionReaderFactoryBase(
   override def buildColumnarReader(
       partitionedFile: PartitionedFile): PartitionReader[ColumnarBatch] = {
     val reader = buildBaseColumnarParquetReader(partitionedFile)
-    ColumnarPartitionReaderWithPartitionValues.newReader(partitionedFile, reader, partitionSchema,
+    ColumnarPartitionReaderWithConstantValues.newReader(partitionedFile, reader, constantSchema,
       maxGpuColumnSizeBytes)
   }
 
@@ -1665,19 +1584,21 @@ case class GpuParquetPartitionReaderFactory(
     broadcastedConf: Broadcast[SerializableConfiguration],
     dataSchema: StructType,
     readDataSchema: StructType,
-    partitionSchema: StructType,
+    constantSchema: StructType,
     filters: Array[Filter],
     @transient rapidsConf: RapidsConf,
     metrics: Map[String, GpuMetric],
     @transient params: Map[String, String],
-    hybridScanAllowed: Boolean = false)
+    hybridScanAllowed: Boolean = false,
+    rowIndexColumnIndex: Int = -1)
   extends GpuParquetPartitionReaderFactoryBase(
-    sqlConf, broadcastedConf, dataSchema, readDataSchema, partitionSchema,
+    sqlConf, broadcastedConf, dataSchema, readDataSchema, constantSchema,
     rapidsConf, metrics, params) with Logging {
 
-  // Only set for an eligible read.
+  // Only the parquet-mr reader populates generated row indexes.
   private val hybridScanConfig = HybridScanPipeline.configFor(
-    rapidsConf, sqlConf, broadcastedConf.value.value, hybridScanAllowed, readDataSchema, filters,
+    rapidsConf, sqlConf, broadcastedConf.value.value,
+    hybridScanAllowed && rowIndexColumnIndex < 0, readDataSchema, filters,
     useChunkedReader, compressCfg, readUseFieldId)
 
   override protected def buildBaseColumnarParquetReader(
@@ -1715,7 +1636,8 @@ case class GpuParquetPartitionReaderFactory(
       new HybridScanPerFileParquetPartitionReader(
         HybridScanSplit(byteSource, file.start, file.length), footer, options,
         HybridScanContext(readDataSchema, config.filters, config.filterKeepThreshold,
-          config.maxH2DPackSize, config.minH2DPackSize, metrics, config.gdsMode))
+          config.maxH2DPackSize, config.minH2DPackSize, metrics, config.gdsMode,
+          maxReadBatchSizeRows, maxReadBatchSizeBytes, skipReadEstimate))
     }
   }
 
@@ -1723,18 +1645,26 @@ case class GpuParquetPartitionReaderFactory(
       file: PartitionedFile,
       conf: Configuration): PartitionReader[ColumnarBatch] = {
     val startTime = System.nanoTime()
-    val singleFileInfo = filterHandler.filterBlocks(fileIO, footerReadType, file, conf, filters,
-      readDataSchema)
+    val singleFileInfo = if (rowIndexColumnIndex < 0) {
+      filterHandler.filterBlocks(fileIO, footerReadType, file, conf, filters, readDataSchema)
+    } else {
+      // A generated row index has no physical column. The Java footer reader preserves
+      // individual row groups even when none of the requested columns is stored in the file.
+      val physicalSchema = StructType(readDataSchema.fields.patch(rowIndexColumnIndex, Nil, 1))
+      filterHandler.filterBlocks(fileIO, ParquetFooterReaderType.JAVA, file, conf, filters,
+        physicalSchema)
+    }
     metrics.get(FILTER_TIME).foreach {
       _ += (System.nanoTime() - startTime)
     }
     metrics.get(ROW_GROUPS_FETCHED).foreach(_ += singleFileInfo.numRowGroups)
     new ParquetPartitionReader(fileIO, conf, file, singleFileInfo.filePath, singleFileInfo.blocks,
-      singleFileInfo.schema, isCaseSensitive, readDataSchema, partitionSchema, debugDumpPrefix,
+      singleFileInfo.schema, isCaseSensitive, readDataSchema, constantSchema, debugDumpPrefix,
       debugDumpAlways, maxReadBatchSizeRows, maxReadBatchSizeBytes, targetSizeBytes,
       useChunkedReader, maxChunkedReaderMemoryUsageSizeBytes, skipReadEstimate, compressCfg,
       metrics, singleFileInfo.dateRebaseMode,
-      singleFileInfo.timestampRebaseMode, singleFileInfo.hasInt96Timestamps, readUseFieldId)
+      singleFileInfo.timestampRebaseMode, singleFileInfo.hasInt96Timestamps, readUseFieldId,
+      rowIndexColumnIndex)
   }
 }
 
@@ -1904,32 +1834,33 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       realStartOffset: Long,
       metrics: Map[String, GpuMetric]): Seq[BlockMetaData] = {
     val startPos = out.getPos
-    val inputFile = fileIO.newInputFile(filePath)
-    val remoteItems = new ArrayBuffer[CopyRange](blocks.length)
+    val columnarFile = CachedColumnarInputFile.wrap(
+      new ParquetColumnarInputFile(fileIO.newInputFile(filePath), filePath, metrics), metrics)
+    val ranges = new ArrayBuffer[CopyRange](blocks.length)
     var totalBytesToCopy = 0L
-    withResource(new ArrayBuffer[LocalCopy](blocks.length)) { localItems =>
-      blocks.foreach { block =>
-        block.getColumns.asScala.foreach { column =>
-          val columnSize = column.getTotalSize
-          val outputOffset = totalBytesToCopy + startPos
-          val channel = FileCache.get.getDataRangeChannel(inputFile,
-            column.getStartingPos, columnSize)
-          if (channel.isDefined) {
-            localItems += LocalCopy(channel.get, columnSize, outputOffset)
-          } else {
-            remoteItems += new CopyRange(column.getStartingPos, columnSize, outputOffset)
-          }
-          totalBytesToCopy += columnSize
+    blocks.foreach { block =>
+      block.getColumns.asScala.foreach { column =>
+        val columnSize = column.getTotalSize
+        if (columnSize < 0) {
+          throw new IllegalArgumentException(
+            s"Invalid negative Parquet column chunk size $columnSize in $filePath")
+        }
+        if (columnSize > 0) {
+          val outputOffset = Math.addExact(startPos, totalBytesToCopy)
+          totalBytesToCopy = Math.addExact(totalBytesToCopy, columnSize)
+          ranges += new CopyRange(column.getStartingPos, columnSize, outputOffset)
         }
       }
-      localItems.foreach { localItem =>
-        copyLocal(localItem, out, metrics)
-        localItem.close()
-      }
     }
-    copyRemoteBlocksData(remoteItems.toSeq, inputFile, out, metrics)
+    val endPos = Math.addExact(startPos, totalBytesToCopy)
+    if (endPos > out.buffer.getLength) {
+      throw new QueryExecutionException(
+        s"Calculated buffer size ${out.buffer.getLength} is too small for $filePath, " +
+          s"required at least $endPos bytes")
+    }
+    columnarFile.readChunks(out.buffer, ranges.asJava)
     // fixup output pos after blocks were copied possibly out of order
-    out.seek(startPos + totalBytesToCopy)
+    out.seek(endPos)
     computeBlockMetaData(blocks, realStartOffset)
   }
 
@@ -2283,47 +2214,6 @@ trait ParquetPartitionReaderBase extends Logging with ScanWithMetrics
       inData.foreach(_.close())
       codecFactory.release()
     }
-  }
-
-  private def copyRemoteBlocksData(
-      remoteCopies: Seq[CopyRange],
-      inputFile: RapidsInputFile,
-      out: HostMemoryOutputStream,
-      metrics: Map[String, GpuMetric]): Long = {
-    if (remoteCopies.isEmpty) {
-      return 0L
-    }
-
-    val coalescedRanges = GpuParquetScan.coalesceReads(remoteCopies)
-    val totalBytesCopied = GpuParquetScan.readRangesToHostMemory(
-      inputFile, out.buffer, coalescedRanges, metrics)
-
-    // try to cache the remote ranges that were copied
-    remoteCopies.foreach { range =>
-      metrics.getOrElse(GpuMetric.FILECACHE_DATA_RANGE_MISSES, NoopMetric) += 1
-      metrics.getOrElse(GpuMetric.FILECACHE_DATA_RANGE_MISSES_SIZE, NoopMetric) += range.getLength
-      val cacheToken = FileCache.get.startDataRangeCache(
-        inputFile, range.getInputOffset, range.getLength)
-      // If we get a filecache token then we can complete the caching by providing the data.
-      // If we do not get a token then we should not cache this data.
-      cacheToken.foreach { token =>
-        token.complete(out.buffer.slice(range.getOutputOffset, range.getLength))
-      }
-    }
-    totalBytesCopied
-  }
-
-  private def copyLocal(
-      item: LocalCopy,
-      out: HostMemoryOutputStream,
-      metrics: Map[String, GpuMetric]): Long = {
-    metrics.getOrElse(GpuMetric.FILECACHE_DATA_RANGE_HITS, NoopMetric) += 1
-    metrics.getOrElse(GpuMetric.FILECACHE_DATA_RANGE_HITS_SIZE, NoopMetric) += item.length
-    metrics.getOrElse(GpuMetric.FILECACHE_DATA_RANGE_READ_TIME, NoopMetric).ns {
-      out.seek(item.outputOffset)
-      out.copyFromChannel(item.channel, item.length)
-    }
-    item.length
   }
 
   protected def readPartFile(
@@ -2957,6 +2847,9 @@ abstract class AbstractMultiFileCloudParquetPartitionReader(
     if (queryUsesInputFile) {
       logDebug("Query uses input file name, can't use combine mode")
       false
+    } else if (ignoreCorruptFiles) {
+      logDebug("Corrupt files are ignored, can't use combine mode")
+      false
     } else {
       combineConf.combineThresholdSize > 0
     }
@@ -3526,7 +3419,7 @@ class MultiFileCloudParquetPartitionReader(
           batchIter.flatMap { batch =>
             // we have to add partition values here for this batch, we already verified that
             // its not different for all the blocks in this batch
-            BatchWithPartitionDataUtils.addSinglePartitionValueToBatch(batch,
+            BatchWithConstantDataUtils.addConstantRowToBatch(batch,
               partedFile.partitionValues, partitionSchema, maxGpuColumnSizeBytes)
           }
         }
@@ -3709,23 +3602,6 @@ object MakeParquetTableProducer extends Logging {
   }
 }
 
-/**
- * An interator that reads Parquet files in chunks and produce a `Table` for each chunk.
- */
-trait ChunkedReader extends AutoCloseable {
-  def hasNext: Boolean
-  def next: Table
-}
-
-/**
- * A simple wrapper to adapt the JniParquetChunkedReader to the ChunkedReader interface.
- */
-case class ParquetChunkedReader(delegate: JniParquetChunkedReader) extends ChunkedReader {
-  override def hasNext: Boolean = delegate.hasNext
-  override def next: Table = delegate.readChunk()
-  override def close(): Unit = delegate.close()
-}
-
 abstract class AbstractParquetTableReader(
     conf: Configuration,
     chunkSizeByteLimit: Long,
@@ -3837,7 +3713,7 @@ case class ParquetTableReader(
  * @param clippedParquetSchema the Parquet schema from the original Parquet file that has been
  *                             clipped to contain only the columns to be read
  * @param readDataSchema the Spark schema describing what will be read
- * @param partitionSchema the schema of the partition columns added to every batch afterwards
+ * @param constantSchema the schema of the constant columns added to every batch afterwards
  * @param debugDumpPrefix a path prefix to use for dumping the fabricated Parquet data or null
  * @param debugDumpAlways whether to debug dump always or only on errors
  * @param targetBatchSizeBytes the target size of a batch
@@ -3852,7 +3728,7 @@ abstract class AbstractParquetPartitionReader(
     clippedParquetSchema: MessageType,
     override val isSchemaCaseSensitive: Boolean,
     readDataSchema: StructType,
-    partitionSchema: StructType,
+    constantSchema: StructType,
     debugDumpPrefix: Option[String],
     debugDumpAlways: Boolean,
     maxReadBatchSizeRows: Integer,
@@ -3861,7 +3737,8 @@ abstract class AbstractParquetPartitionReader(
     skipReadEstimate: Boolean,
     override val compressCfg: CpuCompressionConfig,
     override val execMetrics: Map[String, GpuMetric],
-    useFieldId: Boolean) extends FilePartitionReaderBase(conf, execMetrics)
+    useFieldId: Boolean,
+    rowIndexColumnIndex: Int = -1) extends FilePartitionReaderBase(conf, execMetrics)
   with ParquetPartitionReaderBase {
 
   private val blockIterator:  BufferedIterator[BlockMetaData] = clippedBlocks.iterator.buffered
@@ -3893,7 +3770,7 @@ abstract class AbstractParquetPartitionReader(
     NvtxRegistry.PARQUET_READ_BATCH {
       val currentChunkedBlocks = populateCurrentBlockChunk(blockIterator,
         maxReadBatchSizeRows, maxReadBatchSizeBytes, readDataSchema, skipReadEstimate)
-      if (clippedParquetSchema.getFieldCount == 0) {
+      val batches = if (clippedParquetSchema.getFieldCount == 0) {
         // not reading any data, so return a degenerate ColumnarBatch with the row count
         val numRows = computeNumRowsAlive(
           currentChunkedBlocks.map(_.getRowCount).sum, currentChunkedBlocks)
@@ -3918,6 +3795,52 @@ abstract class AbstractParquetPartitionReader(
         iter.map { batch =>
           logDebug(s"GPU batch size: ${GpuColumnVector.getTotalDeviceMemoryUsed(batch)} bytes")
           batch
+        }
+      }
+      if (rowIndexColumnIndex < 0) batches else populateRowIndexes(batches, currentChunkedBlocks)
+    }
+  }
+
+  private def populateRowIndexes(
+      batches: Iterator[ColumnarBatch],
+      blocks: Seq[BlockMetaData]): Iterator[ColumnarBatch] = {
+    // The kept groups can be nonconsecutive, and a batch can start or end inside a group.
+    val groups = blocks.iterator.filter(_.getRowCount > 0)
+    var nextIndex = 0L
+    var rowsInGroup = 0L
+    batches.map { batch =>
+      val ranges = closeOnExcept(batch) { input =>
+        val ranges = ArrayBuffer.empty[(Long, Int)]
+        var rowsNeeded = input.numRows()
+        while (rowsNeeded > 0) {
+          if (rowsInGroup == 0) {
+            val block = groups.next()
+            nextIndex = GpuParquetUtilsShims.getRowIndexOffset(block)
+            require(nextIndex >= 0, s"Missing Parquet row group offset for $filePath")
+            rowsInGroup = block.getRowCount
+          }
+          val count = math.min(rowsInGroup, rowsNeeded.toLong).toInt
+          ranges += ((nextIndex, count))
+          rowsNeeded -= count
+          rowsInGroup -= count
+          nextIndex += count
+        }
+        ranges.toArray
+      }
+
+      if (ranges.isEmpty) {
+        batch
+      } else {
+        withRetryNoSplit(SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_BATCHING_PRIORITY)) {
+          spillable =>
+            withResource(spillable.getColumnarBatch()) { input =>
+              withResource(GpuColumnVector.from(
+                  GpuParquetUtils.buildRowIndexColumn(ranges), LongType)) { rowIndexes =>
+                val columns = Array.tabulate(input.numCols())(input.column)
+                columns(rowIndexColumnIndex) = rowIndexes
+                GpuColumnVector.incRefCounts(new ColumnarBatch(columns, input.numRows()))
+              }
+            }
         }
       }
     }
@@ -3952,8 +3875,8 @@ abstract class AbstractParquetPartitionReader(
   protected def readEmptySchemaBatches(
       chunkedBlocks: Seq[BlockMetaData],
       rows: Long): Iterator[ColumnarBatch] = {
-    // Cap each batch like a decoded one. Partition columns are added to every batch later.
-    val outputSchema = StructType(readDataSchema.fields ++ partitionSchema.fields)
+    // Cap each batch like a decoded one. Constant columns are added to every batch later.
+    val outputSchema = StructType(readDataSchema.fields ++ constantSchema.fields)
     GpuNullBatchIterator(readDataSchema, rows,
       GpuNullBatchIterator.maxRows(outputSchema, maxReadBatchSizeRows, targetBatchSizeBytes))
   }
@@ -3968,7 +3891,7 @@ class ParquetPartitionReader(
     clippedParquetSchema: MessageType,
     override val isSchemaCaseSensitive: Boolean,
     readDataSchema: StructType,
-    partitionSchema: StructType,
+    constantSchema: StructType,
     debugDumpPrefix: Option[String],
     debugDumpAlways: Boolean,
     maxReadBatchSizeRows: Integer,
@@ -3982,11 +3905,12 @@ class ParquetPartitionReader(
     dateRebaseMode: DateTimeRebaseMode,
     timestampRebaseMode: DateTimeRebaseMode,
     hasInt96Timestamps: Boolean,
-    useFieldId: Boolean) extends AbstractParquetPartitionReader(
+    useFieldId: Boolean,
+    rowIndexColumnIndex: Int = -1) extends AbstractParquetPartitionReader(
   fileIO, conf, split, filePath, clippedBlocks, clippedParquetSchema, isSchemaCaseSensitive,
-  readDataSchema, partitionSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
+  readDataSchema, constantSchema, debugDumpPrefix, debugDumpAlways, maxReadBatchSizeRows,
   maxReadBatchSizeBytes, targetBatchSizeBytes, skipReadEstimate, compressCfg, execMetrics,
-  useFieldId) {
+  useFieldId, rowIndexColumnIndex) {
 
   override protected def readBuffer(
       parquetOpts: ParquetOptions,
@@ -4020,19 +3944,6 @@ object ParquetPartitionReader {
   private[parquet] val PARQUET_CREATOR = "RAPIDS Spark Plugin"
   private[parquet] val PARQUET_VERSION = 1
 
-  // Remote-range reads use RapidsInputFile.CopyRange (the jni-side type) directly
-  // — no local case-class wrapper, no per-call conversion before readVectored.
-  // LocalCopy stays separate because it carries a SeekableByteChannel and is
-  // consumed by an entirely different code path (out-of-process file cache).
-  private[parquet] case class LocalCopy(
-      channel: SeekableByteChannel,
-      length: Long,
-      outputOffset: Long) extends Closeable {
-    override def close(): Unit = {
-      channel.close()
-    }
-  }
-
   private[parquet] def computeOutputSize(
       blocks: Seq[BlockMetaData],
       compressCfg: CpuCompressionConfig): Long = {
@@ -4045,6 +3956,11 @@ object ParquetPartitionReader {
       block: BlockMetaData,
       compressCfg: CpuCompressionConfig): Long = {
     block.getColumns.asScala.map { c =>
+      if (c.getTotalSize < 0 || c.getTotalUncompressedSize < 0) {
+        throw new IllegalArgumentException(
+          s"Invalid negative Parquet column chunk size: compressed=${c.getTotalSize}, " +
+            s"uncompressed=${c.getTotalUncompressedSize}")
+      }
       if (c.getCodec == CompressionCodecName.LZ4 && compressCfg.decompressLz4Cpu) {
         // Legacy LZ4 pages can be much smaller than the default Parquet page size, so a
         // page-count estimate based on uncompressed bytes can underallocate. Rewriting can

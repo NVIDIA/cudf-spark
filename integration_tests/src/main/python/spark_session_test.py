@@ -18,6 +18,7 @@ import os
 import pytest
 from pyspark import SparkConf
 
+import spark_session
 from spark_session import (_get_plugin_conf, with_cpu_session, with_gpu_session,
                            with_spark_session)
 
@@ -34,6 +35,35 @@ _harness_set_names = frozenset([
     'spark.rapids.sql.test.enabled',
     'spark.rapids.sql.test.allowedNonGpu',
     'spark.rapids.sql.test.validateExecsInGpuPlan'])
+
+
+@pytest.mark.parametrize('version, expected', [
+    ('3.5.9', (3, 5, 9)),
+    ('3.5.10', (3, 5, 10)),
+    ('3.5.10-SNAPSHOT', (3, 5, 10)),
+    ('3.5.10-amzn-0', (3, 5, 10)),
+    ('3.5.10+vendor', (3, 5, 10)),
+    ('4.0.0', (4, 0, 0)),
+])
+def test_spark_version_tuple_handles_multi_digit_patches(version, expected):
+    assert spark_session.spark_version_tuple(version) == expected
+
+
+@pytest.mark.parametrize('version, helper, expected', [
+    ('3.2.0', 'is_before_spark_321', True),
+    ('3.2.1', 'is_before_spark_321', False),
+    ('3.2.10', 'is_before_spark_321', False),
+    ('3.3.1', 'is_before_spark_332', True),
+    ('3.3.2', 'is_before_spark_332', False),
+    ('3.3.10', 'is_before_spark_332', False),
+    ('3.5.9', 'is_before_spark_353', False),
+    ('3.5.10-SNAPSHOT', 'is_before_spark_353', False),
+    ('3.5.10', 'is_before_spark_400', True),
+    ('4.0.0', 'is_before_spark_400', False),
+])
+def test_spark_version_boundaries_use_numeric_order(monkeypatch, version, helper, expected):
+    monkeypatch.setattr(spark_session, 'spark_version', lambda: version)
+    assert getattr(spark_session, helper)() == expected
 
 
 def _executed_plan(spark):

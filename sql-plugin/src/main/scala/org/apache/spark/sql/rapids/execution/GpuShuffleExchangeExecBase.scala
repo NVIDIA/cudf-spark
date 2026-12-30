@@ -42,7 +42,7 @@ import org.apache.spark.sql.execution.metric._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuRoundRobinShuffleRetry, GpuShuffleDependency}
 import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase.createAdditionalExchangeMetrics
-import org.apache.spark.sql.rapids.shims.SparkSessionUtils
+import org.apache.spark.sql.rapids.shims.{PipelinedShuffleShims, SparkSessionUtils}
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.MutablePair
@@ -91,6 +91,8 @@ abstract class GpuShuffleMetaBase(
     if (!ShuffleOriginUtil.isSupported(shuffle.shuffleOrigin)) {
       willNotWorkOnGpu(s"${shuffle.shuffleOrigin} not supported on GPU")
     }
+
+    PipelinedShuffleShims.tagPipelinedShuffleForGpu(this, shuffle)
 
     shuffle.outputPartitioning match {
       case _: RoundRobinPartitioning
@@ -317,7 +319,7 @@ abstract class GpuShuffleExchangeExecBase(
       schema: StructType,
       output: Seq[Attribute],
       joinMetrics: Map[String, GpuMetric],
-      conf: RapidsConf): RDD[ColumnarBatch] = executeQuery {
+      conf: SQLConf): RDD[ColumnarBatch] = executeQuery {
     SparkShimImpl.attachTreeIfSupported(this, "execute") {
       executeColumnarRDD(new DriverlessBroadcastBuildRDD(shuffleDependencyColumnar,
         metrics ++ readMetrics, schema, output, joinMetrics, conf))
