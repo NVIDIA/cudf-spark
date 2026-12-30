@@ -150,8 +150,10 @@ object GpuMergeStats {
   /**
    * @param performedSecondSourceScan whether the write scanned the source a second time, so that
    *                                  `numSourceRowsInSecondScan` holds that scan's row count. The
-   *                                  insert-only write and a skipped write do not. The low shuffle
-   *                                  MERGE passes true whatever its write did, as before.
+   *                                  insert-only write and a skipped write do not, and the classic
+   *                                  MERGE passes false where the optimizer may have removed that
+   *                                  scan (see GpuMergeIntoCommand.runMerge). The low shuffle MERGE
+   *                                  passes true whatever its write did, as before.
    */
   def fromMergeSQLMetrics(
       metrics: Map[String, SQLMetric],
@@ -456,12 +458,14 @@ case class GpuMergeIntoCommand(
 
         // performedSecondSourceScan: whether writeAllChanges scanned the source a second time. The
         // insert-only write scans it once, so it has nothing to compare.
-        val (deltaActions, performedSecondSourceScan) = {
+        // sourceCountedSeparately: whether findTouchedFiles counted the source rows apart from its
+        // join, whose source scan counted none.
+        val (deltaActions, performedSecondSourceScan, sourceCountedSeparately) = {
           if (isSingleInsertOnly && spark.conf.get(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED)) {
-            (writeInsertsOnlyWhenNoMatchedClauses(spark, deltaTxn), false)
+            (writeInsertsOnlyWhenNoMatchedClauses(spark, deltaTxn), false, false)
           } else {
             val shouldWriteDVs = shouldWritePersistentDeletionVectors(deltaTxn)
-            val filesToRewrite = findTouchedFiles(
+            val (filesToRewrite, countedSeparately) = findTouchedFiles(
               spark, deltaTxn, buildDeletionVectorsInDiscovery(shouldWriteDVs))
             // Without touched files or inserts no row changes, so skip the write, which would
             // scan the source only to join it with no target rows.
@@ -479,7 +483,7 @@ case class GpuMergeIntoCommand(
             } else {
               filesToRewrite.map(_.remove) ++ newWrittenFiles
             }
-            (actions, needsWrite)
+            (actions, needsWrite, countedSeparately)
           }
         }
 
@@ -487,8 +491,16 @@ case class GpuMergeIntoCommand(
         metrics("executionTimeMs").set((System.nanoTime() - startTime) / 1000 / 1000)
         deltaTxn.registerSQLMetrics(spark, metrics)
 
-        // This is a best-effort sanity check.
-        if (performedSecondSourceScan &&
+        // This is a best-effort sanity check. Where the optimizer removed the source scan of the
+        // join in findTouchedFiles (see there), findTouchedFiles counted the source rows
+        // separately. Without insert clauses, the write's join usually keeps no source row that
+        // has no match (a right outer or inner join), so the optimizer can remove its source scan
+        // on the same condition too, and the write then counts 0 source rows. That count is not
+        // compared. With insert clauses the write keeps every source row, so its scan cannot be
+        // removed.
+        val secondScanMayBeRemoved = sourceCountedSeparately && notMatchedClauses.isEmpty &&
+          metrics("numSourceRowsInSecondScan").value == 0
+        if (performedSecondSourceScan && !secondScanMayBeRemoved &&
             metrics("numSourceRowsInSecondScan").value >= 0 &&
             metrics("numSourceRows").value != metrics("numSourceRowsInSecondScan").value) {
           log.warn(s"Merge source has ${metrics("numSourceRows").value} rows in initial scan but " +
@@ -513,7 +525,8 @@ case class GpuMergeIntoCommand(
         // Record metrics
         val stats = GpuMergeStats.fromMergeSQLMetrics(
           metrics, condition, matchedClauses, notMatchedClauses, notMatchedBySourceClauses,
-          deltaTxn.metadata.partitionColumns.nonEmpty, performedSecondSourceScan)
+          deltaTxn.metadata.partitionColumns.nonEmpty,
+          performedSecondSourceScan && !secondScanMayBeRemoved)
         recordDeltaEvent(targetDeltaLog, "delta.dml.merge.stats", data = stats)
 
       }
@@ -556,12 +569,15 @@ case class GpuMergeIntoCommand(
    * `joinToFindTouchedFiles` and `joinToFindTouchedRows`). With `buildDeletionVectors`, the join
    * also builds the deletion vectors of the target rows that a WHEN MATCHED or WHEN NOT MATCHED BY
    * SOURCE clause modifies, for `writeDVs` to persist.
+   *
+   * @return the touched files, and whether the source rows were counted apart from the join
+   *         because its source scan counted none
    */
   private def findTouchedFiles(
       spark: SparkSession,
       deltaTxn: OptimisticTransaction,
       buildDeletionVectors: Boolean
-  ): Seq[AddFile] = recordMergeOperation(sqlMetricName = "scanTimeMs") {
+  ): (Seq[AddFile], Boolean) = recordMergeOperation(sqlMetricName = "scanTimeMs") {
 
     // Prune the files whose rows can neither match a source row nor take a NOT MATCHED BY SOURCE
     // action.
@@ -577,19 +593,23 @@ case class GpuMergeIntoCommand(
     val sourceDF = getMergeSource.df
         .filter(incrSourceRowCountCol)
 
-    val (touchedAddFiles, targetDF) = if (buildDeletionVectors) {
+    val touchedAddFiles = if (buildDeletionVectors) {
       joinToFindTouchedRows(spark, deltaTxn, sourceDF, dataSkippedFiles)
     } else {
       joinToFindTouchedFiles(spark, deltaTxn, sourceDF, dataSkippedFiles)
     }
 
-    // When the target table is empty, and the optimizer optimized away the join entirely
-    // numSourceRows will be incorrectly 0. We need to scan the source table once to get the correct
-    // metric here.
-    if (metrics("numSourceRows").value == 0 &&
-        (dataSkippedFiles.isEmpty || targetDF.take(1).isEmpty)) {
-      val numSourceRows = sourceDF.count()
-      metrics("numSourceRows").set(numSourceRows)
+    // The join counts the source rows in its source scan, which the optimizer removes where it
+    // proves that no source row can join: when the target is empty, with an ON condition of
+    // false, or when it knows the source to be empty. numSourceRows would then be 0, so count the
+    // source once more whenever the scan counted no row. That also counts a source without rows
+    // a second time, and with a source that is not materialized, rows added between the scan and
+    // the count go to numSourceRows, which the write's scan is then compared with, so
+    // failIfSourceChanged does not detect that change.
+    val countedSeparately = metrics("numSourceRows").value == 0
+    if (countedSeparately) {
+      // Without the counting filter, so that no task of this count adds to the metric.
+      metrics("numSourceRows").set(getMergeSource.df.count())
     }
 
     // Update metrics
@@ -604,12 +624,11 @@ case class GpuMergeIntoCommand(
     metrics("numTargetFilesRemoved") += touchedAddFiles.size
     metrics("numTargetBytesRemoved") += removedBytes
     metrics("numTargetPartitionsRemovedFrom") += removedPartitions
-    touchedAddFiles
+    (touchedAddFiles, countedSeparately)
   }
 
   /**
-   * The join of `findTouchedFiles` without deletion vectors: returns the touched files and the
-   * target DataFrame it joined.
+   * The join of `findTouchedFiles` without deletion vectors: returns the touched files.
    *
    * A file is touched when one of its rows takes a WHEN MATCHED or WHEN NOT MATCHED BY SOURCE
    * action. With WHEN NOT MATCHED clauses, the file of every matched pair is touched as well: the
@@ -621,7 +640,7 @@ case class GpuMergeIntoCommand(
       spark: SparkSession,
       deltaTxn: OptimisticTransaction,
       sourceDF: DataFrame,
-      dataSkippedFiles: Seq[AddFile]): (Seq[AddFile], DataFrame) = {
+      dataSkippedFiles: Seq[AddFile]): Seq[AddFile] = {
 
     // Accumulator to collect all the distinct touched files
     val touchedFilesAccum = new SetAccumulator[String]()
@@ -676,10 +695,21 @@ case class GpuMergeIntoCommand(
 
     // Calculate frequency of matches per target row: all joined pairs and effective pairs. A
     // target-only row is its target row's only joined row and cannot be a multiple match, so it
-    // stays out of the shuffle. Spark does not push the filter below the projection with the
-    // nondeterministic UDF (PushPredicateThroughNonJoin requires deterministic fields), so every
-    // row's file is still recorded.
-    val matchedRowCounts = collectTouchedFiles.filter(col("pair")).groupBy(rowIdCol)
+    // stays out of the shuffle. The filter must keep the projection with the nondeterministic UDF
+    // below it, which records every row's file:
+    //  - Spark does not push the filter below that projection (PushPredicateThroughNonJoin
+    //    requires deterministic fields).
+    //  - Where the optimizer proves that no row is a pair, `pair` folds to false. With a source
+    //    it knows to be empty, or an ON condition with a false conjunct (which
+    //    PushPredicateThroughJoin and PruneFilters turn into an empty source side), and, in Spark
+    //    versions where it checks the join condition itself, for an ON condition of false,
+    //    PropagateEmptyRelation turns the outer join into the target with NULL source columns.
+    //    FoldablePropagation and constant folding then make `pair` false. A filter on `pair`
+    //    alone would then fold to false, and PruneFilters would replace it, and the projection,
+    //    with an empty relation. The UDF returns 1 for every row, so `one != 1` keeps no row, but
+    //    the optimizer cannot evaluate it.
+    val matchedRowCounts = collectTouchedFiles.filter(col("pair") || col("one") =!= lit(1))
+        .groupBy(rowIdCol)
         .agg(sum("one").as("count"), sum("effective").as("effectiveCount"))
 
     // Get multiple matches and simultaneously collect (using touchedFilesAccum) the file names
@@ -704,9 +734,7 @@ case class GpuMergeIntoCommand(
     logTrace(s"findTouchedFiles: files to read:\n\t${touchedFileNames.mkString("\n\t")}")
 
     val nameToAddFileMap = generateCandidateFileMap(targetDeltaLog.dataPath, dataSkippedFiles)
-    val touchedAddFiles = touchedFileNames.map(f =>
-      getTouchedFile(targetDeltaLog.dataPath, f, nameToAddFileMap))
-    (touchedAddFiles, targetDF)
+    touchedFileNames.map(f => getTouchedFile(targetDeltaLog.dataPath, f, nameToAddFileMap))
   }
 
   /**
@@ -787,7 +815,7 @@ case class GpuMergeIntoCommand(
       spark: SparkSession,
       deltaTxn: OptimisticTransaction,
       sourceDF: DataFrame,
-      dataSkippedFiles: Seq[AddFile]): (Seq[AddFile], DataFrame) = {
+      dataSkippedFiles: Seq[AddFile]): Seq[AddFile] = {
     import GpuDeletionVectorBitmapGenerator.MergeRowKind
     val nameToAddFileMap = generateCandidateFileMap(targetDeltaLog.dataPath, dataSkippedFiles)
     val files = GpuDeletionVectorBitmapGenerator.candidateFiles(
@@ -862,8 +890,7 @@ case class GpuMergeIntoCommand(
     val touchedMatches = if (hasNoInserts) modifiedFiles else fileMatches
     val touchedAddFiles = touchedMatches.map(m => nameToAddFileMap(files.paths(m.fileId))).toSeq
     logTrace("findTouchedFiles: files to read:\n\t" + touchedAddFiles.map(_.path).mkString("\n\t"))
-    // The empty-target check needs only the target rows, not the GPU row index.
-    (touchedAddFiles, Dataset.ofRows(spark, buildTargetPlanWithFiles(deltaTxn, dataSkippedFiles)))
+    touchedAddFiles
   }
 
   /**
@@ -2052,7 +2079,8 @@ object GpuMergeIntoCommand {
    * which references only the target. With WHEN NOT MATCHED clauses, a matched row is read even
    * when no WHEN MATCHED clause changes it, so that the write does not insert its source row.
    * Without WHEN MATCHED and WHEN NOT MATCHED clauses a matched target row is not changed and its
-   * source row is not inserted, so then only the latter counts.
+   * source row is not inserted, so then only the latter counts, as it does when a conjunct of the
+   * merge condition is the literal false, so that no row matches.
    */
   private def dataSkippingFilters(
       targetOnlyPredicates: Seq[Expression],
@@ -2063,7 +2091,9 @@ object GpuMergeIntoCommand {
       targetOnlyPredicates
     } else {
       val notMatchedBySourcePredicate = clauseDisjunction(notMatchedBySourceClauses)
-      if (matchedClauses.isEmpty && notMatchedClauses.isEmpty) {
+      if (matchedClauses.isEmpty && notMatchedClauses.isEmpty ||
+          targetOnlyPredicates.contains(Literal.FalseLiteral)) {
+        // No matched row is read, or with a false conjunct in the ON condition none exists.
         Seq(notMatchedBySourcePredicate)
       } else if (targetOnlyPredicates.isEmpty) {
         // Any file can have a row that matches a source row, so none is skipped.
