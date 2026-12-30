@@ -27,7 +27,11 @@ import com.nvidia.spark.rapids.{RapidsConf, TaskRegistryTracker}
  *
  * This class is thread-safe as it is used by multiple tasks.
  */
-class TrafficController protected[rapids] (@GuardedBy("lock") throttle: Throttle) {
+class TrafficController protected[rapids] (
+    @GuardedBy("lock") throttle: Throttle,
+    val hasMemoryLimit: Boolean) {
+
+  protected[rapids] def this(throttle: Throttle) = this(throttle, hasMemoryLimit = true)
 
   @GuardedBy("lock")
   private var numTasks: Int = 0
@@ -102,13 +106,10 @@ object TrafficController {
           }))
     }
     if (readInstance == null) {
+      val maxBytes = conf.asyncReadMaxInFlightHostMemoryBytes
       readInstance = new TrafficController(
-        new HostMemoryThrottle(
-          if (conf.asyncReadMaxInFlightHostMemoryBytes > 0L) {
-            conf.asyncReadMaxInFlightHostMemoryBytes
-          } else {
-            Long.MaxValue
-          }))
+        new HostMemoryThrottle(if (maxBytes > 0L) maxBytes else Long.MaxValue),
+        hasMemoryLimit = maxBytes > 0L)
     }
   }
 
