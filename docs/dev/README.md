@@ -14,6 +14,7 @@ following topics:
 * [How the Plugin Works](#how-the-rapids-plugin-works)
   * [Plugin Replacement Rules](#plugin-replacement-rules)
   * [Working with Data Sources](#working-with-data-sources)
+  * [Spark 5 Shuffle Managers](#spark-5-shuffle-managers)
 * [History Metrics Integration](history-metrics.md)
 * [Guidelines for Replacing Catalyst Executors and Expressions](#guidelines-for-replacing-catalyst-executors-and-expressions)
   * [Setting Up the Class](#setting-up-the-class)
@@ -201,6 +202,20 @@ There is a separate guide for working with
 
 The plugin supports v1 and v2 data sources for file formats such as CSV,
 Orc, JSON, and Parquet. See the [data source guide](data-sources.md) for more information.
+
+### Spark 5 Shuffle Managers
+
+With the `spark500` shim, you can configure both managers in one application:
+
+```properties
+spark.shuffle.manager=com.nvidia.spark.rapids.spark500.RapidsShuffleManager
+spark.shuffle.manager.incremental=com.nvidia.spark.rapids.spark500.RapidsPipelinedShuffleManager
+```
+
+Spark routes `PipelinedShuffleDependency` to the incremental manager, which uses Spark's
+streaming transport. Other dependencies and block resolution stay with the blocking manager.
+Setting the incremental manager does not turn blocking exchanges into pipelined exchanges
+or enable GPU-to-GPU streaming. Leave it unset to use Spark's default streaming manager.
 
 ## Guidelines for Replacing Catalyst Executors and Expressions
 Most development work in the plugin involves translating various Catalyst
