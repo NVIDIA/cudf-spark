@@ -114,8 +114,8 @@ public final class IngestBudget {
   }
 
   /** Close {@code slab} back to the PinnedMemoryPool and refund its bytes. Null is a no-op.
-   *  A failed close still refunds, since the slab cannot be closed again, and the failure
-   *  reaches the caller. */
+   *  A failed close still refunds, since the slab cannot be closed again, and the close failure
+   *  reaches the caller, with a failed refund suppressed in it. */
   public void release(HostMemoryBuffer slab) {
     if (slab == null) {
       return;
@@ -123,13 +123,26 @@ public final class IngestBudget {
     long size = slab.getLength();
     try {
       slab.close();
-    } finally {
-      refund(size);
+    } catch (Throwable t) {
+      try {
+        refund(size);
+      } catch (Throwable r) {
+        t.addSuppressed(r);
+      }
+      throw t;
     }
+    refund(size);
   }
 
-  /** Return {@code size} bytes to the budget and wake the blocked borrowers. */
+  /** Return {@code size} bytes to the budget and wake the blocked borrowers.
+   *
+   *  @throws IllegalStateException if {@code size} is more than the bytes held, which leaves
+   *      the count unchanged */
   private synchronized void refund(long size) {
+    if (size > usedBytes) {
+      throw new IllegalStateException(String.format(
+        "[GSM] ingest budget refund of %d bytes exceeds the %d bytes held", size, usedBytes));
+    }
     usedBytes -= size;
     notifyAll();
   }

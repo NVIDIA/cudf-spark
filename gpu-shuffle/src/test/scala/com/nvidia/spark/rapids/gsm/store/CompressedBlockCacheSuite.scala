@@ -285,6 +285,16 @@ class CompressedBlockCacheSuite extends AnyFunSuite with BeforeAndAfterAll {
     cache.close()
   }
 
+  test("an alignment that is not a power of two throws") {
+    Seq(newCache(), newCache("spark.cudf.gsm.maxCompressedCachedMB" -> "0")).foreach { cache =>
+      Seq(0, 3, 4095).foreach { alignment =>
+        intercept[IllegalArgumentException](cache.allocate(5000, alignment))
+      }
+      assert(cache.allocatedBytes() === 0L)
+      cache.close()
+    }
+  }
+
   test("a zero budget allocates outside the pool and counts each block until its close") {
     val cache = newCache("spark.cudf.gsm.maxCompressedCachedMB" -> "0")
     assert(cache.isZeroBudget)

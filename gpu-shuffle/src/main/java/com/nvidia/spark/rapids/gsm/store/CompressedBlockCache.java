@@ -94,8 +94,8 @@ public final class CompressedBlockCache implements Closeable {
   /** Allocation deadline in ms. 0 waits without a deadline. */
   private final long waitTimeoutMs;
 
-  /** Signalled when a group is queued or an evict frees memory. Threads blocked in
-   *  {@code #allocate} wait on it. */
+  /** Signalled when a group is queued or a block's last close frees memory. Threads blocked
+   *  in {@code #allocate} wait on it. */
   private final ReentrantLock waitLock = new ReentrantLock();
   private final Condition freed = waitLock.newCondition();
 
@@ -228,13 +228,17 @@ public final class CompressedBlockCache implements Closeable {
 
   /**
    * Allocate a {@code bytes} block at an address that is a multiple of {@code alignment} (a
-   * power of two). When the pool cannot fit it, evict, and block the caller until an evict or
-   * a queued group frees memory.
+   * power of two). When the pool cannot fit it, evict, and block the caller until a queued
+   * group or a block's last close frees memory.
    *
+   * @throws IllegalArgumentException if {@code alignment} is not a power of two
    * @throws IllegalStateException if the block is larger than the limit, the pool was shut
    *     down, the wait is interrupted, or no memory frees within compressedPoolWaitTimeoutMs
    */
   HostMemoryBuffer allocate(int bytes, int alignment) {
+    if (alignment < 1 || (alignment & (alignment - 1)) != 0) {
+      throw new IllegalArgumentException("alignment must be a power of two: " + alignment);
+    }
     if (zeroBudget) {
       return allocateUnpooled(bytes, alignment);
     }
@@ -290,7 +294,7 @@ public final class CompressedBlockCache implements Closeable {
           GsmUtil.toMiB(allocatedBytes()), GsmUtil.toMiB(limitBytes()),
           totals.describe(), iterations));
 
-        // Log at 5 s, 15 s, 35 s, ... at most once a minute.
+        // Log at 5 s, 15 s, 45 s, then every 60 s.
         nextLogNs = nowNs + Math.min(TimeUnit.SECONDS.toNanos(60), (nowNs - startNs) * 2L);
       }
     }
@@ -312,10 +316,8 @@ public final class CompressedBlockCache implements Closeable {
         "[GSM] pageable compressed pool exhausted after %dms requested=%d (%dMiB) %s",
         elapsedMs, bytes, needMiB, state));
     }
-    if (elapsedMs > 0) {
-      LOG.info(String.format("[GSM_ALLOC] ts=%d requestedMiB=%d waitMs=%d %s",
-        System.currentTimeMillis(), needMiB, elapsedMs, state));
-    }
+    LOG.info(String.format("[GSM_ALLOC] ts=%d requestedMiB=%d waitMs=%d %s",
+      System.currentTimeMillis(), needMiB, elapsedMs, state));
     return buffer;
   }
 
@@ -347,9 +349,12 @@ public final class CompressedBlockCache implements Closeable {
       return null;
     }
     peakBytes.accumulateAndGet(now, Math::max);
+
+    // The last close frees the pool memory: wake the threads waiting in allocate.
     buffer.setEventHandler(refCount -> {
       if (refCount == 0) {
         allocatedBytes.addAndGet(-held);
+        signalFreed();
       }
     });
     return buffer;
