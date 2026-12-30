@@ -34,7 +34,10 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.metadata.BlockMetaData
 import org.apache.parquet.schema.{MessageType, PrimitiveType, Type, Types}
+import org.scalatest.concurrent.Eventually.eventually
+import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.SparkSession
@@ -475,6 +478,287 @@ class GpuMultiFileReaderSuite extends AnyFunSuite with RmmSparkRetrySuiteBase {
           assert(reader.hostBuffers.forall(_.getRefCount == 0))
         }
       }
+    }
+  }
+
+  test("async runner cancelled during completion releases buffer on DefaultThreadPoolConf") {
+    TrampolineUtil.setTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0))
+    try {
+      val hmb = HostMemoryBuffer.allocate(1024)
+      assert(hmb.getRefCount == 1)
+
+      val enteredPostHook = new CountDownLatch(1)
+      val proceedFromPostHook = new CountDownLatch(1)
+
+      val runner = AsyncRunner.newUnboundedTask[HostMemoryBuffer](() => hmb)
+      runner.addPostHook(() => {
+        enteredPostHook.countDown()
+        proceedFromPostHook.await(10, TimeUnit.SECONDS)
+      })
+
+      val pool = MultiFileReaderThreadPool.createThreadPool(
+        new ThreadPoolConfBuilder(
+          maxThreadNumber = 2,
+          isMemoryBounded = false,
+          memoryCapacityFromDriver = 0L,
+          timeoutMs = 10000L,
+          stageLevelPool = false
+        ).build()
+      )
+
+      try {
+        val future = pool.submit(runner)
+        assert(enteredPostHook.await(10, TimeUnit.SECONDS), "Runner did not reach post hook")
+        val cancelled = future.cancel(false)
+        assert(cancelled, "FutureTask cancel(false) failed")
+        proceedFromPostHook.countDown()
+
+        assert(future.isCancelled)
+        eventually(Timeout(Span(10, Seconds))) {
+          assert(hmb.getRefCount == 0)
+        }
+      } finally {
+        proceedFromPostHook.countDown()
+        pool.shutdownNow()
+        pool.awaitTermination(5, TimeUnit.SECONDS)
+      }
+    } finally {
+      TrampolineUtil.unsetTaskContext()
+    }
+  }
+
+  test("async runner cancelled during completion releases buffer on MemoryBoundedPoolConf") {
+    TrampolineUtil.setTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0))
+    try {
+      val hmb = HostMemoryBuffer.allocate(1024)
+      assert(hmb.getRefCount == 1)
+
+      val enteredPostHook = new CountDownLatch(1)
+      val proceedFromPostHook = new CountDownLatch(1)
+
+      val runner = AsyncRunner.newCpuTask[HostMemoryBuffer](() => hmb, memoryBytes = 1024L)
+      runner.addPostHook(() => {
+        enteredPostHook.countDown()
+        proceedFromPostHook.await(10, TimeUnit.SECONDS)
+      })
+
+      val pool = MultiFileReaderThreadPool.createThreadPool(
+        new ThreadPoolConfBuilder(
+          maxThreadNumber = 2,
+          isMemoryBounded = true,
+          memoryCapacityFromDriver = 10L * 1024 * 1024,
+          timeoutMs = 10000L,
+          stageLevelPool = false
+        ).build()
+      )
+
+      try {
+        val future = pool.submit(runner)
+        assert(enteredPostHook.await(10, TimeUnit.SECONDS), "Runner did not reach post hook")
+        val cancelled = future.cancel(false)
+        assert(cancelled, "FutureTask cancel(false) failed")
+        proceedFromPostHook.countDown()
+
+        assert(future.isCancelled)
+        eventually(Timeout(Span(10, Seconds))) {
+          assert(hmb.getRefCount == 0)
+        }
+      } finally {
+        proceedFromPostHook.countDown()
+        pool.shutdownNow()
+        pool.awaitTermination(5, TimeUnit.SECONDS)
+      }
+    } finally {
+      TrampolineUtil.unsetTaskContext()
+    }
+  }
+
+  for (ordered <- Seq(true, false)) {
+    test(s"cancellation of running file reader releases all buffers, ordered=$ordered") {
+      val hmb = HostMemoryBuffer.allocate(1024)
+      assert(hmb.getRefCount == 1)
+      val spillable = SpillableHostBuffer(hmb, 1024, SpillPriorities.ACTIVE_BATCHING_PRIORITY)
+
+      val enteredPostHook = new CountDownLatch(1)
+      val proceedFromPostHook = new CountDownLatch(1)
+      val releaseCallbackCalled = new AtomicBoolean(false)
+
+      val poolConf = new ThreadPoolConfBuilder(
+        maxThreadNumber = 2,
+        isMemoryBounded = false,
+        memoryCapacityFromDriver = 0L,
+        timeoutMs = 10000L,
+        stageLevelPool = false
+      ).build()
+
+      val fakeFile0 = PartitionedFileUtilsShim.newPartitionedFile(
+        InternalRow.empty, "file:///tmp/test-0.parquet", 0, 1024)
+      val fakeFile1 = PartitionedFileUtilsShim.newPartitionedFile(
+        InternalRow.empty, "file:///tmp/test-1.parquet", 0, 1024)
+
+      val reader = new MultiFileCloudPartitionReaderBase(
+        new Configuration(false),
+        inputFiles = Array(fakeFile0, fakeFile1),
+        poolConf = poolConf,
+        maxNumFileProcessed = 2,
+        filters = Array.empty,
+        execMetrics = Map.empty,
+        maxReadBatchSizeRows = 1000,
+        maxReadBatchSizeBytes = 1L << 20,
+        keepReadsInOrder = ordered) {
+
+        override def getBatchRunner(
+            tc: TaskContext,
+            file: PartitionedFile,
+            conf: Configuration,
+            filters: Array[Filter]): AsyncRunner[HostMemoryBuffersWithMetaDataBase] = {
+          if (file == fakeFile0) {
+            AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() =>
+              new HostMemoryBuffersWithMetaDataBase {
+                override def partitionedFile: PartitionedFile = file
+                override def memBuffersAndSizes: Array[SingleHMBAndMeta] =
+                  Array(SingleHMBAndMeta.empty(1))
+                override def bytesRead: Long = 0
+              })
+          } else {
+            val runner = AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() => {
+              val result = new HostMemoryBuffersWithMetaDataBase {
+                override def partitionedFile: PartitionedFile = file
+                override def memBuffersAndSizes: Array[SingleHMBAndMeta] =
+                  Array(SingleHMBAndMeta(Array(spillable), 1024, 100, Seq.empty))
+                override def bytesRead: Long = 1024
+              }
+              result.addReleaseResourceCallback(() => releaseCallbackCalled.set(true))
+              result
+            })
+            runner.addPostHook(() => {
+              enteredPostHook.countDown()
+              proceedFromPostHook.await(10, TimeUnit.SECONDS)
+            })
+            runner
+          }
+        }
+
+        override def readBatches(h: HostMemoryBuffersWithMetaDataBase): Iterator[ColumnarBatch] =
+          withResource(h) { _ =>
+            Iterator(new ColumnarBatch(Array.empty, 1))
+          }
+
+        override def getFileFormatShortName: String = "test"
+      }
+
+      TrampolineUtil.setTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0))
+      try {
+        assert(reader.next())
+        assert(enteredPostHook.await(10, TimeUnit.SECONDS),
+          "Second reader runner did not reach post hook")
+
+        // Close the reader while the second runner is completing in background
+        reader.close()
+        proceedFromPostHook.countDown()
+
+        eventually(Timeout(Span(10, Seconds))) {
+          assert(hmb.getRefCount == 0)
+          assert(releaseCallbackCalled.get())
+        }
+      } finally {
+        proceedFromPostHook.countDown()
+        TrampolineUtil.unsetTaskContext()
+        reader.close()
+      }
+    }
+  }
+
+  test("close cancels queued unstarted runners in tasksToRun") {
+    val poolConf = new ThreadPoolConfBuilder(
+      maxThreadNumber = 1,
+      isMemoryBounded = false,
+      memoryCapacityFromDriver = 0L,
+      timeoutMs = 10000L,
+      stageLevelPool = false
+    ).build()
+
+    val files = (0 until 3).map { i =>
+      PartitionedFileUtilsShim.newPartitionedFile(
+        InternalRow.empty, s"file:///tmp/test-$i.parquet", 0, 1024)
+    }.toArray
+
+    val createdRunners = ArrayBuffer[AsyncRunner[HostMemoryBuffersWithMetaDataBase]]()
+    val runner1Entered = new CountDownLatch(1)
+    val runner1Proceed = new CountDownLatch(1)
+    val runner1Exited = new CountDownLatch(1)
+    val runner2Started = new AtomicBoolean(false)
+
+    def makeValidFile(file: PartitionedFile): HostMemoryBuffersWithMetaDataBase = {
+      new HostMemoryBuffersWithMetaDataBase {
+        override def partitionedFile: PartitionedFile = file
+        override def memBuffersAndSizes: Array[SingleHMBAndMeta] =
+          Array(SingleHMBAndMeta.empty(1))
+        override def bytesRead: Long = 0
+      }
+    }
+
+    val reader = new MultiFileCloudPartitionReaderBase(
+      new Configuration(false),
+      inputFiles = files,
+      poolConf = poolConf,
+      maxNumFileProcessed = 1,
+      filters = Array.empty,
+      execMetrics = Map.empty,
+      maxReadBatchSizeRows = 1000,
+      maxReadBatchSizeBytes = 1L << 20) {
+
+      override def getBatchRunner(
+          tc: TaskContext,
+          file: PartitionedFile,
+          conf: Configuration,
+          filters: Array[Filter]): AsyncRunner[HostMemoryBuffersWithMetaDataBase] = {
+        val runner = if (file == files(1)) {
+          AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() => {
+            runner1Entered.countDown()
+            try {
+              runner1Proceed.await(10, TimeUnit.SECONDS)
+              makeValidFile(file)
+            } finally {
+              runner1Exited.countDown()
+            }
+          })
+        } else if (file == files(2)) {
+          AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() => {
+            runner2Started.set(true)
+            makeValidFile(file)
+          })
+        } else {
+          AsyncRunner.newUnboundedTask[HostMemoryBuffersWithMetaDataBase](() =>
+            makeValidFile(file))
+        }
+        createdRunners += runner
+        runner
+      }
+
+      override def readBatches(h: HostMemoryBuffersWithMetaDataBase): Iterator[ColumnarBatch] =
+        withResource(h) { _ =>
+          Iterator(new ColumnarBatch(Array.empty, 1))
+        }
+
+      override def getFileFormatShortName: String = "test"
+    }
+
+    TrampolineUtil.setTaskContext(new MockTaskContext(taskAttemptId = 1, partitionId = 0))
+    try {
+      assert(reader.next())
+      assert(createdRunners.size == 3)
+      assert(runner1Entered.await(10, TimeUnit.SECONDS),
+        "Second runner did not start before close")
+      reader.close()
+      // Runner 1 (running in tasks) and runner 2 (unstarted in tasksToRun) must be cancelled
+      assert(createdRunners.tail.forall(_.isCancelled))
+      assert(!runner2Started.get())
+    } finally {
+      runner1Proceed.countDown()
+      TrampolineUtil.unsetTaskContext()
+      reader.close()
+      assert(runner1Exited.await(5, TimeUnit.SECONDS))
     }
   }
 

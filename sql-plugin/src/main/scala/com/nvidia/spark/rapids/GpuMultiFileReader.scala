@@ -17,7 +17,9 @@
 package com.nvidia.spark.rapids
 
 import java.io.{FileNotFoundException, IOException}
-import java.util.concurrent.{CompletionService, ConcurrentLinkedQueue, ExecutionException, ExecutorCompletionService, Future, FutureTask, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{Callable, CompletionService, ConcurrentLinkedQueue, ExecutionException}
+import java.util.concurrent.{ExecutorCompletionService, Future, FutureTask, LinkedBlockingQueue}
+import java.util.concurrent.{RunnableFuture, ThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.annotation.tailrec
@@ -197,7 +199,13 @@ object MultiFileReaderThreadPool extends Logging {
     threadPool.get
   }
 
-  private def createThreadPool(name: String, conf: ThreadPoolConf): ThreadPoolExecutor = {
+  private[rapids] def createThreadPool(conf: ThreadPoolConf): ThreadPoolExecutor = {
+    createThreadPool("multithreaded file reader worker", conf)
+  }
+
+  private[rapids] def createThreadPool(
+      name: String,
+      conf: ThreadPoolConf): ThreadPoolExecutor = {
     // Determine the number of threads to use
     val maxThreads = conf.maxThreadNumber
     val numThreads = Math.max(maxThreads, GpuDeviceManager.getNumCores)
@@ -210,7 +218,34 @@ object MultiFileReaderThreadPool extends Logging {
     // Create the thread pool according to the memory bounded configuration
     val threadPoolExecutor = conf match {
       case _: DefaultThreadPoolConf =>
-        TrampolineUtil.newDaemonCachedThreadPool("multithreaded file reader worker", numThreads)
+        val executor = new ThreadPoolExecutor(
+          numThreads,
+          numThreads,
+          60L,
+          TimeUnit.SECONDS,
+          new LinkedBlockingQueue[Runnable](),
+          TrampolineUtil.namedThreadFactory(name)
+        ) {
+          override protected def newTaskFor[T](callable: Callable[T]): RunnableFuture[T] = {
+            callable match {
+              case runner: AsyncRunner[_] =>
+                new RapidsFutureTask(runner).asInstanceOf[RunnableFuture[T]]
+              case _ =>
+                super.newTaskFor(callable)
+            }
+          }
+
+          override protected def newTaskFor[T](r: Runnable, result: T): RunnableFuture[T] = {
+            r match {
+              case futTask: RapidsFutureTask[_] =>
+                futTask.asInstanceOf[RunnableFuture[T]]
+              case _ =>
+                super.newTaskFor(r, result)
+            }
+          }
+        }
+        executor.allowCoreThreadTimeOut(true)
+        executor
       case boundedConf: MemoryBoundedPoolConf =>
         require(boundedConf.memoryCapacity > 0,
           "The memory capacity of ResourceBoundedThreadExecutor must be set before use")
@@ -566,7 +601,7 @@ abstract class MultiFileCloudPartitionReaderBase(
         case error => error
       }
       val metrics = GpuTaskMetrics.get
-      val taskId = tc.taskAttemptId()
+      val taskId = Option(tc).map(_.taskAttemptId()).getOrElse(-1L)
       runner.addPreHook(() => {
         val onFlightTasks = MultiFileReaderThreadPool.runningTaskNum.incrementAndGet()
         metrics.updateMultithreadReaderMaxParallelism(onFlightTasks)
@@ -950,12 +985,14 @@ abstract class MultiFileCloudPartitionReaderBase(
   private def addNextTaskIfNeeded(): Unit = {
     if (tasksToRun.nonEmpty && !isDone) {
       val runner = tasksToRun.dequeue()
-      if (!keepReadsInOrder) {
-        val futureRunner = fcs.submit(runner)
-        tasks.add(futureRunner)
-      } else {
-        val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
-        tasks.add(threadPool.submit(runner))
+      if (!runner.isCancelled) {
+        if (!keepReadsInOrder) {
+          val futureRunner = fcs.submit(runner)
+          tasks.add(futureRunner)
+        } else {
+          val threadPool = MultiFileReaderThreadPool.getOrCreateThreadPool(poolConf)
+          tasks.add(threadPool.submit(runner))
+        }
       }
     }
   }
@@ -970,7 +1007,13 @@ abstract class MultiFileCloudPartitionReaderBase(
   private def collectForClose(
       task: Future[RunnerResult], buffers: ArrayBuffer[BufferInfo]): Unit = {
     // Do not interrupt file system operations. If completion wins, we still own the result.
-    if ((!task.isDone && task.cancel(false)) || task.isCancelled) return
+    if ((!task.isDone && task.cancel(false)) || task.isCancelled) {
+      task match {
+        case rft: RapidsFutureTask[_] => rft.runner.cleanUpResult()
+        case _ =>
+      }
+      return
+    }
     val result = try {
       task.get()
     } catch {
@@ -988,6 +1031,10 @@ abstract class MultiFileCloudPartitionReaderBase(
     // in cases close got called early for like limit() calls
     isDone = true
     batchIter = EmptyGpuColumnarBatchIterator
+
+    while (tasksToRun.nonEmpty) {
+      tasksToRun.dequeue().cancel()
+    }
 
     // clean up Async Readers being left over
     val needToClose = mutable.ArrayBuffer[BufferInfo]()
