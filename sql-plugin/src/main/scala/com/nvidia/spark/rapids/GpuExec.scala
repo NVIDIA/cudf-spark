@@ -25,7 +25,7 @@ import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.internal.Logging
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, ExprId}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -406,7 +406,7 @@ trait GpuExec extends SparkPlan with Logging {
           } else {
             getDescendantOpTimeMetrics
           }
-        new GpuOpTimeTrackingRDD(rdd, opTimeNewMetric, descendantOpTimeMetrics)
+        GpuRddUtils.newTimingRDD(rdd, opTimeNewMetric, descendantOpTimeMetrics)
       case _ => rdd
     }
   }
