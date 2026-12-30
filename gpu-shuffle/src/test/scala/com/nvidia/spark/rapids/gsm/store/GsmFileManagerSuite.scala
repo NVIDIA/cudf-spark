@@ -18,12 +18,12 @@ package com.nvidia.spark.rapids.gsm.store
 
 import java.io.File
 import java.nio.file.Files
-
 import java.util.concurrent.ConcurrentLinkedQueue
 
-import org.apache.spark.network.shuffle.ExecutorDiskUtils
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.network.shuffle.ExecutorDiskUtils
 
 /** .cdata paths in the executor's registered dirs, unlink, and app removal. */
 class GsmFileManagerSuite extends AnyFunSuite with BeforeAndAfterEach {
