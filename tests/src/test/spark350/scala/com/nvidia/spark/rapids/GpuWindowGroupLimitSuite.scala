@@ -22,6 +22,7 @@ spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
 
 import com.nvidia.spark.rapids.shims.GpuWindowGroupLimitExec
+import com.nvidia.spark.rapids.window.GpuRowNumber
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Descending, Rand, RowNumber, SortOrder}
@@ -101,7 +102,107 @@ class GpuWindowGroupLimitSuite extends SparkQueryCompareTestSuite {
         // Two partitions, four groups each, two rows per rank with the tied key.
         val rowsPerGroup = if (fn == "dense_rank") 4 else 2
         assertResult(8 * rowsPerGroup)(partial.metrics(GpuMetric.NUM_OUTPUT_ROWS).value)
+        assertResult(0L)(partial.metrics(GpuMetric.PARTIAL_PASS_THROUGH_BATCHES).value)
       }
+    }
+  }
+
+  test("Partial pass-through counter tracks unreduced batches at DEBUG metrics level") {
+    val sql = """SELECT * FROM (SELECT id, row_number() OVER
+      | (PARTITION BY id % 4096 ORDER BY id DESC) AS r
+      | FROM range(0, 8192, 1, 2)) WHERE r <= 1""".stripMargin
+    val partial = checkParity(sql, enabled = true)
+    assert(partial.metrics(GpuMetric.PARTIAL_PASS_THROUGH_BATCHES).value > 0L)
+  }
+
+  test("unsorted child below Partial WindowGroupLimit never runs unsorted groupBy scan") {
+    val range = Range(0L, 8L, 1L, Some(2))
+    val rangeExec = RangeExec(range)
+    rangeExec.setLogicalLink(range)
+    val idAttr = rangeExec.output.head
+    val ordSpec = Seq(SortOrder(idAttr, Descending))
+    val unsortedPartial = WindowGroupLimitExec(
+      Nil, ordSpec, RowNumber(), 1, Partial, rangeExec)
+    val unsortedFinal = unsortedPartial.copy(mode = Final)
+
+    val disabledConf = new RapidsConf(
+      Map(RapidsConf.ENABLE_PARTIAL_WINDOW_GROUP_LIMIT.key -> "false"))
+    val disabledMeta = GpuOverrides.wrapPlan(unsortedPartial, disabledConf, None)
+    disabledMeta.tagForGpu()
+    assert(!disabledMeta.canThisBeReplaced)
+
+    val finalMeta = GpuOverrides.wrapPlan(
+      unsortedFinal, new RapidsConf(Map.empty[String, String]), None)
+    finalMeta.tagForGpu()
+    assert(!finalMeta.canThisBeReplaced)
+
+    val enabledInput = WindowGroupLimitExec(
+      Nil, ordSpec, RowNumber(), 1, Partial, RangeExec(range))
+    enabledInput.child.setLogicalLink(range)
+    val enabledMeta = GpuOverrides.wrapPlan(
+      enabledInput, new RapidsConf(Map.empty[String, String]), None)
+    enabledMeta.tagForGpu()
+    assert(enabledMeta.canThisBeReplaced, enabledMeta.explain(all = true))
+    val gpuEnabled = enabledMeta.convertIfNeeded().asInstanceOf[GpuWindowGroupLimitExec]
+    assert(gpuEnabled.partialSorter.isDefined)
+
+    val illegalDirect = GpuWindowGroupLimitExec(
+      Seq(idAttr),
+      Seq(SortOrder(idAttr, Descending)),
+      GpuRowNumber,
+      1,
+      Partial,
+      GpuRangeExec(0L, 4L, 1L, 2, range.output, 1024L))(
+      Seq(SortOrder(idAttr, Ascending), SortOrder(idAttr, Descending)),
+      optimizePartial = false)
+    intercept[IllegalArgumentException] {
+      illegalDirect.executeColumnar()
+    }
+
+    val sql = """SELECT k, v FROM (
+      | SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v ASC) AS rn
+      | FROM (
+      |   SELECT id % 2 AS k,
+      |     CASE WHEN id < 2 THEN (id + 1) * 100 ELSE id - 1 END AS v
+      |   FROM range(0, 4, 1, 2)
+      | )
+      |) WHERE rn <= 1""".stripMargin
+
+    for (enabled <- Seq(false, true)) {
+      val conf = new SparkConf()
+        .set("spark.sql.adaptive.enabled", "false")
+        .set("spark.sql.codegen.wholeStage", "false")
+        .set("spark.sql.shuffle.partitions", "2")
+        .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "4k")
+        .set(RapidsConf.ENABLE_PARTIAL_WINDOW_GROUP_LIMIT.key, enabled.toString)
+      if (!enabled) {
+        conf.set(RapidsConf.TEST_ALLOWED_NONGPU.key, "WindowGroupLimitExec")
+      }
+      val cpuExecuted = withCpuSparkSession(_.sql(sql).queryExecution.executedPlan, conf)
+      val withoutPartialSort = cpuExecuted.transformUp {
+        case w: WindowGroupLimitExec if w.mode == Partial =>
+          w.child match {
+            case s: SortExec if !s.global => w.copy(child = s.child)
+            case _ => w
+          }
+      }
+      withGpuSparkSession({ spark =>
+        val columnarRules = org.apache.spark.sql.execution.ApplyColumnarRulesAndInsertTransitions(
+          spark.sessionState.columnarRules, false)
+        val gpuPlan = columnarRules.apply(withoutPartialSort).transformUp {
+          case r: GpuRangeExec => r.copy(targetSizeBytes = 16L)
+        }
+        val rows = gpuPlan.executeCollectPublic()
+          .map(r => (r.getLong(0), r.getLong(1))).sortBy(_._1).toSeq
+        assertResult(Seq((0L, 1L), (1L, 2L)))(rows)
+        val gpuPartial = gpuPlan.collect {
+          case g: GpuWindowGroupLimitExec if g.mode == Partial => g
+        }
+        assertResult(enabled)(gpuPartial.nonEmpty)
+        if (enabled) {
+          assert(gpuPartial.head.partialSorter.isDefined)
+        }
+      }, conf)
     }
   }
 

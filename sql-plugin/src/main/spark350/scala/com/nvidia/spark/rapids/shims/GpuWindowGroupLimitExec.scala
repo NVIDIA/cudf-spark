@@ -27,7 +27,7 @@ import ai.rapids.cudf
 import ai.rapids.cudf.GroupByOptions
 import com.nvidia.spark.rapids.{BaseExprMeta, BatchesToCoalesce, CloseableBufferedIterator, ConcatAndConsumeAll, DataFromReplacementRule, GpuBindReferences, GpuBoundReference, GpuColumnVector, GpuExec, GpuExpression, GpuMetric, GpuOverrides, GpuProjectExec, GpuSorter, NoopMetric, RapidsConf, RapidsMeta, SparkPlanMeta, SpillableColumnarBatch, SpillPriorities}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.GpuMetric.{DESCRIPTION_SORT_TIME, MODERATE_LEVEL, SORT_TIME}
+import com.nvidia.spark.rapids.GpuMetric.{DEBUG_LEVEL, DESCRIPTION_PARTIAL_PASS_THROUGH_BATCHES, DESCRIPTION_SORT_TIME, MODERATE_LEVEL, PARTIAL_PASS_THROUGH_BATCHES, SORT_TIME}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{splitSpillableInHalfByRows, withRetry, withRetryNoSplit}
 import com.nvidia.spark.rapids.window.{GpuDenseRank, GpuRank, GpuRowNumber}
@@ -73,6 +73,8 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
                                  "currently supported for window group limits")
     }
 
+    val childSatisfiesWindowOrder =
+      SortOrder.orderingSatisfies(wrapped.child.outputOrdering, windowOrder)
     wrapped.mode match {
       case Partial if optimizePartial && canThisBeReplaced =>
         val child = childPlans.head
@@ -82,7 +84,12 @@ class GpuWindowGroupLimitExecMeta(limitExec: WindowGroupLimitExec,
             child.shouldBeRemoved("Partial WindowGroupLimit sorts candidates on the GPU")
           case _ =>
         }
+      case Partial if !childSatisfiesWindowOrder =>
+        willNotWorkOnGpu(
+          "Partial WindowGroupLimit requires sorted child input when partial sort is disabled")
       case Partial =>
+      case Final if !childSatisfiesWindowOrder =>
+        willNotWorkOnGpu("Final WindowGroupLimit requires sorted child input")
       case Final =>
         // Check if this Final limit is redundant because it will be followed by
         // a WindowExec + FilterExec that does the same work
@@ -264,7 +271,8 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
                                      numOutputRows: GpuMetric,
                                      partialBudget: Option[Long] = None,
                                      sorter: Option[GpuSorter] = None,
-                                     sortTime: GpuMetric = NoopMetric)
+                                     sortTime: GpuMetric = NoopMetric,
+                                     passThroughBatches: GpuMetric = NoopMetric)
   extends Iterator[ColumnarBatch]
   with Logging {
 
@@ -334,6 +342,7 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
 
   private def nextPartial(budget: Long): ColumnarBatch = {
     withResource(ArrayBuffer.empty[SpillableColumnarBatch]) { staging =>
+      var directFlush: Option[ColumnarBatch] = None
       var carry = true
       while (carry) {
         val carried = staging.headOption.fold(0L)(_.sizeInBytes)
@@ -358,15 +367,27 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
         // If nothing fits beside the carried winners, flush them without another sort.
         carry = staging.size > initialSize || pieces.hasNext
         if (carry) {
-          staging += spillable(nextPiece(staging))
-          // Charge each re-sort to fresh input, even when ragged batches leave unused space.
-          val winners = staging.head.sizeInBytes
-          carry = !pieces.hasNext && winners < budget / 2 && winners <= bytes - carried
+          val piece = nextPiece(staging)
+          closeOnExcept(piece) { _ =>
+            // Charge each re-sort to fresh input, even when ragged batches leave unused space.
+            val winners = GpuColumnVector.getTotalDeviceMemoryUsed(piece)
+            carry = !pieces.hasNext && winners < budget / 2 && winners <= bytes - carried
+            if (carry) {
+              staging += spillable(piece)
+            } else {
+              directFlush = Some(piece)
+            }
+          }
         }
       }
-      emittedRows += staging.head.numRows()
-      passThrough = !pieces.hasNext && emittedRows > inputRows * skipReductionRatio
-      withRetryNoSplit[ColumnarBatch](staging.head.getColumnarBatch())
+      val out = directFlush.getOrElse {
+        withRetryNoSplit[ColumnarBatch](staging.head.getColumnarBatch())
+      }
+      closeOnExcept(out) { cb =>
+        emittedRows += cb.numRows()
+        passThrough = !pieces.hasNext && emittedRows > inputRows * skipReductionRatio
+        cb
+      }
     }
   }
 
@@ -378,9 +399,13 @@ class GpuWindowGroupLimitingIterator(input: Iterator[ColumnarBatch],
 
     val result = if (passThrough && peeked) {
       peeked = false
-      withRetryNoSplit(bufferedInput.next())(_.getColumnarBatch())
+      val cb = withRetryNoSplit(bufferedInput.next())(_.getColumnarBatch())
+      passThroughBatches += 1
+      cb
     } else if (passThrough) {
-      input.next()
+      val cb = input.next()
+      passThroughBatches += 1
+      cb
     } else {
       partialBudget.fold {
         if (pieces.hasNext) pieces.next() else nextPiece(ArrayBuffer(bufferedInput.next()))
@@ -541,8 +566,10 @@ case class GpuWindowGroupLimitExec(
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
 
-  override lazy val additionalMetrics: Map[String, GpuMetric] =
-    Map(SORT_TIME -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_SORT_TIME))
+  override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
+    SORT_TIME -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_SORT_TIME),
+    PARTIAL_PASS_THROUGH_BATCHES ->
+      createMetric(DEBUG_LEVEL, DESCRIPTION_PARTIAL_PASS_THROUGH_BATCHES))
 
   private[rapids] def partialSorter: Option[GpuSorter] = {
     val alreadySorted = SortOrder.orderingSatisfies(child.outputOrdering, windowOrder)
@@ -567,12 +594,15 @@ case class GpuWindowGroupLimitExec(
     val numOutputBatches = gpuLongMetric(GpuMetric.NUM_OUTPUT_BATCHES)
     val numOutputRows = gpuLongMetric(GpuMetric.NUM_OUTPUT_ROWS)
     val sortTime = gpuLongMetric(SORT_TIME)
+    val passThroughBatches = gpuLongMetric(PARTIAL_PASS_THROUGH_BATCHES)
 
     val boundPartitionSpec = GpuBindReferences.bindGpuReferences(gpuPartitionSpec, child.output,
       allMetrics)
     val boundOrderSpec = GpuBindReferences.bindReferences(gpuOrderSpec, child.output, allMetrics)
     val budget = if (optimizePartial) Some(RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)) else None
     val sorter = partialSorter
+    require(sorter.isDefined || SortOrder.orderingSatisfies(child.outputOrdering, windowOrder),
+      "GpuWindowGroupLimitExec requires sorted child input when partialSorter is absent")
 
     child.executeColumnar().mapPartitions { input =>
       new GpuWindowGroupLimitingIterator(input,
@@ -581,7 +611,11 @@ case class GpuWindowGroupLimitExec(
                                          getRankFunctionType(rankLikeFunction),
                                          limit,
                                          numOutputBatches,
-                                         numOutputRows, budget, sorter, sortTime)
+                                         numOutputRows,
+                                         budget,
+                                         sorter,
+                                         sortTime,
+                                         passThroughBatches)
     }
   }
 

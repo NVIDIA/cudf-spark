@@ -112,6 +112,7 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
       partitioned: Boolean = true, budget: Option[Long] = None, limit: Int = 100) {
     val numOutputBatches = new LocalGpuMetric
     val numOutputRows = new LocalGpuMetric
+    val passThroughBatches = new LocalGpuMetric
     var sortEvents = 0
     val sortTime = WrappedGpuMetric(new SQLMetric("nsTiming") {
       override def add(v: Long): Unit = sortEvents += 1
@@ -119,7 +120,7 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
     val it = new GpuWindowGroupLimitingIterator(input,
       if (partitioned) Seq(partRef) else Seq.empty,
       Seq(SortOrder(ordRef, Ascending)), fn, limit, numOutputBatches, numOutputRows,
-      budget, budget.map(_ => sorter), sortTime)
+      budget, budget.map(_ => sorter), sortTime, passThroughBatches)
     val out = ArrayBuffer[Long]()
     var batchesSeen = 0
 
@@ -193,6 +194,7 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
         assertResult(first._2)(h.out.toSeq)
         val last = batches.head
         withResource(h.it.next())(cb => assert(cb eq last))
+        assertResult(1L)(h.passThroughBatches.value)
         assertResult(8L)(h.numOutputRows.value)
         assert(!h.it.hasNext)
       }
@@ -205,6 +207,7 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
       val h = new Harness(input, RowNumberFunction, budget = Some(1L), limit = 1)
       assertResult((1L to 9L) ++ Seq(5L, 1L, 2L, 3L, 4L, 1L))(h.drain())
       assertResult(4)(h.batchesSeen)
+      assertResult(0L)(h.passThroughBatches.value)
     }
   }
 
@@ -282,9 +285,11 @@ class GpuWindowGroupLimitRetrySuite extends RmmSparkRetrySuiteBase {
         val h = new Harness(input, RowNumberFunction, budget = Some(60L), limit = 1)
         h.drainOne()
         assertResult(before + 1)(store.numHandles)
+        assertResult(0L)(h.passThroughBatches.value)
         if (!stop) {
           assertResult(u1._2 ++ unsorted._2 ++ later._2)(h.drain())
           assertResult(2)(h.sortEvents)
+          assertResult(2L)(h.passThroughBatches.value)
           h.assertMetrics()
         }
       }
