@@ -140,7 +140,8 @@ private[rapids] object GpuMathAndDateExpressionOverrides {
       ExprChecks.unaryProjectAndAst(TypeSig.astTypes, TypeSig.BOOLEAN, TypeSig.BOOLEAN,
         (TypeSig.commonCudfTypes + TypeSig.NULL + TypeSig.MAP + TypeSig.ARRAY +
             TypeSig.STRUCT + TypeSig.DECIMAL_128 + TypeSig.BINARY +
-            GpuTypeShims.additionalPredicateSupportedTypes).nested(),
+            GpuTypeShims.additionalPredicateSupportedTypes +
+            GpuTypeShims.additionalVariantSupportedTypes).nested(),
         TypeSig.all),
       IsNullRuleMeta),
     expr[IsNotNull](
@@ -148,7 +149,8 @@ private[rapids] object GpuMathAndDateExpressionOverrides {
       ExprChecks.unaryProjectAndAst(TypeSig.astTypes, TypeSig.BOOLEAN, TypeSig.BOOLEAN,
         (TypeSig.commonCudfTypes + TypeSig.NULL + TypeSig.MAP + TypeSig.ARRAY +
             TypeSig.STRUCT + TypeSig.DECIMAL_128 + TypeSig.BINARY +
-            GpuTypeShims.additionalPredicateSupportedTypes).nested(),
+            GpuTypeShims.additionalPredicateSupportedTypes +
+            GpuTypeShims.additionalVariantSupportedTypes).nested(),
         TypeSig.all),
       IsNotNullRuleMeta),
     expr[IsNaN](
