@@ -16,12 +16,16 @@
 
 package org.apache.spark.sql.rapids
 
-import java.io.{ByteArrayInputStream, EOFException, IOException}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, EOFException, IOException}
 import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit}
 
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.LogCaptureUtils
+import org.apache.commons.io.IOUtils
 import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.SparkConf
+import org.apache.spark.io.ZStdCompressionCodec
 
 class ZstdWorkspaceEstimatorSuite extends AnyFunSuite {
   test("Zstd inspection returns independent estimates and owns header replay, not caching") {
@@ -46,11 +50,12 @@ class ZstdWorkspaceEstimatorSuite extends AnyFunSuite {
   }
 
   test("partial reads preserve the header across incremental size requests") {
+    var inspectedHeader = Array.emptyByteArray
     val estimator = new ZstdWorkspaceEstimator((header, length) => {
       if (length < 5) -5L
       else if (length < 6) -6L
       else {
-        assert(header.take(length).sameElements(Array[Byte](1, 2, 3, 4, 5, 6)))
+        inspectedHeader = header.take(length)
         100L
       }
     })
@@ -61,9 +66,32 @@ class ZstdWorkspaceEstimatorSuite extends AnyFunSuite {
     }
     val result = estimator.estimate(stream)
     assert(result.bytes == 100L)
+    assert(inspectedHeader.sameElements(bytes.take(6)))
     withResource(result.input) { in =>
       assert(bytes.map(_ => in.read()).sameElements(bytes.map(_.toInt)))
       assert(in.read() == -1)
+    }
+  }
+
+  for (level <- Seq(1, 9)) {
+    test(s"native estimate and header replay round trip Spark Zstd compression level $level") {
+      val conf = new SparkConf(false).set("spark.io.compression.zstd.level", level.toString)
+      val codec = new ZStdCompressionCodec(conf)
+      val bytes = Array.tabulate[Byte](64 * 1024)(i => (i % 251).toByte)
+      val compressed = new ByteArrayOutputStream
+      withResource(codec.compressedOutputStream(compressed)) { out =>
+        out.write(bytes)
+      }
+
+      val result = new ZstdWorkspaceEstimator().estimate(
+        new ByteArrayInputStream(compressed.toByteArray))
+      withResource(result.input) { replay =>
+        assert(result.bytes > 0L)
+        assert(result.bytes != ZstdWorkspaceEstimator.FALLBACK_BYTES)
+        withResource(codec.compressedInputStream(replay)) { decoded =>
+          assert(IOUtils.toByteArray(decoded).sameElements(bytes))
+        }
+      }
     }
   }
 

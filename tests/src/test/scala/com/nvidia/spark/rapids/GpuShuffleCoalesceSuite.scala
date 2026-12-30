@@ -21,6 +21,7 @@ import java.math.RoundingMode
 import ai.rapids.cudf.{ColumnVector, Cuda, DType, Table}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
+import org.mockito.Mockito.{mock, times, verify, when}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -33,6 +34,36 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 
 class GpuShuffleCoalesceSuite extends AnyFunSuite with BeforeAndAfterEach {
   var rapidsConf = new RapidsConf(Map[String, String]())
+
+  test("async host coalescing closes extracted tables when shuffle lookahead fails") {
+    val column = mock(classOf[KudoSerializedTableColumn])
+    val operator = mock(classOf[KudoTableOperator])
+    when(operator.getDataLen(column)).thenReturn(2L)
+    when(operator.getNumRows(column)).thenReturn(1)
+    val failure = new IllegalStateException("shuffle worker failed during lookahead")
+    val input = new Iterator[ColumnarBatch] {
+      private var consumed = false
+      override def hasNext: Boolean = {
+        if (consumed) throw failure
+        true
+      }
+      override def next(): ColumnarBatch = {
+        consumed = true
+        new ColumnarBatch(Array(column), 1)
+      }
+    }
+    // The first table exceeds the target, so buffering stops before the failing lookahead.
+    val coalesce = new HostCoalesceIteratorBase[KudoSerializedTableColumn](
+      input, 1L, NoopMetric, NoopMetric, NoopMetric, NoopMetric, useAsync = true) {
+      override protected val tableOperator = operator
+    }
+    withResource(coalesce) { iter =>
+      assert(intercept[IllegalStateException](iter.next()) eq failure)
+      verify(column, times(1)).close()
+    }
+    // Iterator cleanup must not retain or close the extracted tables a second time.
+    verify(column, times(1)).close()
+  }
 
   private def buildBatch(): ColumnarBatch = {
     withResource(new Table.TestBuilder()

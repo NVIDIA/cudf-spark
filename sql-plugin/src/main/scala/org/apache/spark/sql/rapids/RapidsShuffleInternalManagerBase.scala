@@ -1613,22 +1613,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         if (futures.nonEmpty) {
           NvtxRegistry.BATCH_WAIT {
             val start = System.nanoTime()
-            val pending = try {
-              val (task, future) = futures.dequeue()
-              val result = future.get()
-              activeDecodeTasks.remove(task)
-              result
-            } catch {
-              case e: ExecutionException if e.getCause != null =>
-                e.getCause match {
-                  case failure: FetchFailedException =>
-                    // Do not install the task context on workers: cleanup-induced failures
-                    // must not replace the original task failure with a fetch failure.
-                    context.setFetchFailed(failure)
-                    throw failure
-                  case cause => throw cause
-                }
-            }
+            val (task, future) = futures.dequeue()
+            val pending = collectDecodeResult(task, future)
             val elapsed = System.nanoTime() - start
             deserWaitTimeNs.foreach(_ += elapsed)
             deserializationTimeNs.foreach(_ += elapsed)
@@ -1638,6 +1624,39 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         }
       }
       !queued.isEmpty
+    }
+
+    private def collectDecodeResult(
+        task: DecodeTask,
+        future: Future[Option[BlockState]]): Option[BlockState] = {
+      try {
+        val result = future.get()
+        activeDecodeTasks.remove(task)
+        result
+      } catch {
+        case e: ExecutionException if e.getCause != null =>
+          e.getCause match {
+            case failure: FetchFailedException =>
+              // Only the consumer registers fetch failures, never a cancelled worker.
+              context.setFetchFailed(failure)
+              throw failure
+            case cause => throw cause
+          }
+      }
+    }
+
+    private def collectFinishedWorkers(): Unit = {
+      // A slow consumer can leave output queued after workers pause. Reclaim their
+      // iterators before opening more streams and retaining more codec workspaces.
+      val outstanding = futures.size
+      for (_ <- 0 until outstanding) {
+        val (task, future) = futures.dequeue()
+        if (future.isDone) {
+          collectDecodeResult(task, future).foreach(pendingIts.enqueue(_))
+        } else {
+          futures.enqueue((task, future))
+        }
+      }
     }
 
     override def next(): (Any, Any) = {
@@ -1762,6 +1781,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     }
 
     private def popFetchedIfAvailable(): Unit = {
+      collectFinishedWorkers()
       // If fetcherIterator is not exhausted, we try and get as many
       // ready results.
       if (pendingIts.nonEmpty) {
