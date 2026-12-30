@@ -29,6 +29,7 @@ import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.functions.{bround, col, lit, round}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuBRound, GpuDecimalMultiply, GpuMultiply, GpuRound}
+import org.apache.spark.sql.rapids.shims.TrampolineConnectShims.{DataFrame, SparkSession}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -71,7 +72,7 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
           List(meta.convertToGpu().asInstanceOf[NamedExpression]), rConf)
         val flat = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
           wrapped, Seq(a, b, c), sqlConf, enableAstJit = jit, enableAst = legacy).exprTiers.flatten
-        assertResult(if (nativeEnabled) 1 else 0)(
+        assertResult(if (nativeEnabled) 2 else 0)(
           collectExpressions[GpuNativeExpression](flat).size)
         assertResult(if (jit && !nativeEnabled) 1 else 0)(
           collectExpressions[GpuAstJitExpression](flat)
@@ -150,18 +151,137 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
   }
 
   testSparkResultsAreEqual("Native round returns null for a null scale", longsDf,
-    conf = nativeConf(nativeEnabled = true), repart = 2, existClasses = "GpuNativeExpression")(
+    conf = nativeConf(nativeEnabled = true), repart = 2, existClasses = "GpuNativeArithmetic")(
     df => df.selectExpr("round(longs, CAST(NULL AS INT))"))
 
   private val negativeScales =
     Map(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true")
+
+  private def checkNative(plan: SparkPlan, count: Int): Unit = {
+    assertResult(count)(countNativeWrappers(Seq(plan)))
+    ExecutionPlanCaptureCallback.assertContains(plan, "GpuProjectExec")
+    ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuCpuBridgeExpression")
+  }
+
+  private def decimalBounds(spark: SparkSession): DataFrame = {
+    val limit = new java.math.BigDecimal("9" * 38)
+    val one = java.math.BigDecimal.ONE
+    val rows = Seq(Row(0, limit, one), Row(1, limit.negate(), one.negate()),
+      Row(2, limit, one.negate()), Row(3, limit.negate(), one),
+      Row(4, null, one), Row(5, one, null), Row(6, limit, java.math.BigDecimal.ZERO),
+      Row(7, limit.negate(), java.math.BigDecimal.ZERO))
+    spark.createDataFrame(spark.sparkContext.parallelize(rows, 2),
+      StructType(Seq(StructField("id", IntegerType), StructField("a", DecimalType(38, 0)),
+        StructField("b", DecimalType(38, 0)))))
+  }
+
+  for (enabled <- Seq(false, true)) {
+    testSparkResultsAreEqualWithCapture(s"Decimal128 add/sub bounds and nulls native=$enabled",
+      decimalBounds, conf = nativeConf(enabled), repart = 2, sort = true)(
+      _.selectExpr("id", "a + b", "a - b", "a + 1", "a - 1", "1 + a", "1 - a")) {
+      (_, plan) =>
+        checkNative(plan, if (enabled) 6 else 0)
+        // Spark 3.3's final overflow check must be inside the native operation.
+        val checks = collect(plan) {
+          case p: GpuProjectExec => collectExpressions[GpuCheckOverflow](p.projectList)
+        }.flatten
+        assert(!checks.exists(_.child.isInstanceOf[GpuNativeExpression]))
+    }
+
+    testSparkResultsAreEqualWithCapture(s"CASE WHEN first match and nulls native=$enabled",
+      spark => {
+        import spark.implicits._
+        (0 until 512).map(i => (i, if (i % 5 == 0) None else Some(i % 3), -i))
+          .toDF("id", "x", "y")
+      }, conf = nativeConf(enabled), repart = 2, sort = true)(
+      _.selectExpr("id", "id - y", "CASE WHEN x = 1 THEN id WHEN x > 0 THEN y ELSE 42 END",
+        "CASE WHEN x = 1 THEN y WHEN x > 0 THEN id END",
+        "CASE WHEN x = 1 THEN 1 WHEN x > 0 THEN 2 WHEN x IS NULL THEN 3 END")) {
+      (_, plan) =>
+        checkNative(plan, if (enabled) 4 else 0)
+        val cases = collect(plan) {
+          case p: GpuProjectExec => collectExpressions[GpuNativeCaseWhen](p.projectList)
+        }.flatten
+        assertResult(if (enabled) 3 else 0)(cases.size)
+        assert(!cases.exists(_.isInstanceOf[shims.NullIntolerantShim]))
+    }
+
+    testSparkResultsAreEqualWithCapture(s"ANSI CASE WHEN side effects native=$enabled",
+      spark => {
+        import spark.implicits._
+        Seq(Long.MaxValue, 2L, 0L).toDF("x")
+      }, conf = nativeConf(enabled, ansiEnabled = true), repart = 1, sort = true)(
+      _.selectExpr("x", "CASE WHEN x > 256 THEN x ELSE x + 1L END",
+        "CASE WHEN x <= 256 THEN x + 1L ELSE x END",
+        "CASE WHEN x > 256 THEN x WHEN x - 1L > 0 THEN 1L ELSE 0L END")) { (_, plan) =>
+      // Only the arithmetic may be wrapped, including in a WHEN predicate.
+      checkNative(plan, if (enabled) 3 else 0)
+      ExecutionPlanCaptureCallback.assertContains(plan, "GpuCaseWhen")
+      ExecutionPlanCaptureCallback.assertNotContain(plan, "GpuNativeCaseWhen")
+    }
+
+    testSparkResultsAreEqualWithCapture(s"ANSI CASE with a later addition native=$enabled",
+      spark => {
+        import spark.implicits._
+        Seq(257L, 2L, -1L).toDF("x")
+      }, conf = nativeConf(enabled, ansiEnabled = true), repart = 1, sort = true)(
+      _.selectExpr("CASE WHEN x > 256 THEN x WHEN x + 1L > 0 THEN 1L ELSE 0L END")) {
+      (_, plan) =>
+        // The ANSI addition can be routed independently of the enclosing CASE.
+        checkNative(plan, if (enabled) 1 else 0)
+        val cases = collect(plan) {
+          case p: GpuProjectExec => collectExpressions[GpuCaseWhen](p.projectList)
+        }.flatten
+        assertResult(1)(cases.size)
+        assert(cases.head.hasSideEffects)
+        assertResult(0)(collect(plan) {
+          case p: GpuProjectExec => collectExpressions[GpuNativeCaseWhen](p.projectList).size
+        }.sum)
+    }
+
+    testSparkResultsAreEqualWithCapture(s"ANSI CASE WHEN after a null predicate native=$enabled",
+      spark => {
+        import spark.implicits._
+        Seq((Some(true), 1), (Some(false), 2), (None, 3), (None, 0)).toDF("nullable_cond", "x")
+      }, conf = nativeConf(enabled, ansiEnabled = true), repart = 1, sort = true)(
+      // The addition makes the second predicate potentially throwing under ANSI.
+      _.selectExpr("x", "CASE WHEN nullable_cond THEN 10 WHEN x > 0 THEN 20 ELSE 30 END",
+        "CASE WHEN nullable_cond THEN 10 WHEN x + 1 > 1 THEN 20 ELSE 30 END")) { (_, plan) =>
+      checkNative(plan, if (enabled) 2 else 0)
+      ExecutionPlanCaptureCallback.assertContains(plan, "GpuCaseWhen")
+    }
+  }
+
+  for (op <- Seq("+", "-")) {
+    testBothCpuGpuExpectedException[Exception](s"ANSI Decimal128 $op overflow",
+      e => Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+        .exists(_.isInstanceOf[ArithmeticException]),
+      decimalBounds, conf = nativeConf(true, ansiEnabled = true), repart = 2) { df =>
+      val result = df.selectExpr(s"a $op b")
+      if (df.sparkSession.conf.get(RapidsConf.SQL_ENABLED.legacyKey).toBoolean) {
+        checkNative(result.queryExecution.executedPlan, 1)
+      }
+      result
+    }
+  }
+
+  testSparkResultsAreEqualWithCapture("Decimal128 add/sub with scale gap 39", spark => {
+    val rows = Seq("0", "10", "-10", "1E38", "-1E38", null).zipWithIndex.map { case (x, i) =>
+      Row(i, Option(x).map(new java.math.BigDecimal(_)).orNull,
+        new java.math.BigDecimal("0.12345678901234567890123456789012345678"))
+    }
+    spark.createDataFrame(spark.sparkContext.parallelize(rows, 2),
+      StructType(Seq(StructField("id", IntegerType), StructField("a", DecimalType(38, -1)),
+        StructField("b", DecimalType(38, 38)))))
+  }, conf = nativeConf(true, extra = negativeScales), repart = 2, sort = true)(
+    _.selectExpr("id", "a + b", "b - a")) { (_, plan) => checkNative(plan, 2) }
 
   testSparkResultsAreEqual("Native opt-in falls back for product scale -50",
     spark => spark.createDataFrame(
       spark.sparkContext.parallelize(Seq(Row(new java.math.BigDecimal("2E+25")))),
       StructType(Seq(StructField("d", DecimalType(5, -25))))),
     conf = nativeConf(true, extra = negativeScales), repart = 2,
-    existClasses = "GpuDecimalMultiply", nonExistClasses = "GpuNativeExpression")(
+    existClasses = "GpuDecimalMultiply", nonExistClasses = "GpuNativeArithmetic")(
     df => df.select(col("d") * col("d")))
 
   for (scale <- Seq(32, -39)) {
@@ -173,7 +293,7 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
         val result = df.repartition(2).select(col("d") * col("d"))
         // Check routing without executing the legacy kernel beyond its rescale limit.
         ExecutionPlanCaptureCallback.assertContains(result, "GpuDecimalMultiply")
-        ExecutionPlanCaptureCallback.assertNotContain(result, "GpuNativeExpression")
+        ExecutionPlanCaptureCallback.assertNotContain(result, "GpuNativeArithmetic")
       }, conf = nativeConf(true, extra = negativeScales))
     }
   }
@@ -187,6 +307,8 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
         val mul = GpuDecimalMultiply(input(0, l), input(1, r), DecimalType(38, out))
         GpuNativeExpressionPlanner.wrapExpression(mul, conf).isInstanceOf[GpuNativeExpression]
       }
+      val add = org.apache.spark.sql.rapids.GpuAdd(input(0, -39), input(1, -39), false)()
+      assert(GpuNativeExpressionPlanner.wrapExpression(add, conf) == add)
       assert(!routed(-39, 1, -38) && !routed(1, -39, -38))
       assert(!routed(0, 0, 1) && !routed(32, 32, 6))
       assert(routed(-38, 0, -38) && routed(38, 38, 38))
@@ -199,7 +321,7 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       val input = Seq((Option(1L), Option(2L))).toDF("x", "y").repartition(2)
         .queryExecution.sparkPlan
       val Seq(x, y) = input.output
-      val product = GpuNativeExpression(GpuMultiply(x, y)(), MultiplyNativeOp)
+      val product = GpuNativeArithmetic(GpuMultiply(x, y)(), MultiplyNativeOp)
       assert(x.nullable && y.nullable)
       assert(GpuFilterExec(GpuIsNotNull(product), input)().output.forall(!_.nullable))
     }, conf = nativeConf(true))
@@ -238,6 +360,10 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
           val br19 = GpuNativeExpressionPlanner.wrapExpression(
             GpuBRound(lRef, GpuLiteral(-19, IntegerType), LongType, ansiEnabled = true), rConf)
           intercept[ArithmeticException](withResource(r19.columnarEval(b))(_ => ()))
+          // Check routing without executing an overflowing predicate on the legacy path.
+          val conditional = GpuCaseWhen(Seq(GpuIsNotNull(lRef) -> lRef, GpuIsNotNull(r19) -> lRef))
+          val planned = GpuNativeExpressionPlanner.wrapExpression(conditional, rConf)
+          assert(collectExpressions[GpuNativeCaseWhen](Seq(planned)).isEmpty)
           withResource(GpuIf(GpuLiteral(false), r19, br19).columnarEval(b)) { ok =>
             withResource(ok.getBase.copyToHost())(h => assertResult(0L)(h.getLong(0)))
           }
@@ -257,4 +383,84 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       }
     }, conf = nativeConf(nativeEnabled = true))
   }
+
+  testSparkResultsAreEqualWithCapture(
+    "Tiered Project shares native (a + b) across (a + b) + c and (a + b) - c",
+    spark => {
+      val rows = Seq(
+        Row(0, 10L, 20L, 3L, BigDecimal("100.25"), BigDecimal("50.75"), BigDecimal("10.50")),
+        Row(1, -15L, 40L, -7L, BigDecimal("-999.99"), BigDecimal("123.45"), BigDecimal("0.05")),
+        Row(2, null, 5L, 2L, null, BigDecimal("1.00"), BigDecimal("2.00")),
+        Row(3, 8L, null, 4L, BigDecimal("3.50"), null, BigDecimal("1.25")),
+        Row(4, 8L, 9L, null, BigDecimal("3.50"), BigDecimal("4.50"), null))
+      val dt = DecimalType(38, 2)
+      val schema = StructType(Seq(
+        StructField("id", IntegerType, nullable = false),
+        StructField("a", LongType), StructField("b", LongType), StructField("c", LongType),
+        StructField("da", dt), StructField("db", dt), StructField("dc", dt)))
+      spark.createDataFrame(spark.sparkContext.parallelize(rows, 2), schema)
+    },
+    conf = nativeConf(nativeEnabled = true, extra = Map(
+      RapidsConf.ENABLE_PROJECT_AST.key -> "true",
+      RapidsConf.ENABLE_PROJECT_AST_JIT.key -> "true")),
+    repart = 2, sort = true)(
+    _.selectExpr("id", "(a + b) + c", "(a + b) - c", "(da + db) + dc", "(da + db) - dc",
+      "(CASE WHEN a > b THEN a ELSE b END) + c", "(CASE WHEN a > b THEN a ELSE b END) - c",
+      "abs(a + b)")) { (_, plan) =>
+      val proj = collect(plan) {
+        case p: GpuProjectExec if p.projectList.size == 8 => p
+      }.head
+      for (legacy <- Seq(false, true); jit <- Seq(false, true)) {
+        val addSubTiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+          proj.projectList.slice(1, 3), proj.child.output, proj.conf,
+          enableAst = legacy, enableAstJit = jit).exprTiers
+        assertResult(2)(addSubTiers.size)
+        assertResult(1)(collectExpressions[GpuNativeArithmetic](addSubTiers.head).size)
+        assertResult(2)(collectExpressions[GpuNativeArithmetic](addSubTiers.last).size)
+        assertResult(false)(collectExpressions[GpuNativeArithmetic](addSubTiers.last)
+          .exists(_.child.isInstanceOf[GpuBoundReference]))
+        assert(collectExpressions[GpuProjectAstExpressionBase](addSubTiers.flatten).isEmpty)
+
+        val tiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+          proj.projectList, proj.child.output, proj.conf,
+          enableAst = legacy, enableAstJit = jit).exprTiers
+        assert(tiers.size >= 2)
+        assertResult(8)(collectExpressions[GpuNativeArithmetic](tiers.flatten).size)
+        assertResult(1)(collectExpressions[GpuNativeCaseWhen](tiers.flatten).size)
+        assertResult(false)(collectExpressions[GpuNativeArithmetic](tiers.flatten)
+          .exists(_.child.isInstanceOf[GpuBoundReference]))
+        assertResult(if (jit) 1 else 0)(
+          collectExpressions[GpuAstJitExpression](tiers.flatten).size)
+      }
+    }
+
+  testSparkResultsAreEqualWithCapture(
+    "Tiered Project preserves ANSI CASE WHEN short-circuiting with shared native branches",
+    spark => {
+      import spark.implicits._
+      Seq(Long.MaxValue, 200L, 2L, -5L).toDF("x")
+    },
+    conf = nativeConf(nativeEnabled = true, ansiEnabled = true, extra = Map(
+      RapidsConf.ENABLE_PROJECT_AST.key -> "true",
+      RapidsConf.ENABLE_PROJECT_AST_JIT.key -> "true")),
+    repart = 2, sort = true)(
+    _.selectExpr("x",
+      "CASE WHEN x > 256 THEN x ELSE x + 1L END",
+      "CASE WHEN x > 128 THEN x ELSE x + 1L END")) { (_, plan) =>
+      val proj = collect(plan) {
+        case p: GpuProjectExec if p.projectList.size == 3 => p
+      }.head
+      val plainTiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+        proj.projectList, proj.child.output, proj.conf).exprTiers
+      assertResult(1)(plainTiers.size)
+      assertResult(2)(collectExpressions[GpuNativeArithmetic](plainTiers.head).size)
+
+      val jitTiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+        proj.projectList, proj.child.output, proj.conf,
+        enableAst = true, enableAstJit = true).exprTiers
+      assert(collectExpressions[GpuNativeArithmetic](jitTiers.dropRight(1).flatten).isEmpty)
+      assertResult(2)(collectExpressions[GpuNativeArithmetic](jitTiers.last).size)
+      assertResult(true)(collectExpressions[GpuCaseWhen](jitTiers.last).forall(_.hasSideEffects))
+      assert(collectExpressions[GpuNativeCaseWhen](jitTiers.flatten).isEmpty)
+    }
 }

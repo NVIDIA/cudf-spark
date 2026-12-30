@@ -21,11 +21,26 @@ import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, NamedExpression}
-import org.apache.spark.sql.rapids.{GpuDecimalMultiplyBase, GpuMultiply, GpuRoundBase}
+import org.apache.spark.sql.rapids.{GpuAddSubBase, GpuDecimalMultiplyBase, GpuMultiply, GpuRoundBase}
+import org.apache.spark.sql.types.{DataType, DecimalType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 sealed trait NativeExprOp extends Serializable {
   def eval(expr: GpuExpression, batch: ColumnarBatch): GpuColumnVector
+}
+
+case object AddSubNativeOp extends NativeExprOp {
+  override def eval(expr: GpuExpression, batch: ColumnarBatch): GpuColumnVector =
+    expr match {
+      case GpuCheckOverflow(addSub: GpuAddSubBase, resultType, nullOnOverflow) =>
+        addSub.decimal128Eval(batch, resultType, ansi = !nullOnOverflow)
+      case _ => expr.columnarEval(batch)
+    }
+}
+
+case object CaseWhenNativeOp extends NativeExprOp {
+  override def eval(expr: GpuExpression, batch: ColumnarBatch): GpuColumnVector =
+    expr.asInstanceOf[GpuCaseWhen].nativeEval(batch)
 }
 
 case object MultiplyNativeOp extends NativeExprOp {
@@ -58,8 +73,15 @@ case object RoundNativeOp extends NativeExprOp {
  * [[GpuNativeExpression]] when `spark.cudf.sql.expression.native.enabled` is true.
  */
 private[rapids] object GpuNativeExpressionPlanner {
+  private def validScale(dt: DataType): Boolean = dt match {
+    case d: DecimalType => math.abs(d.scale.toLong) <= DType.DECIMAL128_MAX_PRECISION
+    case _ => true
+  }
+
   private def matchNativeOp(expr: GpuExpression): Option[NativeExprOp] = expr match {
-    case _: GpuNativeExpression => None
+    case op: GpuAddSubBase if TypeSig.gpuNumeric.isSupportedByPlugin(op.dataType) &&
+        op.children.forall(c => validScale(c.dataType)) && validScale(op.dataType) =>
+      Some(AddSubNativeOp)
     case _: GpuMultiply => Some(MultiplyNativeOp)
     case decMul: GpuDecimalMultiplyBase =>
       val lhsScale = DecimalUtil.asDecimalType(decMul.left.dataType).scale.toLong
@@ -78,9 +100,13 @@ private[rapids] object GpuNativeExpressionPlanner {
   def wrapExpression(expr: Expression, conf: RapidsConf): Expression =
     if (!conf.isNativeExpressionsEnabled) expr
     else expr.transformUp {
-      case n: GpuNativeExpression => n
+      // Before Spark 3.4, CheckOverflow supplies the final decimal scale and ANSI policy.
+      case check @ GpuCheckOverflow(GpuNativeArithmetic(op, AddSubNativeOp), dt, _)
+          if dt.precision == DType.DECIMAL128_MAX_PRECISION && validScale(dt) =>
+        GpuNativeArithmetic(check.copy(child = op), AddSubNativeOp)
+      case c: GpuCaseWhen if !c.hasSideEffects => GpuNativeCaseWhen(c)
       case gpuExpr: GpuExpression =>
-        matchNativeOp(gpuExpr).map(GpuNativeExpression(gpuExpr, _)).getOrElse(gpuExpr)
+        matchNativeOp(gpuExpr).map(GpuNativeArithmetic(gpuExpr, _)).getOrElse(gpuExpr)
     }
 
   def wrapProjectList(exprs: List[NamedExpression], conf: RapidsConf): List[NamedExpression] =

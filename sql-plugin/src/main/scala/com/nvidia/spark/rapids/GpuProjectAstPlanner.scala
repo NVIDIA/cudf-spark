@@ -330,10 +330,32 @@ private[rapids] object GpuProjectAstPlanner {
       }
 
     // Expressions that scope their children, such as lambdas, opt out of placement. CPU
-    // expressions, including the CPU side of a bridge, stay opaque.
-    private def canPlanChildren(expression: Expression): Boolean = expression match {
-      case gpu: GpuExpression => !gpu.disableTieredProjectCombine
-      case _ => false
+    // expressions, including the CPU side of a bridge, stay opaque. Native wrappers keep their
+    // wrapped operator (including Spark 3.3's fused CheckOverflow) attached and expose only its
+    // operand inputs.
+    private def planChildren(expression: Expression): Seq[Expression] = expression match {
+      case native: GpuNativeExpression if !native.disableTieredProjectCombine =>
+        native.child match {
+          case check: GpuCheckOverflow => check.child.children
+          case wrapped => wrapped.children
+        }
+      case gpu: GpuExpression if !gpu.disableTieredProjectCombine => gpu.children
+      case _ => Seq.empty
+    }
+
+    private def mapPlanChildren(
+        expression: Expression,
+        f: Expression => Expression): Expression = expression match {
+      case native: GpuNativeExpression if !native.disableTieredProjectCombine =>
+        val updated = native.child match {
+          case check: GpuCheckOverflow =>
+            check.withNewChildren(Seq(check.child.withNewChildren(check.child.children.map(f))))
+          case wrapped => wrapped.withNewChildren(wrapped.children.map(f))
+        }
+        native.withNewChildren(Seq(updated))
+      case gpu: GpuExpression if !gpu.disableTieredProjectCombine =>
+        gpu.withNewChildren(gpu.children.map(f))
+      case other => other
     }
 
     // A tier output is computed for every row, including rows that a parent such as AND or IF
@@ -362,16 +384,14 @@ private[rapids] object GpuProjectAstPlanner {
           if (common.contains(key) && !isLeaf(child) && canMaterialize(child)) {
             uses += ((key, owner, region))
           }
-          if (canPlanChildren(child)) {
-            child.children.foreach { nested =>
-              val backend = backendWithin(nested, owner).getOrElse(owner)
-              if (canMaterialize(nested) && backend != owner) {
-                val boundary = stripAlias(nested)
-                materialized += GpuExpressionEquals(boundary)
-                visit(boundary, backend, boundary)
-              } else {
-                visit(nested, owner, region)
-              }
+          planChildren(child).foreach { nested =>
+            val backend = backendWithin(nested, owner).getOrElse(owner)
+            if (canMaterialize(nested) && backend != owner) {
+              val boundary = stripAlias(nested)
+              materialized += GpuExpressionEquals(boundary)
+              visit(boundary, backend, boundary)
+            } else {
+              visit(nested, owner, region)
             }
           }
         }
@@ -423,11 +443,11 @@ private[rapids] object GpuProjectAstPlanner {
           case Some(childBackend)
               if (shared || childBackend != ownerBackend) && canMaterialize(child) =>
             addDependency(dependencies, candidateFor(child))
-          case _ => if (canPlanChildren(child)) child.children.foreach(visit)
+          case _ => planChildren(child).foreach(visit)
         }
       }
 
-      if (canPlanChildren(root)) root.children.foreach(visit)
+      planChildren(root).foreach(visit)
       dependencies.values.toSeq
     }
 
@@ -466,11 +486,7 @@ private[rapids] object GpuProjectAstPlanner {
           findCandidate(child).filter(_.depth < currentDepth)
         }
         earlierCandidate.map(_.alias.toAttribute).getOrElse {
-          if (canPlanChildren(child)) {
-            child.withNewChildren(child.children.map(recurse(_, isRoot = false)))
-          } else {
-            child
-          }
+          mapPlanChildren(child, recurse(_, isRoot = false))
         }
       }
 
