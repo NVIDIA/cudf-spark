@@ -53,6 +53,7 @@ jobs:
       defaultSparkVersion: ${{ steps.all212ShimVersionsStep.outputs.defaultSparkVersion }}
       sparkTailVersions: ${{ steps.all212ShimVersionsStep.outputs.tailVersions }}
       sparkJDKVersions: ${{ steps.all212ShimVersionsStep.outputs.jdkVersions }}
+      distBuildvers: ${{ steps.all212ShimVersionsStep.outputs.distBuildvers }}
     steps:
       - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
       - uses: actions/setup-java@v5
@@ -94,6 +95,8 @@ jobs:
           echo "tailVersions=$svJsonStr" >> $GITHUB_OUTPUT
           # default version
           echo "defaultSparkVersion=${SPARK_BASE_SHIM_VERSION}" >> $GITHUB_OUTPUT
+          # shims of the multi-shim dist jar
+          echo "distBuildvers=$(IFS=,; echo "${SPARK_SHIM_VERSIONS_NOSNAPSHOTS[*]}")" >> $GITHUB_OUTPUT
           # jdk17
           jdk17VersionArrBody=$(printf ",{\"spark-version\":\"%s\",\"java-version\":17}" "${SPARK_SHIM_VERSIONS_JDK17[@]}")
           # jdk
@@ -163,12 +166,27 @@ jobs:
           }
           done
 
+      - name: Stage modules for the multi-shim dist jar
+        if: ${{ !matrix.isSnapshot }}
+        run: .github/workflows/mvn-verify-dist-shim.sh 2.12 ${{ matrix.spark-version }} "$RUNNER_TEMP/dist-shim"
+      - name: Upload modules for the multi-shim dist jar
+        if: ${{ !matrix.isSnapshot }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dist-shim-2.12-${{ matrix.spark-version }}
+          path: ${{ runner.temp }}/dist-shim
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   cache-dependencies-scala213:
     runs-on: ubuntu-latest
     outputs:
       scala213dailyCacheKey: ${{ steps.maven-cache.outputs.key }}
       scala213Versions: ${{ steps.all213ShimVersionsStep.outputs.scala213Versions }}
       sparkJDK17Versions: ${{ steps.all213ShimVersionsStep.outputs.jdkVersions }}
+      scala213BaseVersion: ${{ steps.all213ShimVersionsStep.outputs.baseVersion }}
+      scala213DistBuildvers: ${{ steps.all213ShimVersionsStep.outputs.distBuildvers }}
     steps:
       - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
       - uses: actions/setup-java@v5
@@ -198,6 +216,9 @@ jobs:
           svJsonStr=$(printf {\"include\":[%s]} $svArrBodyNoSnapshot)
 
           echo "scala213Versions=$svJsonStr" >> $GITHUB_OUTPUT
+          # shims of the multi-shim dist jar
+          echo "baseVersion=${SPARK_BASE_SHIM_VERSION}" >> $GITHUB_OUTPUT
+          echo "distBuildvers=$(IFS=,; echo "${SPARK_SHIM_VERSIONS_NOSNAPSHOTS[*]}")" >> $GITHUB_OUTPUT
 
           # jdk17
           jdk17VersionArrBody=$(printf ",{\"spark-version\":\"%s\",\"java-version\":17}" "${SPARK_SHIM_VERSIONS_JDK17_SCALA213[@]}")
@@ -243,6 +264,9 @@ jobs:
           java -version && mvn --version && echo "ENV JAVA_HOME: $JAVA_HOME, PATH: $PATH"
 
       - name: package tests check
+        env:
+          # The multi-shim dist job resolves the dist module's dependencies from the base shim.
+          GOAL: ${{ matrix.spark-version == needs.cache-dependencies-scala213.outputs.scala213BaseVersion && 'install' || 'package' }}
         run: |
           # https://github.com/NVIDIA/spark-rapids/issues/8847
           # specify expected versions
@@ -260,7 +284,7 @@ jobs:
           # test command, will retry for 3 times if failed.
           max_retry=3; delay=30; i=1
           while true; do
-            mvn package -f scala2.13/ \
+            mvn $GOAL -f scala2.13/ \
               -pl integration_tests,tests,tools -am -P 'individual,pre-merge' \
               -Dbuildver=${{ matrix.spark-version }} -Dmaven.scalastyle.skip=true \
               -Drat.skip=true ${{ env.COMMON_MVN_FLAGS }} && break || {
@@ -271,6 +295,19 @@ jobs:
             fi
           }
           done
+
+      - name: Stage modules for the multi-shim dist jar
+        run: >-
+          .github/workflows/mvn-verify-dist-shim.sh 2.13 ${{ matrix.spark-version }} "$RUNNER_TEMP/dist-shim"
+          ${{ matrix.spark-version == needs.cache-dependencies-scala213.outputs.scala213BaseVersion && '--installed' || '' }}
+      - name: Upload modules for the multi-shim dist jar
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dist-shim-2.13-${{ matrix.spark-version }}
+          path: ${{ runner.temp }}/dist-shim
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   verify-213-modules:
     needs: cache-dependencies-scala213
@@ -443,6 +480,112 @@ jobs:
             fi
           }
           done
+
+      # package-tests skips the base shim, so one install-modules job provides it.
+      - name: Stage modules for the multi-shim dist jar
+        if: strategy.job-index == 0
+        run: >-
+          .github/workflows/mvn-verify-dist-shim.sh 2.12 ${{ needs.cache-dependencies.outputs.defaultSparkVersion }}
+          "$RUNNER_TEMP/dist-shim" --installed
+      - name: Upload modules for the multi-shim dist jar
+        if: strategy.job-index == 0
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dist-shim-2.12-${{ needs.cache-dependencies.outputs.defaultSparkVersion }}
+          path: ${{ runner.temp }}/dist-shim
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  multi-shim-dist:
+    # Package the nightly's OSS shims into one dist jar, which runs the cross-shim checks of
+    # dist/maven-antrun/build-parallel-worlds.xml, such as the root-class identity check.
+    needs: [cache-dependencies, package-tests, install-modules]
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
+
+      - name: Setup Java and Maven Env
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
+
+      - name: Restore Maven dependencies
+        id: restore-maven
+        if: needs.cache-dependencies.outputs.dailyCacheKey != ''
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ needs.cache-dependencies.outputs.dailyCacheKey }}
+      - *cold-maven
+
+      - name: Download modules of all shims
+        uses: actions/download-artifact@v8.0.2
+        with:
+          # Include shims that a previous attempt of this run uploaded.
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: dist-shim-2.12-*
+          merge-multiple: true
+          path: ${{ env.MAVEN_REPOSITORY || '~/.m2/repository' }}
+
+      - name: Package the multi-shim dist jar
+        run: >-
+          mvn package -pl dist
+          -Dbuildver=${{ needs.cache-dependencies.outputs.defaultSparkVersion }}
+          -Dincluded_buildvers=${{ needs.cache-dependencies.outputs.distBuildvers }}
+          ${{ env.COMMON_MVN_FLAGS }}
+
+  multi-shim-dist-scala213:
+    needs: [cache-dependencies-scala213, package-tests-scala213]
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: NVIDIA/spark-rapids-common/checkout@main # refs/pull/:prNumber/merge
+
+      - name: Setup Java and Maven Env
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Configure Maven Central mirror
+        run: install -Dm 600 .github/actions/maven-cache/settings.xml "$HOME/.m2/settings.xml"
+
+      - name: Restore Maven dependencies
+        id: restore-maven
+        if: needs.cache-dependencies-scala213.outputs.scala213dailyCacheKey != ''
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ needs.cache-dependencies-scala213.outputs.scala213dailyCacheKey }}
+      - *cold-maven
+
+      - name: Download modules of all shims
+        uses: actions/download-artifact@v8.0.2
+        with:
+          # Include shims that a previous attempt of this run uploaded.
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: dist-shim-2.13-*
+          merge-multiple: true
+          path: ${{ env.MAVEN_REPOSITORY || '~/.m2/repository' }}
+
+      - name: Package the multi-shim dist jar
+        run: >-
+          mvn package -f scala2.13/ -pl dist
+          -Dbuildver=${{ needs.cache-dependencies-scala213.outputs.scala213BaseVersion }}
+          -Dincluded_buildvers=${{ needs.cache-dependencies-scala213.outputs.scala213DistBuildvers }}
+          ${{ env.COMMON_MVN_FLAGS }}
 
   validate-iceberg-matrix:
     name: Validate Iceberg matrix
