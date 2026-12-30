@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.util.concurrent.{ExecutionException, Future, LinkedBlockingQueue, TimeoutException, TimeUnit}
 
-import ai.rapids.cudf.{DefaultHostMemoryAllocator, HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool, Rmm, RmmAllocationMode}
+import ai.rapids.cudf.{Cuda, DefaultHostMemoryAllocator, DeviceMemoryBuffer, DType, HostColumnVector, HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool, Rmm, RmmAllocationMode}
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.jni.{RmmSpark, RmmSparkThreadState, TaskPriority, ThreadStateRegistry}
 import com.nvidia.spark.rapids.spill._
@@ -375,6 +375,11 @@ class HostAllocSuite extends AnyFunSuite with BeforeAndAfterEach with
   test("allocator implementation follows pageable pool configuration") {
     HostAlloc.initialize(4096)
     assert(DefaultHostMemoryAllocator.get().getClass.getSimpleName == "RawHostAlloc")
+    withResource(HostAlloc.alloc(4096, preferPinned = false)) { raw =>
+      assert(HostAlloc.isNonPinnedBuffer(raw))
+      assert(!HostAlloc.isPageablePoolBuffer(raw))
+    }
+    assert(HostAlloc.getUsageRatio() == 0.0)
 
     PageableMemoryPool.initialize(8192, 1)
     HostAlloc.initialize(4096)
@@ -430,6 +435,213 @@ class HostAllocSuite extends AnyFunSuite with BeforeAndAfterEach with
       }
     }
     assert(HostAlloc.getUsageRatio() == 0.0)
+  }
+
+  for ((stagingEnabled, minimum) <- Seq(
+      (false, 0L), (true, 0L), (true, 2048L), (true, Long.MaxValue))) {
+    test(s"D2H allocator accounts pooled/raw buffers and preserves pinned capacity: " +
+        s"staging=$stagingEnabled minimum=$minimum") {
+      val properties = Map(
+        "ai.rapids.cudf.pageable.staged.copy.enabled" -> stagingEnabled.toString,
+        "ai.rapids.cudf.pageable.staged.copy.disabled" -> "false",
+        "ai.rapids.cudf.pageable.staged.copy.h2d.disabled" -> "false",
+        "ai.rapids.cudf.pageable.staged.copy.d2h.disabled" -> "false",
+        "ai.rapids.cudf.pageable.staged.copy.threads" -> "1",
+        "ai.rapids.cudf.pageable.staged.copy.chunk.bytes" -> "1024",
+        "ai.rapids.cudf.pageable.staged.copy.min.bytes" -> minimum.toString)
+      val previous = properties.keys.map(key => key -> Option(System.getProperty(key))).toMap
+      properties.foreach { case (key, value) => System.setProperty(key, value) }
+      try {
+        PinnedMemoryPool.initialize(4096)
+        PageableMemoryPool.initialize(8192, 1)
+        StagedCopyService.initialize()
+        HostAlloc.initialize(4096)
+        assert(StagedCopyService.isDeviceToHostStagingEnabled == stagingEnabled)
+        assert(StagedCopyService.isHostToDeviceStagingEnabled == stagingEnabled)
+        val pattern = Array.tabulate[Byte](4096)(i => (i * 31 + 7).toByte)
+        withResource(HostMemoryBuffer.allocateRaw(pattern.length)) { input =>
+          input.setBytes(0, pattern, 0, pattern.length)
+          withResource(DeviceMemoryBuffer.allocate(pattern.length)) { device =>
+            device.copyFromHostBuffer(input)
+            withResource(HostAlloc.allocPageableForDeviceToHost(8192)) { pooled =>
+              assert(HostAlloc.isPageablePoolBuffer(pooled))
+              assert(HostAlloc.getUsageRatio() == 0.5)
+              withResource(HostAlloc.allocPageableForDeviceToHost(4096)) { raw =>
+                assert(!HostAlloc.isPageablePoolBuffer(raw))
+                assert(HostAlloc.getUsageRatio() == 0.75)
+                // Exhausted pageable/raw budgets must not borrow available pinned capacity.
+                assert(HostAlloc.tryAllocPageableForDeviceToHost(1).isEmpty)
+                val sparePinned = if (stagingEnabled) 3072 else 4096
+                withResource(PinnedMemoryPool.tryAllocate(sparePinned)) { pinned =>
+                  assert(pinned != null)
+                  assert(!HostAlloc.isNonPinnedBuffer(pinned))
+                  val calls = StagedCopyService.getHostToDeviceCalls
+                  val pinnedPattern = pattern.take(sparePinned)
+                  pinned.setBytes(0, pinnedPattern, 0, pinnedPattern.length)
+                  CopyPipeline.copyToDevice(device, 0, pinned, 0,
+                    pinnedPattern.length, Cuda.DEFAULT_STREAM)
+                  assert(StagedCopyService.getHostToDeviceCalls == calls)
+                  input.copyFromMemoryBuffer(0, device, 0, pinnedPattern.length,
+                    Cuda.DEFAULT_STREAM)
+                  val actual = new Array[Byte](pinnedPattern.length)
+                  input.getBytes(actual, 0, 0, actual.length)
+                  assert(actual.sameElements(pinnedPattern))
+                  val d2hCalls = StagedCopyService.getDeviceToHostCalls
+                  pinned.setMemory(0, pinnedPattern.length, 0.toByte)
+                  CopyPipeline.copyToHostAsync(pinned, 0, device, 0,
+                    pinnedPattern.length, Cuda.DEFAULT_STREAM)
+                  Cuda.DEFAULT_STREAM.sync()
+                  pinned.getBytes(actual, 0, 0, actual.length)
+                  assert(actual.sameElements(pinnedPattern))
+                  assert(StagedCopyService.getDeviceToHostCalls == d2hCalls)
+                }
+                for (destination <- Seq(pooled, raw)) {
+                  assert(HostAlloc.isNonPinnedBuffer(destination))
+                  val d2hCalls = StagedCopyService.getDeviceToHostCalls
+                  CopyPipeline.copyToHostAsync(destination, 0, device, 0,
+                    pattern.length, Cuda.DEFAULT_STREAM)
+                  Cuda.DEFAULT_STREAM.sync()
+                  assert(StagedCopyService.getDeviceToHostCalls == d2hCalls +
+                    (if (stagingEnabled && pattern.length >= minimum) 1 else 0))
+                  val actual = new Array[Byte](pattern.length)
+                  destination.getBytes(actual, 0, 0, actual.length)
+                  assert(actual.sameElements(pattern))
+                  // Offset copies on a non-default stream exercise ordering and completion
+                  // for sync/async, staged/direct, and pooled/raw H2D eligibility.
+                  withResource(new Cuda.Stream(true)) { stream =>
+                    val length = pattern.length - 32
+                    for (async <- Seq(false, true)) {
+                      destination.setBytes(0, pattern, 0, pattern.length)
+                      val calls = StagedCopyService.getHostToDeviceCalls
+                      if (async) {
+                        CopyPipeline.copyToDeviceAsync(device, 7, destination, 11, length, stream)
+                      } else {
+                        CopyPipeline.copyToDevice(device, 7, destination, 11, length, stream)
+                      }
+                      assert(StagedCopyService.getHostToDeviceCalls ==
+                        calls + (if (stagingEnabled && length >= minimum) 1 else 0))
+                      // Queue the D2H consumer behind the producer on the same stream.
+                      if (async) {
+                        CopyPipeline.copyToHostAsync(input, 13, device, 7, length, stream)
+                        stream.sync()
+                      } else {
+                        CopyPipeline.copyToHost(input, 13, device, 7, length, stream)
+                      }
+                      val copied = new Array[Byte](length)
+                      input.getBytes(copied, 0, 13, length)
+                      assert(copied.sameElements(pattern.slice(11, 11 + length)))
+                    }
+                  }
+                  // Restore the source before testing the next destination.
+                  input.setBytes(0, pattern, 0, pattern.length)
+                  device.copyFromHostBuffer(input)
+
+                }
+              }
+              assert(HostAlloc.getUsageRatio() == 0.5)
+            }
+          }
+        }
+        assert(HostAlloc.getUsageRatio() == 0.0)
+        HostAlloc.initialize(0)
+        withResource(HostAlloc.allocPageableForDeviceToHost(8192)) { pooled =>
+          assert(HostAlloc.isPageablePoolBuffer(pooled))
+          assert(HostAlloc.getUsageRatio() == 8192.0 / 12288)
+        }
+        assert(HostAlloc.tryAllocPageableForDeviceToHost(8193).isEmpty)
+        // Exercise explicit column materialization, including nested buffers and nulls.
+        HostAlloc.initialize(1024 * 1024)
+        val stringType = new HostColumnVector.BasicType(true, DType.STRING)
+        val listType = new HostColumnVector.ListType(true, stringType)
+        val values = java.util.Arrays.asList("first", null, "", "x" * 3000)
+        withResource(HostColumnVector.fromLists(listType, values, null,
+            java.util.Collections.emptyList[String]())) { input =>
+          withResource(input.copyToDevice()) { device =>
+            if (stagingEnabled) {
+              withResource(StagedHostCopy.copyToHostAsync(device,
+                  Cuda.DEFAULT_STREAM)) { actual =>
+                Cuda.DEFAULT_STREAM.sync()
+                assert(actual.getList(0) == values)
+                assert(actual.isNull(1))
+                assert(actual.getList(2).isEmpty)
+              }
+            } else {
+              intercept[IllegalStateException] {
+                withResource(StagedHostCopy.copyToHostAsync(device, Cuda.DEFAULT_STREAM)) { _ =>
+                  ()
+                }
+              }
+            }
+          }
+        }
+        assert(HostAlloc.getUsageRatio() == 0.0)
+        if (stagingEnabled) {
+          val structType = new HostColumnVector.StructType(true, stringType, listType)
+          withResource(HostColumnVector.fromStructs(structType,
+              new HostColumnVector.StructData("row", values),
+              null.asInstanceOf[HostColumnVector.StructData])) { input =>
+            withResource(input.copyToDevice()) { device =>
+              withResource(StagedHostCopy.copyToHostAsync(device,
+                  Cuda.DEFAULT_STREAM)) { actual =>
+                Cuda.DEFAULT_STREAM.sync()
+                assert(actual.getStruct(0).getField(0) == "row")
+                assert(actual.getStruct(0).getField(1) == values)
+                assert(actual.isNull(1))
+              }
+            }
+          }
+          for (strings <- Seq(Array.empty[String], Array[String](null, null),
+              Array("", "text", null))) {
+            withResource(HostColumnVector.fromStrings(strings: _*)) { input =>
+              withResource(input.copyToDevice()) { device =>
+                withResource(StagedHostCopy.copyToHostAsync(device,
+                  Cuda.DEFAULT_STREAM)) { actual =>
+                Cuda.DEFAULT_STREAM.sync()
+                  assert(actual.getRowCount == strings.length)
+                  strings.indices.foreach { i =>
+                    if (strings(i) == null) assert(actual.isNull(i))
+                    else assert(actual.getJavaString(i) == strings(i))
+                  }
+                }
+              }
+            }
+          }
+          assert(HostAlloc.getUsageRatio() == 0.0)
+          if (minimum == Long.MaxValue) {
+            // List offsets enqueue before its large child data allocation fails. Cleanup must
+            // drain the offsets copy before freeing it, then leave the allocator reusable.
+            val largeValue = "x" * 20000
+            val device = withResource(HostColumnVector.fromLists(listType,
+                java.util.Collections.singletonList(largeValue))) { input =>
+              input.copyToDevice()
+            }
+            withResource(device) { column =>
+              HostAlloc.initialize(4096)
+              val failure = intercept[IllegalArgumentException] {
+                StagedHostCopy.copyToHostAsync(column, Cuda.DEFAULT_STREAM)
+              }
+              assert(failure.getMessage.contains("exceeds both pageable pool and raw limits"))
+              assert(HostAlloc.getUsageRatio() == 0.0)
+              HostAlloc.initialize(1024 * 1024)
+              withResource(StagedHostCopy.copyToHostAsync(column,
+                  Cuda.DEFAULT_STREAM)) { actual =>
+                Cuda.DEFAULT_STREAM.sync()
+                assert(actual.getList(0).get(0) == largeValue)
+              }
+            }
+            assert(HostAlloc.getUsageRatio() == 0.0)
+          }
+        }
+
+      } finally {
+        StagedCopyService.shutdown()
+        PageableMemoryPool.shutdown()
+        previous.foreach {
+          case (key, Some(value)) => System.setProperty(key, value)
+          case (key, None) => System.clearProperty(key)
+        }
+      }
+    }
   }
 
   test("simple pinned tryAlloc") {

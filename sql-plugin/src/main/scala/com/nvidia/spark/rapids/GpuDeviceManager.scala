@@ -214,6 +214,9 @@ object GpuDeviceManager extends Logging {
     // assume error during shutdown until we complete it
     singletonMemoryInitialized = Errored
 
+    // Drain borrowed copy buffers before spill, shuffle, and RMM cleanup can release them.
+    StagedCopyService.shutdown()
+
     chunkedPackMemoryResource.foreach(_.close)
     chunkedPackMemoryResource = None
     poolSizeLimit = 0L
@@ -528,6 +531,7 @@ object GpuDeviceManager extends Logging {
         s"(${pageableSize / 1024 / 1024.0} MiB, ${conf.pageablePoolPretouchThreads} threads)")
       PageableMemoryPool.initialize(pageableSize, conf.pageablePoolPretouchThreads)
     }
+    StagedCopyService.initialize()
     // Host memory limits must be set after the pinned memory pool is initialized
     HostAlloc.initialize(nonPinnedLimit)
     // Fill the MULTITHREAD_READ_MEMORY_LIMIT_SIZE with 90% of the total off-heap memory
