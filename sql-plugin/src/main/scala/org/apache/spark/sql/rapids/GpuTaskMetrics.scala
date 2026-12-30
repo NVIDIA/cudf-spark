@@ -59,6 +59,12 @@ class GpuTaskMetrics extends Serializable with Logging {
   private val spillToDiskBytes = new SizeInBytesAccumulator
   private val outputBatchBytes = new SizeInBytesAccumulator
 
+  // An executor's host copy of a broadcast: the part of spillToDiskBytes that its spills wrote,
+  // and the time GPU builds took to read it back. Unlike readSpillFromDiskTimeNs, the time
+  // includes waiting for another read of the same spill file.
+  private val broadcastSpillToDiskBytes = new SizeInBytesAccumulator
+  private val broadcastBuildReadTimeNs = new NanoSecondAccumulator
+
   private val maxDeviceMemoryBytes = new HighWatermarkAccumulator
   private val maxHostMemoryBytes = new HighWatermarkAccumulator
   private val maxPageableMemoryBytes = new HighWatermarkAccumulator
@@ -135,6 +141,8 @@ class GpuTaskMetrics extends Serializable with Logging {
     "gpuReadSpillFromDiskTime" -> readSpillFromDiskTimeNs,
     "gpuSpillToHostBytes" -> spillToHostBytes,
     "gpuSpillToDiskBytes" -> spillToDiskBytes,
+    "gpuBroadcastSpillToDiskBytes" -> broadcastSpillToDiskBytes,
+    "gpuBroadcastBuildReadTime" -> broadcastBuildReadTimeNs,
     "gpuOutputBatchBytes" -> outputBatchBytes,
     "gpuMaxDeviceMemoryBytes" -> maxDeviceMemoryBytes,
     "gpuMaxHostMemoryBytes" -> maxHostMemoryBytes,
@@ -243,6 +251,18 @@ class GpuTaskMetrics extends Serializable with Logging {
   def recordSpillToDisk(sizeInBytes: Long): Unit = {
     spillToDiskBytes.add(sizeInBytes)
   }
+
+  def recordBroadcastSpillToDisk(sizeInBytes: Long): Unit = {
+    broadcastSpillToDiskBytes.add(sizeInBytes)
+  }
+
+  def broadcastBuildReadTime[A](f: => A): A = {
+    timeIt(broadcastBuildReadTimeNs, "broadcastBuildReadTime", NvtxColor.ORANGE, f)
+  }
+
+  def getBroadcastSpillToDiskBytes: Long = broadcastSpillToDiskBytes.value.value
+
+  def getBroadcastBuildReadTime: Long = broadcastBuildReadTimeNs.value.value
 
   def updateRetry(taskAttemptId: Long): Unit = {
     val rc = RmmSpark.getAndResetNumRetryThrow(taskAttemptId)

@@ -38,6 +38,29 @@ def test_hllpp_reduction(data_gen):
         "tab",
         "select APPROX_COUNT_DISTINCT(a) from tab")
 
+# Spark folds a literal struct() into a constant, so build the empty struct from a column.
+# Rows where c1 is odd or null get a null struct, so groups of those rows count 0.
+_small_int_gen = IntegerGen(min_val=0, max_val=9, special_cases=[])
+_computed_empty_struct_counts = (
+    "approx_count_distinct(if(c1 % 2 = 0, struct(), null)), "
+    "approx_count_distinct(array(if(c1 % 2 = 0, struct(), null)))")
+
+@pytest.mark.skipif(is_databricks_runtime(), reason="HyperLogLogPlusPlus does not support Databricks currently(https://github.com/NVIDIA/spark-rapids/issues/12388)")
+@ignore_order(local=True)
+def test_hllpp_groupby_computed_empty_struct():
+    assert_gpu_and_cpu_are_equal_sql(
+        lambda spark: gen_df(spark, [("c1", _small_int_gen)]),
+        "tab",
+        f"select c1, {_computed_empty_struct_counts} from tab group by c1")
+
+@pytest.mark.skipif(is_databricks_runtime(), reason="HyperLogLogPlusPlus does not support Databricks currently(https://github.com/NVIDIA/spark-rapids/issues/12388)")
+@pytest.mark.parametrize('cond', ['c1 % 2 = 0', 'c1 > 9'], ids=['some_null', 'all_null'])
+def test_hllpp_reduction_computed_empty_struct(cond):
+    assert_gpu_and_cpu_are_equal_sql(
+        lambda spark: gen_df(spark, [("c1", _small_int_gen)]),
+        "tab",
+        f"select approx_count_distinct(if({cond}, struct(), null)) from tab")
+
 # precision = Math.ceil(2.0d * Math.log(1.106d / relativeSD) / Math.log(2.0d)).toInt
 _relativeSD = [
     0.3,   #  precision 4

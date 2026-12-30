@@ -24,7 +24,7 @@ import com.nvidia.spark.rapids.jni.RmmSpark
 
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.rapids.GpuShuffleEnv
+import org.apache.spark.sql.rapids.{GpuBroadcastReleaser, GpuShuffleEnv}
 
 /**
  * Executor-side endpoint for shuffle cleanup coordination.
@@ -218,6 +218,8 @@ class ShuffleCleanupEndpoint(
 
     if (ucxReclaimer.isDefined) {
       awaitPollThreadThroughInterrupts()
+      // a broadcast release that found the endpoint open closes its value even past that wait
+      GpuBroadcastReleaser.awaitReleases()
     } else {
       // MULTITHREADED's endpoint closes after device shutdown, so its wait guards no free, and
       // an interrupt may end it
@@ -234,10 +236,11 @@ class ShuffleCleanupEndpoint(
   }
 
   /**
-   * Waits up to `CLOSE_WAIT_SECONDS` for the poll thread to end, and then stops it. A UCX reclaim
-   * frees no further buffer once `closed` is set, so this waits for one free or one ask at most.
-   * An interrupt does not end the wait, since the UCX endpoint closes right before device
-   * shutdown, which must not overlap a free. The interrupt status is restored after.
+   * Waits up to `CLOSE_WAIT_SECONDS` for the poll thread to end, and then stops it. A UCX shuffle
+   * reclaim frees no further buffer once `closed` is set, so this waits for one free or one ask
+   * at most, and `close()` then waits for a broadcast release past this bound. An interrupt does
+   * not end the wait, since the UCX endpoint closes right before device shutdown, which must not
+   * overlap a free. The interrupt status is restored after.
    */
   private def awaitPollThreadThroughInterrupts(): Unit = {
     val deadline =

@@ -34,13 +34,37 @@ import com.nvidia.spark.rapids.Arm.withResource
  * This is not a validator for the complete Variant encoding or an implementation of Spark casts.
  */
 private[rapids] object GpuVariantExtraction {
-  /** Extraction and the exact-type cast, which every target needs. */
+  /** Extraction and the cast without a status, which are checked for every target. */
   def hasRequiredApis(loadClass: String => Class[_]): Boolean =
     hasApis(loadClass, statusCastRequired = false)
 
   /** The APIs above plus the status-aware cast, which only decimal targets decode through. */
   def hasDecimalApis(loadClass: String => Class[_]): Boolean =
     hasApis(loadClass, statusCastRequired = true)
+
+  /**
+   * The decimal APIs plus the logical type of each value, which TIMESTAMP targets read to tell
+   * TIMESTAMP from TIMESTAMP_NTZ values, to find the types that Spark reads as null, and to count
+   * the timestamps and strings before decoding them. No method signature shows that the plain
+   * cast decodes microsecond timestamps; cuDF Java gained that just before the status-aware cast,
+   * so the status-aware cast stands for it.
+   */
+  def hasTimestampApis(loadClass: String => Class[_]): Boolean =
+    hasDecimalApis(loadClass) && {
+      try {
+        val utils = loadClass("ai.rapids.cudf.VariantUtils")
+        val logicalType = loadClass("ai.rapids.cudf.VariantLogicalType")
+        val typeId = utils.getMethod("getVariantTypeId", classOf[ColumnView])
+        typeId.getReturnType == classOf[ColumnVector] &&
+          Modifier.isStatic(typeId.getModifiers) &&
+          logicalType.getMethod("getNativeId").getReturnType == java.lang.Integer.TYPE &&
+          Seq("OBJECT", "ARRAY", "BOOLEAN", "STRING", "TIMESTAMP", "UUID")
+            .forall(logicalType.getField(_).getType == logicalType)
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: NoSuchFieldException |
+            _: LinkageError => false
+      }
+    }
 
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {

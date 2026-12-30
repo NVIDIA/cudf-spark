@@ -30,13 +30,6 @@ import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-case class CudfHistogram(override val dataType: DataType) extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (input: cudf.ColumnVector) => input.reduce(ReductionAggregation.histogram(), DType.LIST)
-  override lazy val groupByAggregate: GroupByAggregation = GroupByAggregation.histogram()
-  override val name: String = "CudfHistogram"
-}
-
 case class CudfMergeHistogram(override val dataType: DataType)
   extends CudfAggregate {
   override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =

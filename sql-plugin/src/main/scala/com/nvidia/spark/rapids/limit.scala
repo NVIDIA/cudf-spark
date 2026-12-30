@@ -26,7 +26,7 @@ import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 
 import org.apache.spark.TaskContext
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, NamedExpression, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, Distribution, Partitioning, SinglePartition}
@@ -153,16 +153,24 @@ trait GpuBaseLimitExec extends LimitExec with GpuExec with ShimUnaryExecNode {
     sliceRDD(child.executeColumnar(), limit, 0)
   }
 
-  protected def sliceRDD(rdd: RDD[ColumnarBatch], limit: Int, offset: Int): RDD[ColumnarBatch] = {
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    rdd.mapPartitions { iter =>
-      new GpuBaseLimitIterator(iter, limit, offset, output.map(_.dataType).toArray,
-        opTime, numOutputBatches, numOutputRows)
-    }
-  }
+  protected def sliceRDD(rdd: RDD[ColumnarBatch], limit: Int, offset: Int): RDD[ColumnarBatch] =
+    GpuBaseLimitExec.slice(this, rdd, limit, offset)
+}
 
+object GpuBaseLimitExec {
+  private[rapids] def slice(
+      plan: GpuBaseLimitExec,
+      rdd: RDD[ColumnarBatch],
+      limit: Int,
+      offset: Int): RDD[ColumnarBatch] = {
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val dataTypes = plan.output.map(_.dataType).toArray
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, _, iter: Iterator[ColumnarBatch]) =>
+      new GpuBaseLimitIterator(iter, limit, offset, dataTypes,
+        opTime, numOutputBatches, numOutputRows))
+  }
 }
 
 /**
@@ -232,6 +240,42 @@ class GpuCollectLimitMeta(
 }
 
 object GpuTopN {
+  private[rapids] def execute(plan: GpuTopN): RDD[ColumnarBatch] = {
+    val childOutput = plan.child.output
+    val sorter = new GpuSorter(plan.gpuSortOrder, childOutput, plan.allMetrics)
+    val boundProjectOpt = if (plan.projectList != childOutput) {
+      Some(GpuBindReferences.bindGpuReferences(plan.projectList, childOutput, plan.allMetrics))
+    } else {
+      None
+    }
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val inputBatches = plan.gpuLongMetric(NUM_INPUT_BATCHES)
+    val inputRows = plan.gpuLongMetric(NUM_INPUT_ROWS)
+    val outputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val outputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val sortTime = plan.gpuLongMetric(SORT_TIME)
+    val concatTime = plan.gpuLongMetric(CONCAT_TIME)
+    val limit = plan.limit
+    val offset = plan.offset
+    val rdd = plan.child.executeColumnar()
+    GpuRddUtils.mapPartitionsNoClean(rdd, (_, partIndex, iter: Iterator[ColumnarBatch]) => {
+      // A downstream union can run this projection in a different task partition.
+      boundProjectOpt.foreach(GpuNondeterministic.initializeAll(_, partIndex))
+      val topN = GpuTopN(limit, sorter, iter, opTime, sortTime, concatTime,
+        inputBatches, inputRows, outputBatches, outputRows, offset)
+      topN.map { scb =>
+        opTime.ns {
+          boundProjectOpt match {
+            case Some(boundProjectExprs) =>
+              GpuProjectExec.projectAndCloseWithRetrySingleBatch(scb, boundProjectExprs)
+            case None =>
+              RmmRapidsRetryIterator.withRetryNoSplit(scb)(_.getColumnarBatch())
+          }
+        }
+      }
+    })
+  }
+
   private[this] def concatAndClose(a: ColumnarBatch,
       b: ColumnarBatch,
       concatTime: GpuMetric): ColumnarBatch = {
@@ -416,39 +460,7 @@ case class GpuTopN(
       DESCRIPTION_CPU_BRIDGE_WAIT_TIME)
   )
 
-  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
-    val sorter = new GpuSorter(gpuSortOrder, child.output, allMetrics)
-    val boundProjectExprs = GpuBindReferences.bindGpuReferences(projectList, child.output,
-      allMetrics)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val inputBatches = gpuLongMetric(NUM_INPUT_BATCHES)
-    val inputRows = gpuLongMetric(NUM_INPUT_ROWS)
-    val outputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val outputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val sortTime = gpuLongMetric(SORT_TIME)
-    val concatTime = gpuLongMetric(CONCAT_TIME)
-    val localLimit = limit
-    val localProjectList = projectList
-    val childOutput = child.output
-
-    child.executeColumnar().mapPartitions { iter =>
-      val topN = GpuTopN(localLimit, sorter, iter, opTime, sortTime, concatTime,
-        inputBatches, inputRows, outputBatches, outputRows, offset)
-      if (localProjectList != childOutput) {
-        topN.map { scb =>
-          opTime.ns {
-            GpuProjectExec.projectAndCloseWithRetrySingleBatch(scb, boundProjectExprs)
-          }
-        }
-      } else {
-        topN.map { scb =>
-          opTime.ns {
-            RmmRapidsRetryIterator.withRetryNoSplit(scb)(_.getColumnarBatch())
-          }
-        }
-      }
-    }
-  }
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = GpuTopN.execute(this)
 
   protected override def doExecute(): RDD[InternalRow] =
     throw new IllegalStateException(s"Row-based execution should not occur for $this")

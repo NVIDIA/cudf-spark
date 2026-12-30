@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION.
+ * Copyright (c) 2025-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -56,23 +56,6 @@ case class CudfHLLPP(override val dataType: DataType,
     GroupByAggregation.hostUDF(hll)
   }
   override val name: String = "CudfHyperLogLogPlusPlus"
-}
-
-case class CudfMergeHLLPP(override val dataType: DataType,
-    precision: Int)
-  extends CudfAggregate {
-  override lazy val reductionAggregate: cudf.ColumnVector => cudf.Scalar =
-    (input: cudf.ColumnVector) => {
-      val hll = new HyperLogLogPlusPlusHostUDF(AggregationType.ReductionMerge, precision)
-      input.reduce(ReductionAggregation.hostUDF(hll), DType.STRUCT)
-    }
-
-  override lazy val groupByAggregate: GroupByAggregation = {
-    val hll = new HyperLogLogPlusPlusHostUDF(AggregationType.GroupByMerge, precision)
-    GroupByAggregation.hostUDF(hll)
-  }
-
-  override val name: String = "CudfMergeHyperLogLogPlusPlus"
 }
 
 /**

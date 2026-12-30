@@ -16,7 +16,7 @@
 
 package com.nvidia.spark.rapids.iceberg.parquet
 
-import java.util.{List => JList, Map => JMap, Objects, Optional}
+import java.util.{Arrays, List => JList, Map => JMap, Objects, Optional}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.Stack
@@ -29,11 +29,12 @@ import com.nvidia.spark.rapids.GpuColumnVector
 import com.nvidia.spark.rapids.GpuMetric.GPU_OUTPUT_BATCH_BYTES
 import com.nvidia.spark.rapids.GpuScalar
 import com.nvidia.spark.rapids.NoopMetric
-import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
+import com.nvidia.spark.rapids.RapidsPluginImplicits.{AutoCloseableColumn, AutoCloseableProducingSeq}
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.withRetryNoSplit
 import com.nvidia.spark.rapids.SpillableColumnarBatch
 import com.nvidia.spark.rapids.SpillPriorities.ACTIVE_ON_DECK_PRIORITY
 import com.nvidia.spark.rapids.iceberg.ShimUtils
+import com.nvidia.spark.rapids.jni.RangeSequence
 import com.nvidia.spark.rapids.parquet.ParquetFileInfoWithBlockMeta
 import org.apache.iceberg.{MetadataColumns, Schema}
 import org.apache.iceberg.parquet.ParquetSchemaUtil
@@ -203,16 +204,20 @@ private[iceberg] case object InheritRowId extends ColumnAction {
     firstRowId match {
       case None => GpuColumnVector.columnVectorFromNull(ctx.numRows, LongType)
       case Some(base) =>
-        withResource(ctx.processor.getRowPositions(ctx.numRows)) { positions =>
-          ctx.processor.checkRowIdRange(base)
-          withResource(GpuScalar.from(base, LongType)) { scalar =>
-            withResource(positions.binaryOp(BinaryOp.ADD, scalar, DType.INT64)) { inherited =>
-              ctx.column match {
-                case Some(col) => col.replaceNulls(inherited)
-                case None => inherited.incRefCount()
-              }
+        ctx.column match {
+          case Some(col) if col.getNullCount == 0 =>
+            // Unlike InheritLastUpdatedSequenceNumber, still advance file-global row offsets for
+            // later batches with nulls and preserve overflow and shared-`_pos` semantics.
+            ctx.processor.advanceRowIdPositions(ctx.numRows, base)
+            col.incRefCount()
+          case Some(col) if col.getNullCount == col.getRowCount =>
+            ctx.processor.getInheritedRowIds(ctx.numRows, base)
+          case Some(col) =>
+            withResource(ctx.processor.getInheritedRowIds(ctx.numRows, base)) { inherited =>
+              col.replaceNulls(inherited)
             }
-          }
+          case None =>
+            ctx.processor.getInheritedRowIds(ctx.numRows, base)
         }
     }
   }
@@ -690,12 +695,36 @@ class GpuParquetReaderPostProcessor(
   private var currentRowPositions: CudfColumnVector = _
   private var currentMaxRowPosition = -1L
 
-  private[iceberg] def getRowPositions(numRows: Int): CudfColumnVector = {
-    if (currentRowPositions == null) {
-      val rowPositions = new Array[Long](numRows)
+  private[iceberg] case class RowPositionPlan(
+      starts: Array[Long],
+      sizes: Array[Int],
+      nextBlockIndex: Int,
+      nextProcessedRowCount: Long,
+      nextProcessedBlockRowCounts: Long) {
+    def maxPosition: Long = if (starts.isEmpty) {
+      -1L
+    } else {
+      val last = starts.length - 1
+      starts(last) + sizes(last) - 1L
+    }
+  }
 
-      // Advance state in locals and commit only after fromLongs succeeds. process() restores
-      // the matching snapshot when withRetryNoSplit retries a later allocation.
+  private[iceberg] def planRowPositions(numRows: Int): RowPositionPlan = {
+    if (numRows == 0) {
+      RowPositionPlan(
+        Array.empty[Long],
+        Array.empty[Int],
+        curBlockIndex,
+        processedRowCount,
+        processedBlockRowCounts)
+    } else {
+      // Predicate filtering can remove row groups, so ranges use file-global positions.
+      var starts = new Array[Long](4)
+      var sizes = new Array[Int](4)
+      var rangeCount = 0
+
+      // Advance state in locals and commit only after position materialization succeeds.
+      // process() restores the matching snapshot when withRetryNoSplit retries a later allocation.
       var localBlockIndex = curBlockIndex
       var localProcessedRowCount = processedRowCount
       var localProcessedBlockRowCounts = processedBlockRowCounts
@@ -705,29 +734,84 @@ class GpuParquetReaderPostProcessor(
       var curBlockRowEnd = curBlockRowStart + curBlockRowCount
       var curRowPos = curBlockRowStart + localProcessedRowCount - localProcessedBlockRowCounts
 
-      var i = 0
-      while (i < numRows) {
-        if (curRowPos >= curBlockRowEnd) {
+      var remainingRows = numRows
+      while (remainingRows > 0) {
+        while (curRowPos >= curBlockRowEnd) {
           localBlockIndex += 1
           localProcessedBlockRowCounts += curBlockRowCount
-          curRowPos = parquetInfo.blocksFirstRowIndices(localBlockIndex)
 
           curBlockRowCount = parquetInfo.blocks(localBlockIndex).getRowCount
           curBlockRowStart = parquetInfo.blocksFirstRowIndices(localBlockIndex)
           curBlockRowEnd = curBlockRowStart + curBlockRowCount
+          curRowPos = curBlockRowStart
         }
 
-        rowPositions(i) = curRowPos
-        curRowPos += 1
-        localProcessedRowCount += 1
-        i += 1
+        val rangeLength = Math.min(remainingRows.toLong, curBlockRowEnd - curRowPos).toInt
+        if (rangeCount > 0 &&
+            starts(rangeCount - 1) + sizes(rangeCount - 1) == curRowPos) {
+          sizes(rangeCount - 1) += rangeLength
+        } else {
+          if (rangeCount == starts.length) {
+            val newCapacity = starts.length * 2
+            starts = Arrays.copyOf(starts, newCapacity)
+            sizes = Arrays.copyOf(sizes, newCapacity)
+          }
+          starts(rangeCount) = curRowPos
+          sizes(rangeCount) = rangeLength
+          rangeCount += 1
+        }
+        curRowPos += rangeLength
+        localProcessedRowCount += rangeLength
+        remainingRows -= rangeLength
       }
 
-      currentRowPositions = CudfColumnVector.fromLongs(rowPositions: _*)
-      currentMaxRowPosition = if (numRows == 0) -1L else rowPositions(numRows - 1)
-      curBlockIndex = localBlockIndex
-      processedRowCount = localProcessedRowCount
-      processedBlockRowCounts = localProcessedBlockRowCounts
+      val finalStarts = if (rangeCount == starts.length) {
+        starts
+      } else {
+        Arrays.copyOf(starts, rangeCount)
+      }
+      val finalSizes = if (rangeCount == sizes.length) {
+        sizes
+      } else {
+        Arrays.copyOf(sizes, rangeCount)
+      }
+      RowPositionPlan(
+        finalStarts,
+        finalSizes,
+        localBlockIndex,
+        localProcessedRowCount,
+        localProcessedBlockRowCounts)
+    }
+  }
+
+  private def materializePositionPlan(
+      plan: RowPositionPlan,
+      offset: Long): CudfColumnVector = {
+    if (offset == 0L || plan.starts.isEmpty) {
+      RangeSequence.generate(plan.starts, plan.sizes)
+    } else {
+      val starts = new Array[Long](plan.starts.length)
+      var i = 0
+      while (i < plan.starts.length) {
+        starts(i) = Math.addExact(offset, plan.starts(i))
+        i += 1
+      }
+      RangeSequence.generate(starts, plan.sizes)
+    }
+  }
+
+  private def commitPositionPlan(plan: RowPositionPlan): Unit = {
+    curBlockIndex = plan.nextBlockIndex
+    processedRowCount = plan.nextProcessedRowCount
+    processedBlockRowCounts = plan.nextProcessedBlockRowCounts
+  }
+
+  private[iceberg] def getRowPositions(numRows: Int): CudfColumnVector = {
+    if (currentRowPositions == null) {
+      val plan = planRowPositions(numRows)
+      currentRowPositions = materializePositionPlan(plan, offset = 0L)
+      currentMaxRowPosition = plan.maxPosition
+      commitPositionPlan(plan)
     } else {
       require(currentRowPositions.getRowCount == numRows,
         s"Cached row-position count ${currentRowPositions.getRowCount} did not match $numRows")
@@ -735,24 +819,80 @@ class GpuParquetReaderPostProcessor(
     currentRowPositions.incRefCount()
   }
 
-  private[iceberg] def checkRowIdRange(firstRowId: Long): Unit = {
-    if (currentMaxRowPosition < 0 && currentRowPositions != null &&
-        currentRowPositions.getRowCount > 0) {
-      // Native row indices are emitted in file order, so the last retained row has the maximum
-      // position even when deletion vectors introduce gaps.
-      currentMaxRowPosition = withResource(
-        currentRowPositions.getScalarElement(currentRowPositions.getRowCount.toInt - 1)) {
-        _.getLong
-      }
-    }
-    if (currentMaxRowPosition >= 0) {
+  private def checkRowIdRange(firstRowId: Long, maxRowPosition: Long): Unit = {
+    if (maxRowPosition >= 0) {
       try {
-        Math.addExact(firstRowId, currentMaxRowPosition)
+        Math.addExact(firstRowId, maxRowPosition)
       } catch {
         case _: ArithmeticException => throw new ArithmeticException(
-          s"Iceberg row ID overflow: first_row_id=$firstRowId, _pos=$currentMaxRowPosition")
+          s"Iceberg row ID overflow: first_row_id=$firstRowId, _pos=$maxRowPosition")
       }
     }
+  }
+
+  private def checkRowIdRange(firstRowId: Long): Unit = {
+    if (firstRowId != 0L) {
+      if (currentMaxRowPosition < 0 && currentRowPositions != null &&
+          currentRowPositions.getRowCount > 0) {
+        // Native row indices are emitted in file order, so the last retained row has the maximum
+        // position even when deletion vectors introduce gaps.
+        currentMaxRowPosition = withResource(
+          currentRowPositions.getScalarElement(currentRowPositions.getRowCount.toInt - 1)) {
+          _.getLong
+        }
+      }
+      checkRowIdRange(firstRowId, currentMaxRowPosition)
+    }
+  }
+
+  private lazy val projectsRowPosition: Boolean =
+    expectedSchema.idToName().containsKey(MetadataColumns.ROW_POSITION.fieldId())
+
+  private def resolveRowIdPositions[T](
+      numRows: Int,
+      firstRowId: Long)(
+      onShared: CudfColumnVector => T,
+      onDirect: RowPositionPlan => T): T = {
+    // If `_pos` is also projected, cache and share its vector. A native deletion-vector row
+    // index must also be reused because deleted rows make generated positions incorrect.
+    if (projectsRowPosition || currentRowPositions != null) {
+      withResource(getRowPositions(numRows)) { positions =>
+        checkRowIdRange(firstRowId)
+        onShared(positions)
+      }
+    } else {
+      // The common `_row_id`-only path generates inherited IDs directly, avoiding an
+      // intermediate GPU `_pos` column and a separate GPU addition.
+      val plan = planRowPositions(numRows)
+      checkRowIdRange(firstRowId, plan.maxPosition)
+      val result = onDirect(plan)
+      commitPositionPlan(plan)
+      result
+    }
+  }
+
+  private[iceberg] def advanceRowIdPositions(
+      numRows: Int,
+      firstRowId: Long): Unit = {
+    resolveRowIdPositions(numRows, firstRowId)(
+      onShared = _ => (),
+      onDirect = _ => ())
+  }
+
+  private[iceberg] def getInheritedRowIds(
+      numRows: Int,
+      firstRowId: Long): CudfColumnVector = {
+    resolveRowIdPositions(numRows, firstRowId)(
+      onShared = positions => {
+        if (firstRowId == 0L) {
+          positions.incRefCount()
+        } else {
+          withResource(GpuScalar.from(firstRowId, LongType)) { scalar =>
+            positions.binaryOp(BinaryOp.ADD, scalar, DType.INT64)
+          }
+        }
+      },
+      onDirect = plan => materializePositionPlan(plan, offset = firstRowId))
   }
 
   // Convert shaded parquet schema to Iceberg schema for comparison
@@ -854,81 +994,96 @@ class GpuParquetReaderPostProcessor(
   def process(originalBatch: ColumnarBatch): ColumnarBatch = {
     require(originalBatch != null, "Columnar batch can't be null")
 
+    val passThrough = closeOnExcept(originalBatch) { _ =>
+      canPassThroughBatch
+    }
     // Fast path: if schemas match exactly, pass through without processing
-    if (canPassThroughBatch) {
+    if (passThrough) {
       currentNumRows = originalBatch.numRows()
-      return originalBatch
-    }
+      originalBatch
+    } else {
+      val (decodedBytes, spillableBatch) = closeOnExcept(originalBatch) { _ =>
+        // The DV path injects unprojected columns that get dropped below; charging them goes
+        // negative.
+        val bytes = rootAction match {
+          case ProcessStruct(_, indices) =>
+            indices.flatten.distinct.map { i =>
+              originalBatch.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
+            }.sum
+          case _ => GpuColumnVector.getTotalDeviceMemoryUsed(originalBatch)
+        }
+        (bytes, SpillableColumnarBatch(originalBatch, ACTIVE_ON_DECK_PRIORITY))
+      }
 
-    // The DV path injects unprojected columns that get dropped below; charging them goes negative.
-    val decodedBytes = rootAction match {
-      case ProcessStruct(_, indices) =>
-        indices.flatten.distinct.map { i =>
-          originalBatch.column(i).asInstanceOf[GpuColumnVector].getBase.getDeviceMemorySize
-        }.sum
-      case _ => GpuColumnVector.getTotalDeviceMemoryUsed(originalBatch)
-    }
+      val outputBatch = postProcessTimeMetric.ns {
+        // Snapshot the _pos counters before withRetryNoSplit. Position generation commits its
+        // advance to the processor after materialization succeeds, but a later field action in
+        // the same safeMap iteration (UpCast, FillNull, GpuColumnVector.from, ...) can still
+        // OOM and cause withRetryNoSplit to rerun this whole block. Without a restore, the
+        // retry would see already-advanced counters and produce wrong _pos values.
+        val snapBlockIndex = curBlockIndex
+        val snapProcessedRowCount = processedRowCount
+        val snapProcessedBlockRowCounts = processedBlockRowCounts
+        withRetryNoSplit(spillableBatch) { scb =>
+          curBlockIndex = snapBlockIndex
+          processedRowCount = snapProcessedRowCount
+          processedBlockRowCounts = snapProcessedBlockRowCounts
+          require(currentRowPositions == null, "Row-position cache leaked across retry attempts")
+          // getColumnarBatch() returns a batch with refcounts incremented.
+          // We MUST close it to balance the refcounts, even if an exception occurs.
+          withResource(scb.getColumnarBatch()) { batch =>
+            var primaryError: Throwable = null
+            try {
+              currentNumRows = batch.numRows()
+              cacheNativeRowPositions(batch)
 
-    val outputBatch = postProcessTimeMetric.ns {
-      // Snapshot the _pos counters before withRetryNoSplit. FetchRowPosition.execute commits
-      // its advance to the processor after fromLongs() succeeds, but a later field action in
-      // the same safeMap iteration (UpCast, FillNull, GpuColumnVector.from, ...) can still
-      // OOM and cause withRetryNoSplit to rerun this whole block. Without a restore, the
-      // retry would see already-advanced counters and produce wrong _pos values.
-      val snapBlockIndex = curBlockIndex
-      val snapProcessedRowCount = processedRowCount
-      val snapProcessedBlockRowCounts = processedBlockRowCounts
-      withRetryNoSplit(SpillableColumnarBatch(originalBatch, ACTIVE_ON_DECK_PRIORITY)) { scb =>
-        curBlockIndex = snapBlockIndex
-        processedRowCount = snapProcessedRowCount
-        processedBlockRowCounts = snapProcessedBlockRowCounts
-        require(currentRowPositions == null, "Row-position cache leaked across retry attempts")
-        // getColumnarBatch() returns a batch with refcounts incremented.
-        // We MUST close it to balance the refcounts, even if an exception occurs.
-        withResource(scb.getColumnarBatch()) { batch =>
-          try {
-            currentNumRows = batch.numRows()
-            cacheNativeRowPositions(batch)
+              // Execute actions on batch (rootAction must be ProcessStruct here since
+              // PassThrough is handled by canPassThroughBatch early return)
+              val (fieldActions, inputIndices) = rootAction match {
+                case ProcessStruct(actions, indices) => (actions, indices)
+                case _ => throw new IllegalStateException(
+                  "Root action must be ProcessStruct, but got: " +
+                    rootAction.getClass.getSimpleName)
+              }
 
-            // Execute actions on batch (rootAction must be ProcessStruct here since
-            // PassThrough is handled by canPassThroughBatch early return)
-            val (fieldActions, inputIndices) = rootAction match {
-              case ProcessStruct(actions, indices) => (actions, indices)
-              case _ => throw new IllegalStateException(
-                s"Root action must be ProcessStruct, but got: ${rootAction.getClass.getSimpleName}")
-            }
-
-            // Root-level columns are not wrapped in a single struct column, so we cannot execute
-            // ProcessStruct directly here. Instead we run each field action against the matching
-            // batch column (or None for generated fields) and assemble the output batch ourselves.
-            val columns: Seq[ColumnVector] =
-              fieldActions.zip(inputIndices).zipWithIndex.safeMap {
-              case ((action, inputIndex), idx) =>
-                val col = inputIndex.map(i =>
-                  batch.column(i).asInstanceOf[GpuColumnVector].getBase)
-                val ctx = new ColumnActionContext(this, col, currentNumRows)
-                val result = action.execute(ctx)
-                closeOnExcept(result) { _ =>
-                  GpuColumnVector.from(result, expectedSparkTypes(idx)).asInstanceOf[ColumnVector]
-                }
-            }
-            new ColumnarBatch(columns.toArray[ColumnVector], currentNumRows)
-          } finally {
-            if (currentRowPositions != null) {
-              currentRowPositions.close()
+              // Root-level columns are not wrapped in a single struct column, so we cannot
+              // execute ProcessStruct directly here. Instead we run each field action against
+              // the matching batch column (or None for generated fields) and assemble the output
+              // batch ourselves.
+              val columns: Seq[ColumnVector] =
+                fieldActions.zip(inputIndices).zipWithIndex.safeMap {
+                case ((action, inputIndex), idx) =>
+                  val col = inputIndex.map(i =>
+                    batch.column(i).asInstanceOf[GpuColumnVector].getBase)
+                  val ctx = new ColumnActionContext(this, col, currentNumRows)
+                  val result = action.execute(ctx)
+                  closeOnExcept(result) { _ =>
+                    GpuColumnVector.from(result, expectedSparkTypes(idx)).asInstanceOf[ColumnVector]
+                  }
+              }
+              new ColumnarBatch(columns.toArray[ColumnVector], currentNumRows)
+            } catch {
+              case t: Throwable =>
+                primaryError = t
+                throw t
+            } finally {
+              val rowPositions = currentRowPositions
               currentRowPositions = null
               currentMaxRowPosition = -1L
+              rowPositions.safeClose(primaryError)
             }
           }
         }
       }
-    }
 
-    // Pass-through columns cancel out; getTotalDeviceMemoryUsed dedupes by native view.
-    val fabricatedBytes = math.max(0L,
-      GpuColumnVector.getTotalDeviceMemoryUsed(outputBatch) - decodedBytes)
-    outputBatchBytesMetric += fabricatedBytes
-    GpuTaskMetrics.get.recordOutputBatchBytes(fabricatedBytes)
-    outputBatch
+      closeOnExcept(outputBatch) { _ =>
+        // Pass-through columns cancel out; getTotalDeviceMemoryUsed dedupes by native view.
+        val fabricatedBytes = math.max(0L,
+          GpuColumnVector.getTotalDeviceMemoryUsed(outputBatch) - decodedBytes)
+        outputBatchBytesMetric += fabricatedBytes
+        GpuTaskMetrics.get.recordOutputBatchBytes(fabricatedBytes)
+        outputBatch
+      }
+    }
   }
 }

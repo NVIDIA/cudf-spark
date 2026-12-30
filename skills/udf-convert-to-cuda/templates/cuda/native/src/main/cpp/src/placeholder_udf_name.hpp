@@ -7,7 +7,15 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+
+#include <cuda/memory_resource>
+#include <cuda/stream>
 
 #include <memory>
 
-std::unique_ptr<cudf::column> placeholder_udf_name(cudf::column_view const& input);
+std::unique_ptr<cudf::column> placeholder_udf_name(
+  cudf::column_view const& input,
+  cuda::stream_ref stream                                = cudf::get_default_stream(),
+  cuda::mr::resource_ref<cuda::mr::device_accessible> mr = cudf::get_current_device_resource_ref());

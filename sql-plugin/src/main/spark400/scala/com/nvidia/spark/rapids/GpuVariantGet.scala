@@ -26,7 +26,6 @@ import ai.rapids.cudf.{ColumnVector, ColumnView, DType, Scalar, VariantOperation
   VariantUtils}
 import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.internal.Logging
@@ -35,7 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.{BoundReference, Expression, Li
   NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DecimalType, DoubleType,
-  FloatType, IntegerType, LongType, ShortType, StringType, VariantType}
+  FloatType, IntegerType, LongType, ShortType, StringType, TimestampType, VariantType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 
@@ -56,7 +55,7 @@ case class GpuVariantGetMeta(
     if (!GpuVariantGet.isSupportedTargetType(expr.targetType)) {
       willNotWorkOnGpu(s"target type ${expr.targetType.simpleString} is not supported; " +
         "supported types are boolean, tinyint, smallint, int, bigint, float, double, string, " +
-        "and decimal with nonnegative scale")
+        "timestamp, and decimal with nonnegative scale")
     }
 
     GpuVariantGet.parseSupportedPath(expr.path) match {
@@ -77,6 +76,10 @@ case class GpuVariantGetMeta(
         !GpuVariantGet.isVariantDecimalCudfAvailable) {
       willNotWorkOnGpu("decimal targets need VariantUtils.castVariantValueWithStatus and " +
         "VariantOperationStatus.ROW_NULL, which this cuDF Java lacks")
+    } else if (expr.targetType == TimestampType &&
+        !GpuVariantGet.isVariantTimestampCudfAvailable) {
+      willNotWorkOnGpu("timestamp targets need VariantUtils.castVariantValueWithStatus, " +
+        "VariantUtils.getVariantTypeId and VariantLogicalType, which this cuDF Java lacks")
     }
 
     if (!conf.isCpuBridgeEnabled) {
@@ -88,7 +91,11 @@ case class GpuVariantGetMeta(
     val path = GpuVariantGet.parseSupportedPath(expr.path).get
     val cpuFallback = expr.copy(
       child = BoundReference(0, expr.child.dataType, expr.child.nullable))
-    GpuVariantGet(lhs, path, expr.targetType, cpuFallback)
+    // Strings read as TIMESTAMP are converted with the plugin's cast of a string to a timestamp,
+    // so they follow its config. Other targets keep the default, which they never read.
+    GpuVariantGet(lhs, path, expr.targetType, cpuFallback,
+      castStringToTimestamp =
+        expr.targetType != TimestampType || conf.isCastStringToTimestampEnabled)
   }
 }
 
@@ -96,7 +103,8 @@ case class GpuVariantGet(
     child: Expression,
     path: String,
     override val dataType: DataType,
-    cpuFallback: VariantGet)
+    cpuFallback: VariantGet,
+    castStringToTimestamp: Boolean = true)
   extends GpuUnaryExpression
   with Retryable
   with GpuMetricsInjectable {
@@ -123,7 +131,8 @@ case class GpuVariantGet(
       GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
     } else {
       GpuVariantExtraction.extractOrElse(input.getBase, path) { extraction =>
-        GpuVariantGet.decodeVariantField(extraction, dataType)
+        GpuVariantGet.decodeVariantField(extraction, dataType,
+          Option(cpuFallback).flatMap(_.timeZoneId), castStringToTimestamp)
       } {
         // Extraction and decoding temporaries are released before CPU conversion starts.
         GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
@@ -145,7 +154,7 @@ object GpuVariantGet extends Logging {
 
   def isSupportedTargetType(dt: DataType): Boolean = dt match {
     case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType |
-        DoubleType | StringType => true
+        DoubleType | StringType | TimestampType => true
     case target: DecimalType => GpuVariantDecimal.isSupportedTargetType(target)
     case _ => false
   }
@@ -155,6 +164,7 @@ object GpuVariantGet extends Logging {
   // negative one is recomputed on each tagging pass, which costs a few reflective lookups.
   @volatile private var variantCudfAvailable = false
   @volatile private var variantDecimalCudfAvailable = false
+  @volatile private var variantTimestampCudfAvailable = false
 
   private def loadCudfClass(name: String): Class[_] =
     Class.forName(name, false, getClass.getClassLoader)
@@ -171,22 +181,34 @@ object GpuVariantGet extends Logging {
     available
   }
 
+  def isVariantTimestampCudfAvailable: Boolean = variantTimestampCudfAvailable || {
+    val available = GpuVariantExtraction.hasTimestampApis(loadCudfClass)
+    variantTimestampCudfAvailable = available
+    available
+  }
+
   /**
    * Decodes the extracted field on the GPU into an owning column, or returns None when any row
    * needs Spark's CPU semantics, so that the caller evaluates the whole batch on the CPU.
    *
    * The batch stays on the GPU when every row is a SQL-null parent, a missing path, a Variant null,
-   * or a value one of the exact-type decoders accepts. Decimal targets are stricter: a missing path
-   * or Variant null also falls back (see `GpuVariantDecimal.decode`). Spark returns NULL for a
+   * or a value the target's decoder accepts. Decimal targets are stricter: a missing path or
+   * Variant null also falls back (see `GpuVariantDecimal.decode`). Spark returns NULL for a
    * Variant null whatever the target type, and no decoder accepts one. Extraction leaves the raw
    * value null only for ROW_NULL, MISSING_PATH and MALFORMED_VARIANT, and a decoder leaves a row
    * valid only when it decoded the row. Malformed bytes found during extraction, and rows that
    * Spark's Variant constructor rejects, fall back so that Spark raises its error. So do missing
    * paths where a step met a primitive type ID that Spark does not recognize.
+   *
+   * A TIMESTAMP target also decodes strings, cast in the session time zone `timeZoneId` when
+   * `castStringToTimestamp` allows it, and values that Spark reads as null for it (see
+   * `GpuVariantTimestamp`).
    */
   private[rapids] def decodeVariantField(
       extraction: GpuVariantExtraction.Extraction,
-      dt: DataType): Option[ColumnVector] = {
+      dt: DataType,
+      timeZoneId: Option[String] = None,
+      castStringToTimestamp: Boolean = true): Option[ColumnVector] = {
     def covered(decoded: ColumnView) = isCovered(extraction, decoded)
     dt match {
       case BooleanType => decodeExactType(extraction, DType.BOOL8, covered)
@@ -194,13 +216,15 @@ object GpuVariantGet extends Logging {
       case DoubleType => decodeExactType(extraction, DType.FLOAT64, covered)
       case StringType => decodeExactType(extraction, DType.STRING, covered)
       case target: DecimalType => GpuVariantDecimal.decode(extraction, target)
+      case TimestampType =>
+        GpuVariantTimestamp.decode(extraction, timeZoneId, castStringToTimestamp)
       case ByteType | ShortType | IntegerType | LongType =>
-        val decoded = Seq(DType.INT8, DType.INT16, DType.INT32, DType.INT64).safeMap {
-          sourceType => VariantUtils.castVariantValue(extraction.getValue, sourceType)
-        }
-        // Coverage uses the combined column, so a row two decoders accept is counted once.
-        withResource(withResource(decoded)(normalizeIntegers)) { logicalLongs =>
-          if (covered(logicalLongs)) Some(narrowInteger(logicalLongs, dt)) else None
+        // The INT64 cast accepts every encoded integer width (NVIDIA/cudf#25770). A value outside
+        // the target's range still counts as covered, and narrowInteger turns it into NULL. A cast
+        // straight to a narrower type would need the cast's status to tell such a value from a
+        // type mismatch.
+        withResource(VariantUtils.castVariantValue(extraction.getValue, DType.INT64)) { longs =>
+          if (covered(longs)) Some(narrowInteger(longs, dt)) else None
         }
       case other =>
         throw new IllegalArgumentException(s"unsupported variant target type: $other")
@@ -218,19 +242,39 @@ object GpuVariantGet extends Logging {
 
   private[rapids] def isCovered(
       extraction: GpuVariantExtraction.Extraction,
-      decoded: ColumnView): Boolean = {
+      decoded: ColumnView): Boolean =
+    isCovered(extraction, decoded.getRowCount - decoded.getNullCount)
+
+  /** As above, for a decoder that accepted `decodedRows` rows, none of them a Variant null. */
+  private[rapids] def isCovered(
+      extraction: GpuVariantExtraction.Extraction,
+      decodedRows: Long): Boolean = {
     val rows = extraction.rowCount
     val parentNullCount = extraction.parentNullCount
     val rawNulls = extraction.getValue.getNullCount
-    val undecoded = rows - rawNulls - (decoded.getRowCount - decoded.getNullCount)
     val status = extraction.getStatus
     // The status reductions and byte checks run only when the null counts leave a question open.
     // When every raw null is a SQL-null parent, no row is missing or malformed at extraction.
-    (undecoded == 0 || undecoded == countStatus(status, VariantOperationStatus.VARIANT_NULL)) &&
+    mayBeCovered(extraction, decodedRows) &&
       (rawNulls == parentNullCount ||
         (!containsStatus(status, VariantOperationStatus.MALFORMED_VARIANT) &&
           !extraction.hasUnrecognizedPrimitiveStep)) &&
       (parentNullCount == rows || !extraction.failsVariantConstructor())
+  }
+
+  /**
+   * The first condition of `isCovered`, which needs no decoded column: whether every row that a
+   * decoder did not accept, when it accepted `decodedRows` rows, none of them a Variant null, is a
+   * raw null (a SQL-null parent, a missing path or a malformed row, which `isCovered` checks
+   * further) or a Variant null. A decoder that knows only a bound on the rows it would accept can
+   * ask this first and skip decoding a batch that falls back anyway.
+   */
+  private[rapids] def mayBeCovered(
+      extraction: GpuVariantExtraction.Extraction,
+      decodedRows: Long): Boolean = {
+    val undecoded = extraction.rowCount - extraction.getValue.getNullCount - decodedRows
+    undecoded == 0 ||
+      undecoded == countStatus(extraction.getStatus, VariantOperationStatus.VARIANT_NULL)
   }
 
   // The status column is non-nullable UINT8. If cuDF changes that, contains fails the query
@@ -249,19 +293,6 @@ object GpuVariantGet extends Logging {
           if (count.isValid) count.getLong else 0L
         }
       }
-    }
-  }
-
-  private def normalizeIntegers(decoded: Seq[ColumnVector]): ColumnVector = {
-    require(decoded.length == 4, s"expected four integer decoders, got ${decoded.length}")
-
-    withResource(new CloseableHolder(decoded(3).copyToColumnVector())) { result =>
-      decoded.take(3).reverse.foreach { value =>
-        withResource(value.castTo(DType.INT64)) { widened =>
-          result.setAndCloseOld(result.get.replaceNulls(widened))
-        }
-      }
-      result.get.incRefCount()
     }
   }
 

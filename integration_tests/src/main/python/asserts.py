@@ -20,7 +20,7 @@ import math
 from pyspark.sql import Row
 
 import pytest
-from spark_session import with_cpu_session, with_gpu_session
+from spark_session import _force_plugin_conf, _get_plugin_conf, with_cpu_session, with_gpu_session
 import time
 import types as pytypes
 import data_gen
@@ -73,8 +73,8 @@ def _assert_equal(cpu, gpu, float_check, path):
     elif (t is dict):
         # The order of key/values is not guaranteed in python dicts, nor are they guaranteed by Spark
         # so sort the items to do our best with ignoring the order of dicts
-        cpu_items = list(cpu.items()).sort(key=_RowCmp)
-        gpu_items = list(gpu.items()).sort(key=_RowCmp)
+        cpu_items = sorted(cpu.items(), key=_RowCmp)
+        gpu_items = sorted(gpu.items(), key=_RowCmp)
         _assert_equal(cpu_items, gpu_items, float_check, path + ["map"])
     elif (t is int):
         assert cpu == gpu, f"GPU ({gpu}) and CPU ({cpu}) int values are different at {path}"
@@ -150,8 +150,8 @@ def assert_contains_ansi_cast(df):
         .assertContainsAnsiCast(df._jdf)
 
 def _has_incompat_conf(conf):
-    return ('spark.rapids.sql.incompatibleOps.enabled' in conf and
-            conf['spark.rapids.sql.incompatibleOps.enabled'].lower() == 'true')
+    enabled = _get_plugin_conf(conf, 'spark.cudf.sql.incompatibleOps.enabled')
+    return enabled is not None and enabled.lower() == 'true'
 
 class _RowCmp(object):
     """Allows for sorting Rows in a consistent way"""
@@ -273,7 +273,7 @@ def _sort_locally(*results):
 def _prep_incompat_conf(conf):
     if is_incompat():
         conf = dict(conf) # Make a copy before we change anything
-        conf['spark.rapids.sql.incompatibleOps.enabled'] = 'true'
+        _force_plugin_conf(conf, 'spark.rapids.sql.incompatibleOps.enabled', 'true')
     elif _has_incompat_conf(conf):
         raise AssertionError("incompat must be enabled by the incompat fixture")
     return conf
@@ -553,12 +553,13 @@ def assert_gpu_fallback_write_sql(write_func,
         jvm.org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback.endCapture()
 
 
-def collect_plan_nodes(plan, include_wrapped=False, deduplicate=False):
+def collect_plan_nodes(plan, include_wrapped=False, deduplicate=False, include_subqueries=False):
     """Flatten a JVM SparkPlan, parents before children.
 
     include_wrapped follows final adaptive plans, query stages and reused exchanges.
     By default a shared producer is visited once per consumer; deduplicate visits
-    each (node class, plan ID) once. Existing callers retain plain children traversal.
+    each (node class, plan ID) once. include_subqueries follows subquery plans and reuse.
+    Existing callers retain plain children traversal.
     """
     nodes = []
     seen = set()
@@ -577,10 +578,16 @@ def collect_plan_nodes(plan, include_wrapped=False, deduplicate=False):
             visit(node.plan())
         elif include_wrapped and name == 'ReusedExchangeExec':
             visit(node.child())
+        elif include_subqueries and name == 'ReusedSubqueryExec':
+            visit(node.child())
         else:
             children = node.children().iterator()
             while children.hasNext():
                 visit(children.next())
+        if include_subqueries:
+            subqueries = node.subqueries().iterator()
+            while subqueries.hasNext():
+                visit(subqueries.next())
 
     visit(plan)
     return nodes
