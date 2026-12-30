@@ -65,6 +65,26 @@ trait GpuTimeUnaryExpression extends GpuUnaryExpression with TimeZoneAwareExpres
     copyWithTimeZone(Option(timeZoneId))
 }
 
+abstract class GpuTimeFieldExpression(
+    child: Expression,
+    timeZoneId: Option[String] = None)
+  extends GpuTimeUnaryExpression {
+
+  override protected def copyWithTimeZone(timeZoneId: Option[String]): TimeZoneAwareExpression
+
+  protected def extractField(input: ColumnVector): ColumnVector
+
+  override protected def doColumnar(input: GpuColumnVector): ColumnVector =
+    if (GpuOverrides.isUTCTimezone(zoneId)) {
+      extractField(input.getBase)
+    } else {
+      // Non-UTC time zone
+      withResource(GpuTimeZoneDB.fromUtcTimestampToTimestamp(input.getBase, zoneId)) {
+        shifted => extractField(shifted)
+      }
+    }
+}
+
 case class GpuWeekDay(child: Expression)
     extends GpuDateUnaryExpression {
 
@@ -97,54 +117,30 @@ case class GpuDayOfWeek(child: Expression)
 }
 
 case class GpuMinute(child: Expression, timeZoneId: Option[String] = None)
-    extends GpuTimeUnaryExpression {
+    extends GpuTimeFieldExpression(child, timeZoneId) {
 
   override protected def copyWithTimeZone(timeZoneId: Option[String]): TimeZoneAwareExpression =
     copy(timeZoneId = timeZoneId)
 
-  override protected def doColumnar(input: GpuColumnVector): ColumnVector =
-    if (GpuOverrides.isUTCTimezone(zoneId)) {
-      input.getBase.minute()
-    } else {
-      // Non-UTC time zone
-      withResource(GpuTimeZoneDB.fromUtcTimestampToTimestamp(input.getBase, zoneId)) {
-        shifted => shifted.minute()
-      }
-    }
+  override protected def extractField(input: ColumnVector): ColumnVector = input.minute()
 }
 
 case class GpuSecond(child: Expression, timeZoneId: Option[String] = None)
-    extends GpuTimeUnaryExpression {
+    extends GpuTimeFieldExpression(child, timeZoneId) {
 
   override protected def copyWithTimeZone(timeZoneId: Option[String]): TimeZoneAwareExpression =
     copy(timeZoneId = timeZoneId)
 
-  override protected def doColumnar(input: GpuColumnVector): ColumnVector =
-    if (GpuOverrides.isUTCTimezone(zoneId)) {
-      input.getBase.second()
-    } else {
-      // Non-UTC time zone
-      withResource(GpuTimeZoneDB.fromUtcTimestampToTimestamp(input.getBase, zoneId)) {
-        shifted => shifted.second()
-      }
-    }
+  override protected def extractField(input: ColumnVector): ColumnVector = input.second()
 }
 
 case class GpuHour(child: Expression, timeZoneId: Option[String] = None)
-  extends GpuTimeUnaryExpression {
+  extends GpuTimeFieldExpression(child, timeZoneId) {
 
   override protected def copyWithTimeZone(timeZoneId: Option[String]): TimeZoneAwareExpression =
     copy(timeZoneId = timeZoneId)
 
-  override protected def doColumnar(input: GpuColumnVector): ColumnVector =
-    if (GpuOverrides.isUTCTimezone(zoneId)) {
-      input.getBase.hour()
-    } else {
-      // Non-UTC time zone
-      withResource(GpuTimeZoneDB.fromUtcTimestampToTimestamp(input.getBase, zoneId)) {
-        shifted => shifted.hour()
-      }
-    }
+  override protected def extractField(input: ColumnVector): ColumnVector = input.hour()
 }
 
 case class GpuYear(child: Expression) extends GpuDateUnaryExpression {
