@@ -225,6 +225,51 @@ def test_delta_dynamic_overwrite_empty_struct_schema_evolution(spark_tmp_path):
     with_cpu_session(check_evolved, conf=_delta_confs)
 
 
+@delta_lake
+@allow_non_gpu(*delta_meta_allow, "ExecutedCommandExec", "DataWritingCommandExec", "WriteFilesExec")
+@pytest.mark.skipif(not is_oss_delta_lake_33_to_43(), reason="Requires OSS Delta dynamic overwrite")
+def test_delta_dynamic_overwrite_legacy_timestamp_schema_evolution(spark_tmp_path):
+    # The existing table has no timestamps. Only the new column requires non-UTC LEGACY fallback.
+    conf = copy_and_update(_delta_confs, {
+        "spark.sql.session.timeZone": "America/Los_Angeles",
+        "spark.sql.parquet.datetimeRebaseModeInWrite": "LEGACY",
+        "spark.sql.parquet.outputTimestampType": "TIMESTAMP_MICROS",
+    })
+
+    cpu_path = spark_tmp_path + "/CPU"
+    gpu_path = spark_tmp_path + "/GPU"
+
+    def setup(spark):
+        for path in (cpu_path, gpu_path):
+            (spark.range(4).selectExpr("id", "id % 2 AS p").write.format("delta")
+             .option("delta.enableDeletionVectors", "false").partitionBy("p").save(path))
+
+    def overwrite(spark, path):
+        (spark.range(4, 8).selectExpr("id", "id % 2 AS p", "TIMESTAMP '1500-01-01 00:01:02' AS ts")
+         .writeTo(f"delta.`{path}`").option("mergeSchema", "true").overwritePartitions())
+
+    with_cpu_session(setup, conf=conf)
+    with_cpu_session(lambda spark: overwrite(spark, cpu_path), conf=conf)
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCapture()
+    try:
+        with_gpu_session(lambda spark: overwrite(spark, gpu_path), conf=conf)
+        plans = callback.getResultsWithTimeout(10000)
+        assert any(plan.getClass().getSimpleName() == "ExecutedCommandExec" and
+                   plan.cmd().getClass().getSimpleName() == "DeltaDynamicPartitionOverwriteCommand"
+                   for plan in plans), "Expected dynamic partition overwrite to fall back to CPU"
+    finally:
+        callback.endCapture()
+
+    def read(spark, path):
+        return (read_delta_path(spark, path).selectExpr("id", "p", "unix_micros(ts)")
+                .orderBy("id").collect())
+
+    cpu_rows = with_cpu_session(lambda spark: read(spark, cpu_path), conf=conf)
+    gpu_rows = with_cpu_session(lambda spark: read(spark, gpu_path), conf=conf)
+    assert gpu_rows == cpu_rows
+
+
 def _physical_parquet_schema(spark, table):
     file_path = spark.table(table).selectExpr("input_file_name() AS file").first().file
     jvm = spark.sparkContext._jvm
