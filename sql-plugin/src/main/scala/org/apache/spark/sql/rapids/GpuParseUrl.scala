@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -110,11 +110,13 @@ case class GpuParseUrl(children: Seq[Expression], failOnError: Boolean)
     ParseURI.parseURIQueryWithColumn(col.getBase, key.getBase, failOnError)
   }
 
-  private def parseUrlException(rowException: ExceptionWithRowIndex,
-                                  part: String): Nothing = {
+  private def parseUrlException(
+      rowException: ExceptionWithRowIndex,
+      urls: GpuColumnVector): Nothing = {
     val errorRowIndex = rowException.getRowIndex
+    val url = withResource(urls.getBase.getScalarElement(errorRowIndex))(_.getJavaString)
     throw new SparkException(
-      s"[INVALID_URL] The url is invalid: $part at row $errorRowIndex")
+      s"[INVALID_URL] The url is invalid: $url at row $errorRowIndex")
   }
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
@@ -128,9 +130,7 @@ case class GpuParseUrl(children: Seq[Expression], failOnError: Boolean)
                 GpuColumnVector.from(doColumnar(urls, partScalar), dataType)
               } catch {
                 case rowException: ExceptionWithRowIndex if failOnError =>
-                  val urlValue = ColumnViewUtils.getElementStringFromColumnView(
-                    urls.getBase, rowException.getRowIndex)
-                  parseUrlException(rowException, s"'$urlValue'")
+                  parseUrlException(rowException, urls)
               }
             case _ =>
               throw new UnsupportedOperationException(
@@ -151,18 +151,14 @@ case class GpuParseUrl(children: Seq[Expression], failOnError: Boolean)
                   GpuColumnVector.from(doColumnar(urlCv, partScalar, keyScalar), dataType)
                 } catch {
                   case rowException: ExceptionWithRowIndex if failOnError =>
-                    val urlValue = ColumnViewUtils.getElementStringFromColumnView(
-                      urlCv.getBase, rowException.getRowIndex)
-                    parseUrlException(rowException, s"'$urlValue'")
+                    parseUrlException(rowException, urlCv)
                 }
               case (urlCv: GpuColumnVector, partScalar: GpuScalar, keyCv: GpuColumnVector) =>
                 try {
                   GpuColumnVector.from(doColumnar(urlCv, partScalar, keyCv), dataType)
                 } catch {
                   case rowException: ExceptionWithRowIndex if failOnError =>
-                    val urlValue = ColumnViewUtils.getElementStringFromColumnView(
-                      urlCv.getBase, rowException.getRowIndex)
-                    parseUrlException(rowException, s"'$urlValue'")
+                    parseUrlException(rowException, urlCv)
                 }
               case _ =>
                 throw new 
