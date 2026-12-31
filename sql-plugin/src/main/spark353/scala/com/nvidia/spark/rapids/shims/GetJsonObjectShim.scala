@@ -130,7 +130,11 @@ object GetJsonObjectShim {
 
   private def useFixedParser(conf: SparkConf): Boolean = conf.contains(DATAPROC_ENGINE_KEY)
 
-  private lazy val activeParserUsesFixedSemantics =
+  /**
+   * Native evaluation passes raw JSONPath strings to `cudf_spark_lib`, which needs to know
+   * whether SPARK-46761 is active (`$['?']` matches `"?"` on Dataproc 3.5.3, `null` otherwise).
+   */
+  def allowQuotedQuestionMark: Boolean =
     Option(SparkEnv.get).exists(env => useFixedParser(env.conf))
 
   private[rapids] def parse(str: String, conf: SparkConf): Option[List[PathInstruction]] = {
@@ -146,7 +150,7 @@ object GetJsonObjectShim {
    * SPARK-46761 backported. Vanilla Spark 3.5.3 keeps the legacy parser.
    */
   def parse(str: String): Option[List[PathInstruction]] = {
-    if (activeParserUsesFixedSemantics) {
+    if (allowQuotedQuestionMark) {
       FixedJsonPathParser.parse(str)
     } else {
       LegacyJsonPathParser.parse(str)

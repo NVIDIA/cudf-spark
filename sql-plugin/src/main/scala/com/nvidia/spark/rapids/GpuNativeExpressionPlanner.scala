@@ -16,74 +16,62 @@
 
 package com.nvidia.spark.rapids
 
-import ai.rapids.cudf.DType
-import com.nvidia.spark.rapids.Arm.withResource
-import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import scala.collection.mutable.ArrayBuffer
 
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{Expression, NamedExpression}
-import org.apache.spark.sql.rapids.{GpuDecimalMultiplyBase, GpuMultiply, GpuRoundBase}
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.catalyst.expressions.{GpuCombinable, GpuEquivalentExpressions}
 
-sealed trait NativeExprOp extends Serializable {
-  def eval(expr: GpuExpression, batch: ColumnarBatch): GpuColumnVector
-}
+private[rapids] object GpuNativeExpressionPlanner extends Logging {
+  def isNativeEnabledFor(expr: GpuExpression, conf: RapidsConf): Boolean =
+    conf.isNativeExpressionEnabled(expr.getClass.getSimpleName)
 
-case object MultiplyNativeOp extends NativeExprOp {
-  override def eval(expr: GpuExpression, batch: ColumnarBatch): GpuColumnVector =
-    expr.columnarEval(batch)
-}
-
-case object DecimalMultiplyNativeOp extends NativeExprOp {
-  override def eval(expr: GpuExpression, batch: ColumnarBatch): GpuColumnVector =
-    expr.asInstanceOf[GpuDecimalMultiplyBase].longMultiply(batch)
-}
-
-case object RoundNativeOp extends NativeExprOp {
-  override def eval(expr: GpuExpression, batch: ColumnarBatch): GpuColumnVector = {
-    val rnd = expr.asInstanceOf[GpuRoundBase]
-    withResource(rnd.right.columnarEvalAny(batch).asInstanceOf[GpuScalar]) { scale =>
-      if (!scale.isValid) {
-        GpuColumnVector.fromNull(batch.numRows(), rnd.dataType)
-      } else {
-        withResource(rnd.left.columnarEval(batch)) { value =>
-          GpuColumnVector.from(rnd.roundColumn(value, scale, native = true), rnd.dataType)
+  private[rapids] def formatSelectionExplanation(
+      exprs: Seq[Expression], conf: RapidsConf): (Seq[Expression], String) =
+    if (!conf.isNativeExpressionsEnabled) (exprs, "")
+    else {
+      val explainOn = if (conf.isConfExplicitlySet(RapidsConf.EXPLAIN.key)) conf.shouldExplain
+        else RapidsConf.shouldExplain(RapidsConf.EXPLAIN.get(SQLConf.get))
+      val details = if (explainOn) Some(ArrayBuffer.empty[String]) else None
+      def rewrite(expr: Expression): Expression = expr match {
+        case n: GpuNativeExpression => n
+        case other => other.mapChildren(rewrite) match {
+          case g: GpuExpression if g.selfSupportsNative && isNativeEnabledFor(g, conf) =>
+            details.foreach(_ += s"  * <${g.getClass.getSimpleName}> $g -> native cudf_spark_lib")
+            g.convertToNative()
+          case g: GpuExpression =>
+            (if (g.selfSupportsNative) {
+              Some(s"${RapidsConf.ENABLE_NATIVE_EXPR_PREFIX}${g.getClass.getSimpleName}=false")
+            } else g.nativeFallbackReason).foreach(r =>
+              details.foreach(_ += s"  ! <${g.getClass.getSimpleName}> $g stayed on legacy: $r"))
+            g
+          case nonGpu => nonGpu
         }
       }
+      (exprs.map(rewrite).toList,
+        details.map(_.distinct).filter(_.nonEmpty).map(_.mkString("", "\n", "\n")).getOrElse(""))
     }
-  }
-}
 
-/**
- * Centralized registry and tree rewriter that wraps supported GPU expressions in
- * [[GpuNativeExpression]] when `spark.cudf.sql.expression.native.enabled` is true.
- */
-private[rapids] object GpuNativeExpressionPlanner {
-  private def matchNativeOp(expr: GpuExpression): Option[NativeExprOp] = expr match {
-    case _: GpuNativeExpression => None
-    case _: GpuMultiply => Some(MultiplyNativeOp)
-    case decMul: GpuDecimalMultiplyBase =>
-      val lhsScale = DecimalUtil.asDecimalType(decMul.left.dataType).scale.toLong
-      val rhsScale = DecimalUtil.asDecimalType(decMul.right.dataType).scale.toLong
-      val outScale = decMul.dataType.scale.toLong
-      val scaleDiff = lhsScale + rhsScale - outScale
-      val maxScale = DType.DECIMAL128_MAX_PRECISION
-      if (math.abs(lhsScale) <= maxScale && math.abs(rhsScale) <= maxScale &&
-          math.abs(outScale) <= maxScale && scaleDiff >= 0 && scaleDiff <= maxScale) {
-        Some(DecimalMultiplyNativeOp)
-      } else None
-    case _: GpuRoundBase => Some(RoundNativeOp)
-    case _ => None
+  private def wrapAll(exprs: Seq[Expression], conf: RapidsConf): Seq[Expression] = {
+    val (rewritten, explain) = formatSelectionExplanation(exprs, conf)
+    if (explain.nonEmpty) logWarning(s"NATIVE EXPRESSION SELECTION\n$explain")
+    rewritten
   }
 
-  def wrapExpression(expr: Expression, conf: RapidsConf): Expression =
-    if (!conf.isNativeExpressionsEnabled) expr
-    else expr.transformUp {
-      case n: GpuNativeExpression => n
-      case gpuExpr: GpuExpression =>
-        matchNativeOp(gpuExpr).map(GpuNativeExpression(gpuExpr, _)).getOrElse(gpuExpr)
-    }
+  def wrapExpression(expr: Expression, conf: RapidsConf): Expression = wrapAll(Seq(expr), conf).head
+
+  def wrapGenerator(gen: GpuGenerator, conf: RapidsConf): GpuGenerator =
+    wrapExpression(gen, conf).asInstanceOf[GpuGenerator]
 
   def wrapProjectList(exprs: List[NamedExpression], conf: RapidsConf): List[NamedExpression] =
     if (!conf.isNativeExpressionsEnabled) exprs
-    else exprs.map(e => wrapExpression(e, conf).asInstanceOf[NamedExpression])
+    else {
+      val ok: GpuCombinable => Boolean = c => c.selfSupportsNative && isNativeEnabledFor(c, conf)
+      val combined = if (conf.isTieredProjectEnabled && conf.isCombinedExpressionsEnabled &&
+          exprs.exists(_.exists { case c: GpuCombinable => ok(c); case _ => false })) {
+        GpuEquivalentExpressions.replaceMultiExpressions(exprs, SQLConf.get, ok)
+      } else exprs
+      wrapAll(combined, conf).map(_.asInstanceOf[NamedExpression]).toList
+    }
 }

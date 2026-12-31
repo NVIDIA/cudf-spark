@@ -363,7 +363,7 @@ private[rapids] object GpuProjectAstPlanner {
             uses += ((key, owner, region))
           }
           if (canPlanChildren(child)) {
-            child.children.foreach { nested =>
+            GpuNativeExpression.operandChildren(child).foreach { nested =>
               val backend = backendWithin(nested, owner).getOrElse(owner)
               if (canMaterialize(nested) && backend != owner) {
                 val boundary = stripAlias(nested)
@@ -423,11 +423,12 @@ private[rapids] object GpuProjectAstPlanner {
           case Some(childBackend)
               if (shared || childBackend != ownerBackend) && canMaterialize(child) =>
             addDependency(dependencies, candidateFor(child))
-          case _ => if (canPlanChildren(child)) child.children.foreach(visit)
+          case _ =>
+            if (canPlanChildren(child)) GpuNativeExpression.operandChildren(child).foreach(visit)
         }
       }
 
-      if (canPlanChildren(root)) root.children.foreach(visit)
+      if (canPlanChildren(root)) GpuNativeExpression.operandChildren(root).foreach(visit)
       dependencies.values.toSeq
     }
 
@@ -467,7 +468,7 @@ private[rapids] object GpuProjectAstPlanner {
         }
         earlierCandidate.map(_.alias.toAttribute).getOrElse {
           if (canPlanChildren(child)) {
-            child.withNewChildren(child.children.map(recurse(_, isRoot = false)))
+            GpuNativeExpression.mapOperandChildren(child)(recurse(_, isRoot = false))
           } else {
             child
           }

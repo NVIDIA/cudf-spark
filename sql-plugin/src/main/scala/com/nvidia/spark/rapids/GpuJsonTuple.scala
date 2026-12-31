@@ -29,21 +29,23 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
-case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
+sealed trait GpuJsonTupleBase extends GpuGenerator
   with ShimExpression {
   override def nullable: Boolean = false // a row is always returned
   @transient private lazy val fieldExpressions: Seq[Expression] = children.tail
+  protected def hostFieldNames: Option[Seq[Option[String]]] = None
+  private def numFields: Int = hostFieldNames.map(_.length).getOrElse(fieldExpressions.length)
 
-  override def elementSchema: StructType = StructType(fieldExpressions.zipWithIndex.map {
-    case (_, idx) => StructField(s"c$idx", StringType, nullable = true)
+  override def elementSchema: StructType = StructType((0 until numFields).map {
+    idx => StructField(s"c$idx", StringType, nullable = true)
   })
 
   override def prettyName: String = "json_tuple"
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    if (children.length < 2) {
+    if (numFields < 1) {
       TypeCheckResult.TypeCheckFailure(
-        s"$prettyName has wrong number of auguments: expected > 1, but found ${children.length}"
+        s"$prettyName has wrong number of auguments: expected > 1, but found ${numFields + 1}"
       )
     } else if (children.forall(child => child.dataType == StringType)) {
       TypeCheckResult.TypeCheckSuccess
@@ -64,7 +66,10 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
       withResource(attempt.getColumnarBatch()) { inputBatch =>
         val json = inputBatch.column(generatorOffset).asInstanceOf[GpuColumnVector].getBase
 
-        val fieldInstructions = fieldExpressions.map { field =>
+        val fieldInstructions = hostFieldNames.map(_.map(_.map(n =>
+          Array(new JSONUtils.PathInstructionJni(JSONUtils.PathInstructionType.NAMED, n, -1)))))
+          .getOrElse(
+        fieldExpressions.map { field =>
           withResourceIfAllowed(field.columnarEvalAny(inputBatch)) {
             case fieldScalar: GpuScalar =>
               if (fieldScalar.isValid) {
@@ -76,7 +81,7 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
               }
             case _ => throw new UnsupportedOperationException(s"JSON field must be a scalar value")
           }
-        }
+        })
 
         // A null field name never matches, including when the JSON contains an empty key.
         val validFieldIndices = fieldInstructions.indices.filter(fieldInstructions(_).isDefined)
@@ -137,7 +142,7 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
     val json = inputBatch.column(generatorOffset).asInstanceOf[GpuColumnVector].getBase
 
     // we know we are going to output at most this much
-    val estimatedOutputSizeBytes = (json.getDeviceMemorySize * fieldExpressions.length).toDouble
+    val estimatedOutputSizeBytes = (json.getDeviceMemorySize * numFields).toDouble
 
     val numSplitsForTargetSize =
       math.min(inputRows, math.ceil(estimatedOutputSizeBytes / targetSizeBytes).toInt)
@@ -158,6 +163,21 @@ case class GpuJsonTuple(children: Seq[Expression]) extends GpuGenerator
       splitIndices
     }
   }
+}
+
+case class GpuJsonTuple(children: Seq[Expression]) extends GpuJsonTupleBase {
+  private lazy val literalNames = children.tail.map(GpuExpressionsUtils.extractGpuLit)
+  override def nativeFallbackReason: Option[String] =
+    if (literalNames.forall(_.isDefined)) None else Some("json_tuple field names must be literals")
+  override def selfSupportsNative: Boolean = nativeFallbackReason.isEmpty
+  override def convertToNative(): GpuGenerator = GpuNativeJsonTuple(children.head,
+    literalNames.flatten.map(l => Option(l.value).map(_.toString)))
+}
+
+case class GpuNativeJsonTuple(json: Expression, names: Seq[Option[String]])
+    extends GpuJsonTupleBase {
+  override def children: Seq[Expression] = Seq(json)
+  override protected def hostFieldNames: Option[Seq[Option[String]]] = Some(names)
 }
 
 case class GpuJsonTupleMeta(

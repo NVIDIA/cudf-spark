@@ -19,6 +19,20 @@ from asserts import (assert_gpu_and_cpu_are_equal_collect, assert_gpu_fallback_c
                      assert_cpu_and_gpu_are_equal_collect_with_capture)
 from data_gen import *
 from marks import allow_non_gpu
+import spark_session
+
+@pytest.fixture(autouse=True, params=[False, True], ids=['native_off', 'native_on'])
+def native(request):
+    orig, key = spark_session._orig_conf, 'spark.cudf.sql.expression.native.enabled'
+    saved = {k: orig.pop(k) for k in (key, 'spark.rapids.sql.expression.native.enabled') if k in orig}
+    orig[key] = str(request.param).lower()
+    try:
+        spark_session.reset_spark_session_conf()
+        yield request.param
+    finally:
+        orig.pop(key, None)
+        orig.update(saved)
+        spark_session.reset_spark_session_conf()
 
 def mk_json_str_gen(pattern):
     return StringGen(pattern).with_special_case('').with_special_pattern('.{0,10}')
@@ -128,7 +142,7 @@ def test_json_tuple_with_slash_backslash():
 ], ids=['null-first', 'null-middle', 'null-last', 'multiple-nulls',
         'null-only', 'all-null', 'valid-duplicates'])
 @pytest.mark.parametrize('batch_size', [1024, 1024 * 1024])
-def test_json_tuple_null_field_names(fields, batch_size):
+def test_json_tuple_null_field_names(fields, batch_size, native):
     # SQL NULL must not match the empty key; preserve every requested output position.
     # Duplicate keys also retain json_tuple's last-non-null matching policy.
     data = [
@@ -139,13 +153,15 @@ def test_json_tuple_null_field_names(fields, batch_size):
         ('{"":null,"k":null}',),
         ('{}',),
         ('not json',),
+        (r'{"":"\uD800","k":1,"":"ok"}',),
         ('{"":{"nested":1},"k":[1,2]}',),
     ] * 32
     schema = StructType([StructField('j', StringType())])
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         lambda spark: spark.createDataFrame(data, schema).selectExpr(
             'j', 'json_tuple(j, {})'.format(fields)),
-        exist_classes='GpuGenerateExec',
+        exist_classes='GpuGenerateExec,' + ('GpuNativeJsonTuple' if native else 'GpuJsonTuple'),
+        non_exist_classes='GpuCpuBridgeExpression,' + ('GpuJsonTuple' if native else 'GpuNativeJsonTuple'),
         conf={'spark.rapids.sql.batchSizeBytes': str(batch_size)},
         require_non_empty=True)
 

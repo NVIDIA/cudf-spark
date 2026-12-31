@@ -26,7 +26,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Multiply, NamedExpression}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.functions.{bround, col, lit, round}
+import org.apache.spark.sql.functions.{bround, col, get_json_object, lit, round}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{ExecutionPlanCaptureCallback, GpuBRound, GpuDecimalMultiply, GpuMultiply, GpuRound}
 import org.apache.spark.sql.types._
@@ -53,6 +53,129 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       case f: GpuFilterExec => collectExpressions[GpuNativeExpression](Seq(f.condition)).size
     }.sum
   }.sum
+
+  private def jsonExprs(plan: SparkPlan) = {
+    val exprs = collectWithSubqueries(plan) { case p => p.expressions }.flatten
+    assert(collectExpressions[GpuCpuBridgeExpression](exprs).isEmpty); exprs
+  }
+  for (enabled <- Seq(false, true); f <- Seq("'a', 'b'", "'a', 'x.y', '', CAST(NULL AS STRING)")) {
+    testSparkResultsAreEqualWithCapture(s"json_tuple ($f, native=$enabled)", spark => {
+      import spark.implicits._
+      val (hi, lo) = ("\\" + "uD800", "\\" + "uDC00")
+      Seq("""{"a":1,"a":2,"a":null,"x.y":"literal","":3}""", null, "{}", """{"a":4,"x":{"y":1}}""",
+        s"""{"a":"$hi","a":2,"b":1}""", s"""{"b":1,"a":"$hi"}""", s"""{"a":["$hi"],"b":"$lo"}""",
+        s"""{"a":"$hi$lo","b":1}""").toDF("j").repartition(2)
+    }, conf = nativeConf(enabled, extra = Map(RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "256")),
+      repart = 0, sort = true)(df => df.selectExpr("j", s"json_tuple(j, $f)")) { (_, plan) =>
+      val tuples = collectExpressions[GpuJsonTupleBase](jsonExprs(plan))
+      assert(tuples.size == 1 && tuples.head.isInstanceOf[GpuNativeJsonTuple] == enabled &&
+        (!enabled || tuples.head.children.size == 1))
+    }
+  }
+  for ((enabled, combine, jsonNative) <- Seq(
+      (false, false, true), (true, true, true), (true, false, true), (true, true, false))) {
+    val paths = Seq("$.a[0]", "$.*", "$[", "$[2147483648]", "$['?']", "$.?", "$.a'b",
+      "$.['a?b']", "$['a?b']")
+    val conf = nativeConf(enabled, extra = Map(RapidsConf.ENABLE_TIERED_PROJECT.key -> "true",
+      RapidsConf.ENABLE_COMBINED_EXPRESSIONS.key -> "true", RapidsConf.EXPLAIN.key -> "ALL",
+      (RapidsConf.ENABLE_COMBINED_EXPR_PREFIX + "GpuGetJsonObject") -> combine.toString,
+      (RapidsConf.ENABLE_NATIVE_EXPR_PREFIX + "GpuGetJsonObject") -> jsonNative.toString,
+      RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "64"))
+    testSparkResultsAreEqualWithCapture(s"JSON ($enabled,$combine,$jsonNative)", spark => {
+      import spark.implicits._
+      val u8 = java.nio.charset.StandardCharsets.UTF_8
+      val bad = """{"a":["""".getBytes(u8) ++ Array.fill[Byte](96)(-1) ++ """"]}""".getBytes(u8)
+      val lone = ("""{"a":["\""" + """uD800"],"?":1}""").getBytes(u8)
+      Seq(("""{"a":[1],"a'b":"ok","?":2,"a?b":4}""".getBytes(u8), 3L), ("[3]".getBytes(u8), 4L),
+        (null, 5L), ("{bad".getBytes(u8), 6L), (bad, 7L), (lone, 8L)).toDF("jb", "x").repartition(2)
+    }, conf = conf, repart = 0, sort = true)(df =>
+      df.select((paths.map(get_json_object(col("jb").cast(StringType), _)) :+
+        (col("x") * lit(2L))): _*)) { (_, plan) =>
+      val children = collectExpressions[GpuNativeExpression](jsonExprs(plan)).map(_.child)
+      if (!enabled) assert(children.isEmpty)
+      else if (!jsonNative) assert(children.map(_.getClass) == Seq(classOf[GpuMultiply]))
+      else if (combine) assert(children.collect { case m: GpuMultiGetJsonObject =>
+        m.rawPaths.toSet == paths.toSet && m.targetBatchSize == 64L
+      } == Seq.fill(paths.size)(true))
+      else assert(children.count(_.isInstanceOf[GpuGetJsonObject]) == paths.size)
+    }
+  }
+  testSparkResultsAreEqualWithCapture("Nested native 16-path JSON and shared arithmetic tiering",
+      spark => {
+        import spark.implicits._
+        val row = (0 until 16).map(i => s""""f$i":"${"x" * i}"""").mkString("{", ",", "}")
+        Seq((row, 3L), ("""{"f0":"abcd","f15":"z"}""", -4L), (null, 5L), ("{bad", 0L))
+          .toDF("j", "x").repartition(2)
+      },
+      conf = nativeConf(true, extra = Map(RapidsConf.ENABLE_TIERED_PROJECT.key -> "true",
+        RapidsConf.ENABLE_COMBINED_EXPRESSIONS.key -> "true")),
+      repart = 0, sort = true)(df => df.selectExpr(
+        ((0 until 16).map(i => s"length(get_json_object(j, '$$.f$i')) * 2 AS c$i") ++
+          Seq("(x * 2L) + 1L AS s0", "(x * 2L) + 3L AS s1")): _*)) { (_, plan) =>
+    jsonExprs(plan)
+    val proj = collect(plan) { case p: GpuProjectExec => p }.head
+    for ((ast, jit) <- Seq((false, false), (true, false), (false, true))) {
+      val tiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(proj.projectList,
+        proj.child.output, proj.conf, enableAst = ast, enableAstJit = jit).exprTiers
+      assertResult(1)(collectExpressions[GpuMultiGetJsonObject](tiers.flatten).size)
+      val expected = if (jit) {
+        Seq(Seq(classOf[GpuMultiGetJsonObject]), Seq.fill(17)(classOf[GpuMultiply]), Nil)
+      } else {
+        Seq(Seq(classOf[GpuMultiGetJsonObject], classOf[GpuMultiply]),
+          Seq.fill(16)(classOf[GpuMultiply]))
+      }
+      assertResult(expected)(tiers.map(
+        collectExpressions[GpuNativeExpression](_).map(_.child.getClass).sortBy(_.getName)))
+    }
+  }
+  test("Native JSON combined tiering, verification, per-expression toggles and EXPLAIN") {
+    import GpuNativeExpressionPlanner._
+    val (sqlConf, nKey) = (new SQLConf(), RapidsConf.ENABLE_NATIVE_EXPRESSIONS.key)
+    Seq(RapidsConf.ENABLE_TIERED_PROJECT, RapidsConf.ENABLE_COMBINED_EXPRESSIONS,
+      RapidsConf.ENABLE_NATIVE_EXPRESSIONS).foreach(c => sqlConf.setConfString(c.key, "true"))
+    SQLConf.withExistingConf(sqlConf) {
+      val json = AttributeReference("j", StringType)()
+      val exprs = List.tabulate(16)(i =>
+        GpuAlias(GpuGetJsonObject(json, GpuLiteral(s"$$.f$i"))(None, 0), s"f$i")())
+      val tiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(
+        wrapProjectList(exprs, new RapidsConf(sqlConf)), Seq(json), sqlConf)
+      assert(collectExpressions[GpuNativeExpression](tiers.exprTiers.flatten)
+        .map(_.child.getClass) == Seq(classOf[GpuMultiGetJsonObject]))
+    }
+    val conf = new RapidsConf(Map(nKey -> "true"))
+    def bRef(i: Int, dt: DataType) = GpuBoundReference(i, dt, true)(NamedExpression.newExprId, "c")
+    val (ref, num, badDec) = (bRef(0, StringType), bRef(1, LongType), bRef(2, DecimalType(38, 32)))
+    val get = GpuGetJsonObject(ref, GpuLiteral(null, StringType))(None, 0)
+    val cands = Seq(get, GpuMultiply(num, num, failOnError = false)(),
+      GpuJsonTuple(Seq(ref, ref)), GpuDecimalMultiply(badDec, badDec, DecimalType(38, 6)))
+    val wrapped = wrapExpression(get, conf).asInstanceOf[GpuExpression]
+    assert(wrapped.hasSideEffects == get.hasSideEffects && wrapped.nullable &&
+      wrapGenerator(GpuJsonTuple(Seq(ref, ref)), conf).isInstanceOf[GpuJsonTuple])
+    for (c <- Seq(Map(nKey -> "false"), Map(nKey -> "true", RapidsConf.EXPLAIN.key -> "NONE"))) {
+      assertResult("")(formatSelectionExplanation(cands, new RapidsConf(c))._2)
+    }
+    for (mode <- Seq("NOT_ON_GPU", "ALL")) {
+      val tConf = new RapidsConf(Map(nKey -> "true", RapidsConf.EXPLAIN.key -> mode,
+        (RapidsConf.ENABLE_NATIVE_EXPR_PREFIX + "GpuGetJsonObject") -> "false",
+        "spark.rapids.sql.expression.native.GpuRound" -> "false"))
+      val (rewritten, explain) = formatSelectionExplanation(cands, tConf)
+      assert((rewritten.head eq get) && rewritten(1).isInstanceOf[GpuNativeExpression] &&
+        !isNativeEnabledFor(GpuRound(num, GpuLiteral(0, IntegerType), LongType, false), tConf))
+      Seq("<GpuMultiply>", "cudf_spark_lib", "GpuGetJsonObject=false",
+        "json_tuple field names must be literals", "decimal scales (32, 32 -> 6)")
+        .foreach(tok => assert(explain.contains(tok), explain))
+    }
+    withGpuSparkSession(_ => {
+      val (rewritten, explain) = formatSelectionExplanation(
+        Seq(GpuGetJsonObject(ref, GpuLiteral(null, StringType))(Some("verify"), 1)), conf)
+      assert(!rewritten.head.isInstanceOf[GpuNativeExpression] &&
+        explain.contains("savePathForVerify is enabled"))
+      withResource(new ColumnarBatch(
+          Array(GpuColumnVector.from(ColumnVector.fromStrings("{}"), StringType)), 1)) { batch =>
+        withResource(wrapped.columnarEval(batch))(r => assert(r.getBase.getNullCount == 1L))
+      }
+    }, conf = nativeConf(true))
+  }
 
   test("GpuNativeExpressionPlanner wraps Project/Filter and bypasses Project AST and AST-JIT") {
     val Seq(a, b, c) = Seq("a", "b", "c").map(AttributeReference(_, LongType)())
@@ -147,6 +270,13 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
     testBothCpuGpuExpectedException[Exception](s"ANSI Multiply overflow ($suffix)", _ => true,
       longsDf, conf = nativeConf(nativeEnabled, ansiEnabled = true))(
       df => df.select(col("longs") * lit(4L)))
+
+    testSparkResultsAreEqual(s"ANSI conditional short-circuit tiering ($suffix)", longsDf,
+      conf = nativeConf(nativeEnabled, ansiEnabled = true), repart = 2, sort = true)(df =>
+      df.selectExpr("longs", "IF(more_longs < 0, round(longs, -19), 0L)",
+        "IF(more_longs < -1, round(longs, -19), 1L)",
+        "CASE WHEN more_longs < 0 THEN longs * 4L ELSE 2L END",
+        "CASE WHEN more_longs < -1 THEN longs * 4L ELSE 3L END"))
   }
 
   testSparkResultsAreEqual("Native round returns null for a null scale", longsDf,
@@ -199,7 +329,7 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
       val input = Seq((Option(1L), Option(2L))).toDF("x", "y").repartition(2)
         .queryExecution.sparkPlan
       val Seq(x, y) = input.output
-      val product = GpuNativeExpression(GpuMultiply(x, y)(), MultiplyNativeOp)
+      val product = GpuNativeExpression(GpuMultiply(x, y)())
       assert(x.nullable && y.nullable)
       assert(GpuFilterExec(GpuIsNotNull(product), input)().output.forall(!_.nullable))
     }, conf = nativeConf(true))

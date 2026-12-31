@@ -22,12 +22,14 @@ import ai.rapids.cudf._
 import ai.rapids.cudf.ast.BinaryOperator
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{Arithmetic, CastStrings, ExceptionWithRowIndex, RoundMode}
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, ImplicitCastInputTypes}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.rapids.shims.{OriginContextShim, RapidsErrorUtils}
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 abstract class CudfUnaryMathExpression(name: String) extends GpuUnaryMathExpression(name)
   with CudfUnaryExpression
@@ -646,6 +648,15 @@ abstract class GpuRoundBase(
 
   override def doColumnar(value: GpuColumnVector, scale: GpuScalar): ColumnVector =
     roundColumn(value, scale, native = false)
+
+  override def selfSupportsNative: Boolean = true
+  override def nativeHasSideEffects: Boolean = ansiEnabled || super.nativeHasSideEffects
+  override def nativeColumnarEval(batch: ColumnarBatch): GpuColumnVector =
+    withResource(right.columnarEvalAny(batch).asInstanceOf[GpuScalar]) { s =>
+      if (!s.isValid) GpuColumnVector.fromNull(batch.numRows(), dataType)
+      else withResource(left.columnarEval(batch))(v =>
+        GpuColumnVector.from(roundColumn(v, s, native = true), dataType))
+    }
 
   def roundColumn(value: GpuColumnVector, scale: GpuScalar, native: Boolean): ColumnVector = {
     val lhsValue = value.getBase
