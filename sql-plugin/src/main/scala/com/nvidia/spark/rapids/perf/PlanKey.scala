@@ -178,7 +178,7 @@ object PlanKey extends PredicateHelper with Logging {
     }
 
   /** URI without user info or a trailing "/". */
-  private def normalizedPath(path: Path): String = {
+  private[perf] def normalizedPath(path: Path): String = {
     val u = path.toUri
     val clean = if (u.getRawUserInfo == null) {
       u
