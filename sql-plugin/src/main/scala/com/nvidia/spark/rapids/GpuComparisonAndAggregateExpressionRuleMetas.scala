@@ -348,6 +348,31 @@ case class NthValueRuleMeta(
   override val needsAnsiCheck: Boolean = false
 }
 
+private object GpuFirstLastMetaUtils {
+  def mayHaveUnsetValueSet(parentMeta: Option[RapidsMeta[_, _, _]]): Boolean = {
+    parentMeta match {
+      case Some(aggExprMeta: GpuAggregateExpressionMeta) =>
+        aggExprMeta.parent match {
+          case Some(aggExecMeta: GpuBaseAggregateMeta[_]) =>
+            val aggExec = aggExecMeta.agg
+            val aggExpr = aggExprMeta.wrapped
+            if (aggExec.groupingExpressions.isEmpty) {
+              true
+            } else {
+              aggExpr.mode match {
+                case Partial | Complete =>
+                  aggExpr.filter.isDefined
+                case PartialMerge | Final =>
+                  aggExecMeta.mayHaveFirstLastFilter(aggExpr)
+              }
+            }
+          case _ => true
+        }
+      case _ => true
+    }
+  }
+}
+
 case class FirstRuleMeta(
     a: First,
     override val conf: RapidsConf,
@@ -355,7 +380,8 @@ case class FirstRuleMeta(
     r: DataFromReplacementRule)
   extends AggExprMeta[First](a, conf, p, r) {
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression =
-    GpuFirst(childExprs.head, a.ignoreNulls)
+    GpuFirst(childExprs.head, a.ignoreNulls,
+      !a.ignoreNulls && GpuFirstLastMetaUtils.mayHaveUnsetValueSet(p))
 
   // First does not overflow, so it doesn't need the ANSI check
   override val needsAnsiCheck: Boolean = false
@@ -368,7 +394,8 @@ case class LastRuleMeta(
     r: DataFromReplacementRule)
   extends AggExprMeta[Last](a, conf, p, r) {
   override def convertToGpu(childExprs: Seq[Expression]): GpuExpression =
-    GpuLast(childExprs.head, a.ignoreNulls)
+    GpuLast(childExprs.head, a.ignoreNulls,
+      !a.ignoreNulls && GpuFirstLastMetaUtils.mayHaveUnsetValueSet(p))
 
   // Last does not overflow, so it doesn't need the ANSI check
   override val needsAnsiCheck: Boolean = false
