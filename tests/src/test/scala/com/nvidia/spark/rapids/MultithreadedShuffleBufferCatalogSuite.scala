@@ -16,8 +16,10 @@
 
 package com.nvidia.spark.rapids
 
-import java.io.{File, InputStream}
-import java.nio.channels.ClosedChannelException
+import java.io.{ByteArrayOutputStream, File, InputStream}
+import java.nio.ByteBuffer
+import java.nio.channels.{AsynchronousCloseException, Channels, ClosedByInterruptException, ClosedChannelException, FileChannel}
+import java.nio.file.Path
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
@@ -25,7 +27,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
 import _root_.io.netty.channel.FileRegion
-import com.nvidia.spark.rapids.spill.SpillablePartialFileHandle
+import com.nvidia.spark.rapids.spill.{ClosedPartialFileHandleException, SpillablePartialFileHandle}
 import org.mockito.ArgumentMatchers._
 import org.mockito.Mockito._
 import org.scalatest.BeforeAndAfterEach
@@ -42,10 +44,20 @@ class MultithreadedShuffleBufferCatalogSuite
     extends AnyFunSuite with MockitoSugar with BeforeAndAfterEach {
   import MultithreadedShuffleBufferCatalogSuite.publish
 
+  // Each FileChannel.open in readAt looks up the path, including private retries.
+  private class ReadTrackingFile(file: File) extends File(file.getPath) {
+    var pathLookups = 0
+
+    override def toPath(): Path = {
+      pathLookups += 1
+      super.toPath()
+    }
+  }
+
   private case class FileOnlyPartitionFixture(
       catalog: MultithreadedShuffleBufferCatalog,
       handle: SpillablePartialFileHandle,
-      backingFile: File,
+      backingFile: ReadTrackingFile,
       blockId: ShuffleBlockId,
       batchId: ShuffleBlockBatchId)
 
@@ -278,6 +290,96 @@ class MultithreadedShuffleBufferCatalogSuite
           "no reads completed after unregisterShuffle; the retained buffer was not readable")
         assert(leakedReaders == 0, s"$leakedReaders reader thread(s) did not stop after the test")
         info(s"retained reads survived unregisterShuffle across $iteration iterations")
+    }
+  }
+
+  test("interrupting a local shuffle read leaves a retained Netty transfer readable") {
+    withFileOnlyPartition("skipmerge-interrupt-") { fixture =>
+      val buffer = fixture.catalog.getMergedBuffer(fixture.blockId)
+      val region = buffer.convertToNetty().asInstanceOf[FileRegion]
+      try {
+        Arm.withResource(buffer.createInputStream()) { input =>
+          assert(input.read() == 0)
+          fixture.catalog.unregisterShuffle(fixture.blockId.shuffleId)
+          assert(fixture.backingFile.pathLookups == 1)
+          // Interrupt a read on the shared channel, as cancelling a shuffle reader can do.
+          assertThrows[ClosedByInterruptException] {
+            Thread.currentThread().interrupt()
+            try {
+              input.read()
+            } finally {
+              assert(Thread.interrupted())
+            }
+          }
+          // A private retry would throw the same exception but open another channel.
+          assert(fixture.backingFile.pathLookups == 1)
+        }
+
+        val out = new ByteArrayOutputStream()
+        Arm.withResource(Channels.newChannel(out)) { target =>
+          assert(region.transferTo(target, 0L) == buffer.size())
+        }
+        assert(out.toByteArray.sameElements(partitionBytes))
+
+        // The transfer must replace the closed shared channel and the next read must reuse it.
+        assert(fixture.backingFile.pathLookups == 2)
+        val next = new Array[Byte](1)
+        assert(fixture.handle.readAt(1L, next, 0, 1) == 1)
+        assert(next(0) == 1)
+        assert(fixture.backingFile.pathLookups == 2)
+      } finally {
+        region.release()
+      }
+      assert(fixture.handle.isPhysicallyClosed)
+      assert(!fixture.backingFile.exists())
+    }
+  }
+
+  private val fileChannelField = {
+    val field = classOf[SpillablePartialFileHandle].getDeclaredField("fileChannel")
+    field.setAccessible(true)
+    field
+  }
+
+  test("readAt retries an asynchronously closed shared channel on a private channel") {
+    withFileOnlyPartition("skipmerge-retry-") { fixture =>
+      // Use the real channel state for final isOpen() and close() with either mock maker.
+      val shared = mock[FileChannel](
+        withSettings().useConstructor().defaultAnswer(CALLS_REAL_METHODS))
+      // Simulate a sibling closing the channel after isOpen, partway through the read.
+      when(shared.read(any[ByteBuffer](), anyLong())).thenAnswer(invocation => {
+        invocation.getArgument[ByteBuffer](0).put(0.toByte)
+        throw new AsynchronousCloseException
+      })
+      fileChannelField.set(fixture.handle, Some(shared))
+
+      val bytes = new Array[Byte](5)
+      assert(fixture.handle.readAt(97L, bytes, 1, 3) == 3)
+      assert(bytes.sameElements(Array[Byte](0, 97, 98, 99, 0)))
+      verify(shared).read(any[ByteBuffer](), anyLong())
+      assert(fileChannelField.get(fixture.handle) == Some(shared))
+    }
+  }
+
+  test("readAt rejects a physically closed FILE_ONLY handle") {
+    withFileOnlyPartition("skipmerge-closed-") { fixture =>
+      fixture.handle.close()
+      assertThrows[ClosedPartialFileHandleException] {
+        fixture.handle.readAt(0L, new Array[Byte](1), 0, 1)
+      }
+    }
+  }
+
+  test("readAt rejects a closed handle even if its cached channel is still open") {
+    withFileOnlyPartition("skipmerge-closing-") { fixture =>
+      Arm.withResource(FileChannel.open(fixture.backingFile.toPath)) { channel =>
+        fixture.handle.close()
+        // Simulate close() setting closed before doClose() clears the cached channel.
+        fileChannelField.set(fixture.handle, Some(channel))
+        assertThrows[ClosedPartialFileHandleException] {
+          fixture.handle.readAt(0L, new Array[Byte](1), 0, 1)
+        }
+      }
     }
   }
 
@@ -782,21 +884,24 @@ class MultithreadedShuffleBufferCatalogSuite
     firstFailure
   }
 
+  private def partitionBytes: Array[Byte] = Array.tabulate[Byte](100)(_.toByte)
+
   private def withFileOnlyPartition[T](
       filePrefix: String)(body: FileOnlyPartitionFixture => T): T = {
-    val backingFile = File.createTempFile(filePrefix, ".data")
+    val backingFile = new ReadTrackingFile(File.createTempFile(filePrefix, ".data"))
     try {
       val shuffleId = 1
       val catalog = new MultithreadedShuffleBufferCatalog()
       val handle = SpillablePartialFileHandle.createFileOnly(backingFile)
       try {
-        handle.write(Array.fill[Byte](100)(7.toByte), 0, 100)
+        val data = partitionBytes
+        handle.write(data, 0, data.length)
         handle.finishWrite()
 
         val blockId = ShuffleBlockId(shuffleId, 0L, 0)
         val batchId = ShuffleBlockBatchId(shuffleId, 0L, 0, 1)
         catalog.registerShuffle(shuffleId)
-        publish(catalog, shuffleId, 0L, (0, handle, 0L, 100L))
+        publish(catalog, shuffleId, 0L, (0, handle, 0L, data.length.toLong))
 
         body(FileOnlyPartitionFixture(catalog, handle, backingFile, blockId, batchId))
       } finally {
