@@ -16,10 +16,17 @@
 
 package org.apache.iceberg.spark.source
 
+import scala.collection.JavaConverters._
+import scala.collection.mutable
+import scala.util.control.NonFatal
+
 import com.nvidia.spark.rapids.RapidsConf
+import com.nvidia.spark.rapids.filecache.FileCacheLocalityManager
+import com.nvidia.spark.rapids.iceberg.ShimUtils
 import org.apache.iceberg.{Schema, SchemaParser}
 
 import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition}
 import org.apache.spark.util.SerializableConfiguration
@@ -27,7 +34,8 @@ import org.apache.spark.util.SerializableConfiguration
 class GpuSparkInputPartition(val cpuPartition: InputPartition,
     rapidsConf: RapidsConf,
     val hadoopConf: Broadcast[SerializableConfiguration],
-    val expectedSchemaStr: String) extends
+    val expectedSchemaStr: String,
+    useCacheLocations: Boolean) extends
   InputPartition with HasPartitionKey with Serializable {
 
   private val cpuPartitionWithKey: HasPartitionKey = cpuPartition match {
@@ -62,11 +70,53 @@ class GpuSparkInputPartition(val cpuPartition: InputPartition,
   val multiThreadReadNumThreads: Int = rapidsConf.multiThreadReadNumThreads
   val maxNumParquetFilesParallel: Int = rapidsConf.maxNumParquetFilesParallel
 
+  // Resolve hints during partition planning to keep cache lookups off the scheduler thread.
+  @transient private val locations = if (useCacheLocations) {
+    GpuSparkInputPartition.preferredLocations(cpuPartition,
+      file => FileCacheLocalityManager.get.getLocations(file))
+  } else {
+    cpuPartition.preferredLocations()
+  }
 
-  override def preferredLocations(): Array[String] = cpuPartition.preferredLocations()
+  override def preferredLocations(): Array[String] = locations
   override def partitionKey(): InternalRow = cpuPartitionWithKey.partitionKey()
 
   @transient lazy val expectedSchema: Schema = {
     SchemaParser.fromJson(expectedSchemaStr)
+  }
+}
+
+object GpuSparkInputPartition extends Logging {
+  // On EMR, one of Spark Parquet's three location hints is often an S3 wildcard.
+  private val MaxCacheLocations = 2
+
+  /**
+   * The cache advertises whole file names. Weight each candidate
+   * by the bytes of that file assigned to this partition, as Spark does for Parquet splits.
+   */
+  private[source] def preferredLocations(partition: InputPartition,
+      locationsFor: String => Seq[String]): Array[String] = {
+    val weights = mutable.HashMap.empty[String, Long]
+    try {
+      GpuSparkScanAccess.taskGroup(partition).tasks().asScala.foreach { task =>
+        if (task.isFileScanTask) {
+          val range = task.asFileScanTask()
+          locationsFor(ShimUtils.locationOf(range.file())).foreach { host =>
+            if (host != "localhost") {
+              weights(host) = weights.getOrElse(host, 0L) + range.length()
+            }
+          }
+        }
+      }
+    } catch {
+      case NonFatal(e) =>
+        logDebug("Could not determine Iceberg file cache locations", e)
+        weights.clear()
+    }
+    if (weights.isEmpty) {
+      partition.preferredLocations()
+    } else {
+      weights.toSeq.sortBy(_._2).reverse.take(MaxCacheLocations).map(_._1).toArray
+    }
   }
 }

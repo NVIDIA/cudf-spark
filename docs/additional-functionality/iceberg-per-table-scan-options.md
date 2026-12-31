@@ -158,3 +158,12 @@ catalog wrapper were not in use.
 - The session-conf lookup happens once per `newScanBuilder(options)` call (a
   single `SparkSession.conf` read per option key) and is cheap; setting many
   per-table overrides has no measurable cost on the scan path.
+
+## File cache locality
+
+With `spark.cudf.filecache.enabled=true`, the GPU reader suggests up to two
+locations per Iceberg input partition. It ranks locations by the total length
+of the partition's data file ranges for which each location has advertised a
+cached file. These are scheduling hints. A cached footer does not guarantee
+that every requested column is present. If no usable cache locations are
+available, Spark receives Iceberg's original preferred locations.
