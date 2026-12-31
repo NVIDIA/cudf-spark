@@ -22,7 +22,13 @@ package org.apache.spark.sql.rapids.shims
 
 import java.util.concurrent.{CountDownLatch, FutureTask, TimeUnit}
 
-import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuOverrides, GpuSemaphore, NoopMetric, RapidsConf, RapidsMeta, ScalableTaskCompletion, TaskRegistryTracker}
+import scala.jdk.CollectionConverters._
+
+import ai.rapids.cudf.HostMemoryBuffer
+import com.google.common.util.concurrent.Uninterruptibles
+import com.nvidia.spark.rapids.{GpuColumnarBatchSerializer, GpuMetric, GpuOverrides, GpuSemaphore,
+  NoopMetric, RapidsConf, RapidsMeta, ScalableTaskCompletion, SerializedTableColumn,
+  TaskRegistryTracker}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.RapidsConf.ShuffleKudoMode
 import com.nvidia.spark.rapids.jni.{RmmSpark, RmmSparkThreadState, ThreadStateRegistry}
@@ -53,6 +59,14 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
   private implicit val signaler: Signaler = ThreadSignaler
   private val channel = classOf[PipelinedChannelShuffleManager].getName
   private val streaming = classOf[StreamingShuffleManager].getName
+
+  private def liveReaderThreads(): Int = Thread.getAllStackTraces.keySet().asScala.count(t =>
+    t.isAlive && t.getName.startsWith("pipelined shuffle reader"))
+
+  private def newHostBatch(rows: Int): (ColumnarBatch, HostMemoryBuffer) = {
+    val buf = HostMemoryBuffer.allocate(64, false)
+    (new ColumnarBatch(Array(new SerializedTableColumn(null, buf)), rows), buf)
+  }
 
   private def withSpark(manager: String, gpu: Boolean = false)(f: SparkSession => Unit): Unit = {
     if (gpu) assume(!sys.env.get("CUDA_VISIBLE_DEVICES").contains(""), "requires a visible GPU")
@@ -179,6 +193,119 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
     }
   }
 
+  test("reducer validates single-partition bounds without integer wraparound") {
+    assert(PipelinedShuffleShims.reducer(CoalescedPartitionSpec(0, 1)).contains(0))
+    assert(PipelinedShuffleShims.reducer(
+      CoalescedPartitionSpec(Int.MaxValue - 1, Int.MaxValue)).contains(Int.MaxValue - 1))
+    Seq(CoalescedPartitionSpec(Int.MaxValue, Int.MinValue),
+      CoalescedPartitionSpec(Int.MaxValue, Int.MaxValue), CoalescedPartitionSpec(3, 5),
+      CoalescedPartitionSpec(3, 3), CoalescedPartitionSpec(-1, 0),
+      CoalescedPartitionSpec(Int.MinValue, Int.MinValue + 1),
+      PartialReducerPartitionSpec(0, 0, 1, 0L)
+    ).foreach(spec => assert(PipelinedShuffleShims.reducer(spec).isEmpty, s"accepted $spec"))
+  }
+
+  test("short-circuit, completed, and interrupted tasks before hasNext spawn zero threads") {
+    var hasNextCalls = 0
+    val input = new Iterator[ColumnarBatch] {
+      override def hasNext: Boolean = {
+        hasNextCalls += 1
+        fail("unexpected input.hasNext")
+      }
+      override def next(): ColumnarBatch = fail("unexpected input.next")
+    }
+    val shortCircuitTc = new MockTaskContext(1L, 0)
+    val shortCircuitIt = new PipelinedShuffleShims.PipelinedBatches(shortCircuitTc, input)
+    assert(hasNextCalls == 0 && liveReaderThreads() == 0)
+    shortCircuitTc.markTaskComplete()
+    assert(!shortCircuitIt.hasNext && hasNextCalls == 0 && liveReaderThreads() == 0)
+
+    val completedTc = new MockTaskContext(2L, 0)
+    completedTc.markTaskComplete()
+    assert(!new PipelinedShuffleShims.PipelinedBatches(completedTc, input).hasNext)
+    assert(hasNextCalls == 0 && liveReaderThreads() == 0)
+
+    @volatile var taskInterrupted = false
+    val interruptedTc = new MockTaskContext(3L, 0) {
+      override def isInterrupted(): Boolean = taskInterrupted
+    }
+    val interruptedIt = new PipelinedShuffleShims.PipelinedBatches(interruptedTc, input)
+    taskInterrupted = true
+    assert(!interruptedIt.hasNext && hasNextCalls == 0 && liveReaderThreads() == 0)
+    interruptedTc.markTaskComplete()
+    assert(hasNextCalls == 0 && liveReaderThreads() == 0)
+  }
+
+  test("early close and task completion reclaim pendingBatch and late HostMemoryBuffer") {
+    val tc0 = new MockTaskContext(7L, 0)
+    val earlyGate = new CountDownLatch(1)
+    val earlyHost = newHostBatch(3)
+    val it0 = new PipelinedShuffleShims.PipelinedBatches(tc0, Iterator.tabulate(2) { i =>
+      if (i == 0) earlyHost._1 else {
+        earlyGate.await(10, TimeUnit.SECONDS)
+        new ColumnarBatch(Array.empty, 0)
+      }
+    })
+    try {
+      assert(it0.hasNext)
+      assert(Thread.getAllStackTraces.keySet().asScala.exists(
+        _.getName == "pipelined shuffle reader for task 7"))
+      it0.close()
+      assert(!tc0.isCompleted() && earlyHost._2.getRefCount == 0 && !it0.hasNext)
+      assertResult(0)(liveReaderThreads())
+    } finally tc0.markTaskComplete()
+
+    val tc1 = new MockTaskContext(1L, 0)
+    val secondGate = new CountDownLatch(1)
+    val prefetched = newHostBatch(4)
+    val it1 = new PipelinedShuffleShims.PipelinedBatches(tc1, Iterator.tabulate(2) { i =>
+      if (i == 0) prefetched._1 else {
+        secondGate.await(10, TimeUnit.SECONDS)
+        new ColumnarBatch(Array.empty, 0)
+      }
+    })
+    try {
+      assert(prefetched._2.getRefCount == 1 && liveReaderThreads() == 0)
+      assert(it1.hasNext && prefetched._2.getRefCount == 1 && liveReaderThreads() == 1)
+    } finally tc1.markTaskComplete()
+    assert(prefetched._2.getRefCount == 0 && !it1.hasNext && liveReaderThreads() == 0)
+
+    val tc2 = new MockTaskContext(2L, 0)
+    val inNext = new CountDownLatch(1)
+    val allowReturn = new CountDownLatch(1)
+    val inFlightBuf = HostMemoryBuffer.allocate(64, false)
+    @volatile var producerThread: Thread = null
+    @volatile var closedBy: Thread = null
+    val lateBatch = new ColumnarBatch(Array(new SerializedTableColumn(null, inFlightBuf)), 2) {
+      override def close(): Unit = {
+        closedBy = Thread.currentThread()
+        super.close()
+      }
+    }
+    val it2 = new PipelinedShuffleShims.PipelinedBatches(tc2, Iterator.single(()).map { _ =>
+      producerThread = Thread.currentThread()
+      inNext.countDown()
+      Uninterruptibles.awaitUninterruptibly(allowReturn)
+      lateBatch
+    })
+    val consumer = new FutureTask[Boolean](() => it2.hasNext)
+    val completer = new Thread(() => tc2.markTaskComplete())
+    try {
+      new Thread(consumer).start()
+      assert(inNext.await(10, TimeUnit.SECONDS))
+      completer.start()
+      eventually(timeout(Span(10, Seconds))) { assert(completer.getState == Thread.State.WAITING) }
+      allowReturn.countDown()
+      assert(!consumer.get(10, TimeUnit.SECONDS))
+      completer.join(10000)
+      assert(!completer.isAlive)
+    } finally {
+      allowReturn.countDown()
+      tc2.markTaskComplete()
+    }
+    assert(inFlightBuf.getRefCount == 0 && (closedBy eq producerThread) && liveReaderThreads() == 0)
+  }
+
   test("hasNext propagates the upstream failure unchanged") {
     val tc = new MockTaskContext(1L, 0)
     val error = new IllegalStateException("upstream")
@@ -190,16 +317,24 @@ class PipelinedShuffleShimsSuite extends AnyFunSuite with TimeLimits with Eventu
     val tc = new MockTaskContext(1L, 0)
     val task = Thread.currentThread()
     val entered = new CountDownLatch(1)
+    var first = true
     var interrupted: Thread = null
-    new PipelinedShuffleShims.PipelinedBatches(tc, Iterator.unfold(()) { _ =>
-      entered.countDown()
-      try new CountDownLatch(1).await(10, TimeUnit.SECONDS)
-      catch { case _: InterruptedException =>
-        eventually(timeout(Span(10, Seconds))) { assert(task.getState == Thread.State.WAITING) }
-        interrupted = Thread.currentThread()
+    val it = new PipelinedShuffleShims.PipelinedBatches(tc, Iterator.unfold(()) { _ =>
+      if (first) {
+        first = false
+        Some((new ColumnarBatch(Array.empty, 0), ()))
+      } else {
+        entered.countDown()
+        try new CountDownLatch(1).await(10, TimeUnit.SECONDS)
+        catch { case _: InterruptedException =>
+          eventually(timeout(Span(10, Seconds))) { assert(task.getState == Thread.State.WAITING) }
+          interrupted = Thread.currentThread()
+        }
+        None
       }
-      None
     })
+    assert(entered.getCount == 1 && liveReaderThreads() == 0)
+    withResource(it.next())(_ => ())
     try assert(entered.await(10, TimeUnit.SECONDS)) finally tc.markTaskComplete()
     assert(interrupted != null && !interrupted.isAlive)
   }
