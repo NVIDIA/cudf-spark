@@ -35,6 +35,7 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
   private var initializedBroadcastCache:
       Option[ExecutorBroadcastCache[SpillableColumnarBatch]] = None
   private var broadcastCacheClosed = false
+  private val broadcastCacheCloseLock = new Object
 
   protected def createBroadcastCache(): ExecutorBroadcastCache[SpillableColumnarBatch] =
     new ExecutorBroadcastCache[SpillableColumnarBatch](owned => {
@@ -88,15 +89,20 @@ class GpuShuffleEnv(rapidsConf: RapidsConf) extends Logging {
   }
 
   private[rapids] def closeBroadcastCacheAndThen(cleanup: => Unit): Unit = {
-    val cache = synchronized {
-      broadcastCacheClosed = true
-      val initialized = initializedBroadcastCache
-      initializedBroadcastCache = None
-      initialized
-    }
     Utils.tryWithSafeFinally {
-      cache.foreach(_.close())
+      // In local mode shuffle stop and executor shutdown can race. The second caller must
+      // wait for disposal, not just detachment, before tearing down device memory.
+      broadcastCacheCloseLock.synchronized {
+        val cache = synchronized {
+          broadcastCacheClosed = true
+          val initialized = initializedBroadcastCache
+          initializedBroadcastCache = None
+          initialized
+        }
+        cache.foreach(_.close())
+      }
     } {
+      // Cleanup can itself stop the shuffle manager. Keep it outside both locks.
       cleanup
     }
   }
