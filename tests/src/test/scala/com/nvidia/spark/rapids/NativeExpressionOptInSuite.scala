@@ -115,11 +115,17 @@ class NativeExpressionOptInSuite extends SparkQueryCompareTestSuite
     jsonExprs(plan)
     val proj = collect(plan) { case p: GpuProjectExec => p }.head
     for ((ast, jit) <- Seq((false, false), (true, false), (false, true))) {
-      val flat = GpuBindReferences.bindGpuReferencesTieredNoMetrics(proj.projectList,
-        proj.child.output, proj.conf, enableAst = ast, enableAstJit = jit).exprTiers.flatten
-      assertResult(1)(collectExpressions[GpuMultiGetJsonObject](flat).size)
-      assertResult(classOf[GpuMultiGetJsonObject] +: Seq.fill(17)(classOf[GpuMultiply]))(
-        collectExpressions[GpuNativeExpression](flat).map(_.child.getClass))
+      val tiers = GpuBindReferences.bindGpuReferencesTieredNoMetrics(proj.projectList,
+        proj.child.output, proj.conf, enableAst = ast, enableAstJit = jit).exprTiers
+      assertResult(1)(collectExpressions[GpuMultiGetJsonObject](tiers.flatten).size)
+      val expected = if (jit) {
+        Seq(Seq(classOf[GpuMultiGetJsonObject]), Seq.fill(17)(classOf[GpuMultiply]), Nil)
+      } else {
+        Seq(Seq(classOf[GpuMultiGetJsonObject], classOf[GpuMultiply]),
+          Seq.fill(16)(classOf[GpuMultiply]))
+      }
+      assertResult(expected)(tiers.map(
+        collectExpressions[GpuNativeExpression](_).map(_.child.getClass).sortBy(_.getName)))
     }
   }
   test("Native JSON combined tiering, verification, per-expression toggles and EXPLAIN") {
