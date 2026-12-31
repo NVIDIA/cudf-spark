@@ -317,7 +317,9 @@ object GpuSemaphore {
  */
 private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
                                       memoryEstimator: GpuStageMemoryEstimator,
-                                      bubbleTimerMgr: GpuBubbleTimerManager) extends Logging {
+                                      bubbleTimerMgr: GpuBubbleTimerManager,
+                                      val taskMetrics: GpuTaskMetrics)
+    extends Logging {
   /**
    * This holds threads that are not on the GPU yet. Most of the time they are
    * blocked waiting for the semaphore to let them on, but it may hold one
@@ -495,7 +497,7 @@ private final class SemaphoreTaskInfo(val stageId: Int, val taskAttemptId: Long,
       semaphore.release(permitsUsed)
       hasSemaphore = false
       lastReleased = System.nanoTime()
-      GpuTaskMetrics.get.addSemaphoreHoldingTime(lastReleased - lastAcquired)
+      taskMetrics.addSemaphoreHoldingTime(lastReleased - lastAcquired)
       nvtxRange.foreach(_.close())
       nvtxRange = None
     }
@@ -557,7 +559,8 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
     })
     val taskInfo = tasks.computeIfAbsent(taskAttemptId, _ => {
       onTaskCompletion(context, completeTask)
-      new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr)
+      new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr,
+        GpuTaskMetrics.get(context))
     })
     if (taskInfo.tryAcquire(semaphore, taskAttemptId)) {
       GpuDeviceManager.initializeFromTask()
@@ -578,7 +581,7 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
   def acquireIfNecessary(context: TaskContext): Unit = {
     // Make sure that the thread/task is registered before we try and block
     TaskRegistryTracker.registerThreadForRetry()
-    GpuTaskMetrics.get.semWaitTime {
+    GpuTaskMetrics.get(context).semWaitTime {
       val stageId = context.stageId()
       val stageEstimate = stageEstimators.computeIfAbsent(stageId, _ => {
         new GpuStageMemoryEstimator(stageId,
@@ -588,7 +591,8 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
       val taskAttemptId = context.taskAttemptId()
       val taskInfo = tasks.computeIfAbsent(taskAttemptId, _ => {
         onTaskCompletion(context, completeTask)
-        new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr)
+        new SemaphoreTaskInfo(stageId, taskAttemptId, stageEstimate, bubbleTimerMgr,
+          GpuTaskMetrics.get(context))
       })
       taskInfo.blockUntilReady(semaphore)
       GpuDeviceManager.initializeFromTask()
@@ -599,9 +603,10 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
   def releaseIfNecessary(context: TaskContext): Unit = {
     NvtxRegistry.RELEASE_GPU {
       val taskAttemptId = context.taskAttemptId()
-      GpuTaskMetrics.get.updateRetry(taskAttemptId)
-      GpuTaskMetrics.get.updateFootprint(taskAttemptId)
       val taskInfo = tasks.get(taskAttemptId)
+      val metrics = if (taskInfo != null) taskInfo.taskMetrics else GpuTaskMetrics.get(context)
+      metrics.updateRetry(taskAttemptId)
+      metrics.updateFootprint(taskAttemptId)
       if (taskInfo != null) {
         taskInfo.releaseSemaphore(semaphore)
       }
@@ -610,13 +615,13 @@ private final class GpuSemaphore(val maxConcurrentGpuTasksLimit: Int) extends Lo
 
   def completeTask(context: TaskContext): Unit = {
     val taskAttemptId = context.taskAttemptId()
-    GpuTaskMetrics.get.updateRetry(taskAttemptId)
-    GpuTaskMetrics.get.updateMaxMemory(taskAttemptId)
-    GpuTaskMetrics.get.updateFootprint(taskAttemptId)
     val refs = tasks.remove(taskAttemptId)
     if (refs == null) {
       throw new IllegalStateException(s"Completion of unknown task $taskAttemptId")
     }
+    refs.taskMetrics.updateRetry(taskAttemptId)
+    refs.taskMetrics.updateMaxMemory(taskAttemptId)
+    refs.taskMetrics.updateFootprint(taskAttemptId)
     refs.releaseSemaphore(semaphore)
     val estimator = stageEstimators.get(refs.stageId)
     if (estimator != null) {
