@@ -371,7 +371,8 @@ case class GpuLowShuffleMergeCommand(
       matchedClauses,
       notMatchedClauses,
       notMatchedBySourceClauses,
-      deltaTxn.metadata.partitionColumns.nonEmpty)
+      deltaTxn.metadata.partitionColumns.nonEmpty,
+      performedSecondSourceScan = true)
     recordDeltaEvent(targetDeltaLog, "delta.dml.merge.stats", data = stats)
 
 
