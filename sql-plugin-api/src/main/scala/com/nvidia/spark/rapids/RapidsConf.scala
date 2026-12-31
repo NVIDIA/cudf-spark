@@ -593,6 +593,7 @@ class RapidsConf(rawConf: Map[String, String]) {
   lazy val isWindowUnboundedAggEnabled: Boolean = get(ENABLE_WINDOW_UNBOUNDED_AGG)
 
   lazy val isWindowGroupLimitOptEnabled: Boolean = get(ENABLE_WINDOW_GROUP_LIMIT_OPT)
+  lazy val isPartialWindowGroupLimitEnabled: Boolean = get(ENABLE_PARTIAL_WINDOW_GROUP_LIMIT)
 
   lazy val isFloatAggEnabled: Boolean = get(ENABLE_FLOAT_AGG)
 
