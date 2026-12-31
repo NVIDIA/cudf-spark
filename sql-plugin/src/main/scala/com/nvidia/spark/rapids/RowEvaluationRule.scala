@@ -16,7 +16,9 @@
 
 package com.nvidia.spark.rapids
 
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, AttributeReference, BinaryComparison, BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor, Cast, Concat, Contains, EndsWith, Expression, IsNotNull, IsNull, Length, Literal, Multiply, Not, Or, RegExpExtract, RegExpReplace, Remainder, RLike, StartsWith, Subtract}
+import com.nvidia.spark.rapids.shims.TryModeShim
+
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, AttributeReference, BinaryArithmetic, BinaryComparison, BitwiseAnd, BitwiseNot, BitwiseOr, BitwiseXor, Cast, Concat, Contains, EndsWith, Expression, IsNotNull, IsNull, Length, Literal, Multiply, Not, Or, RegExpExtract, RegExpReplace, Remainder, RLike, StartsWith, Subtract}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, SinglePartition}
 import org.apache.spark.sql.execution.{CollectLimitExec, FileSourceScanExec, FilterExec, GlobalLimitExec, LocalLimitExec, ProjectExec, RangeExec, SortExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -66,6 +68,13 @@ private[rapids] object RowEvaluationRule {
     case _ => false
   }
 
+  // Spark stores the mode on the expression, but GPU integer arithmetic also uses
+  // the session setting. Neither side may throw on a row the consumer would skip.
+  private def safeArithmetic(a: BinaryArithmetic): Boolean = {
+    integralTypes.contains(a.dataType) && !SQLConf.get.ansiEnabled &&
+      TryModeShim.getEvalMode(a) == GpuEvalMode.LEGACY
+  }
+
   // Determinism alone doesn't exclude errors (for example an ANSI cast). Check the
   // same total operations for filters and projections, including every operand. Keep
   // unknown operations on rows even when there is no physical LIMIT (executeTake).
@@ -74,8 +83,9 @@ private[rapids] object RowEvaluationRule {
       case _: AttributeReference | _: Literal | _: Alias => true
       case _: BinaryComparison | _: And | _: Or | _: Not | _: IsNull | _: IsNotNull => true
       case _: BitwiseAnd | _: BitwiseOr | _: BitwiseXor | _: BitwiseNot => true
-      case _: Add | _: Subtract | _: Multiply =>
-        integralTypes.contains(e.dataType) && !SQLConf.get.ansiEnabled
+      case a: Add => safeArithmetic(a)
+      case s: Subtract => safeArithmetic(s)
+      case m: Multiply => safeArithmetic(m)
       case r: Remainder => integralTypes.contains(r.dataType) && (r.right match {
         case Literal(n: Number, _) => n.longValue() != 0L
         case _ => false
@@ -98,6 +108,19 @@ private[rapids] object RowEvaluationRule {
     supported && e.children.forall(safe(_, drained))
   }
 
+  // A GPU Range generates a whole batch before the first row reaches LIMIT. Prefer
+  // streaming when the requested prefix fits at least four times in one such batch.
+  private def largeReadAhead(consumer: Plan, range: RangeExec): Boolean = {
+    val limit = consumer.parent.map(_.wrapped) match {
+      case Some(c: CollectLimitExec) => c.limit
+      case Some(l: LocalLimitExec) => l.limit
+      case _ => -1
+    }
+    val rows = 4L * limit
+    limit > 0 && rows <= math.min(consumer.conf.gpuTargetBatchSizeBytes / 8, Int.MaxValue) &&
+      range.numElements >= BigInt(rows) * range.numSlices
+  }
+
   private def canFilterInBatches(consumer: Plan, filter: Plan, source: Plan): Boolean = {
     // A partial hash aggregate drains the projection before shuffling its results.
     // For a streaming consumer even Spark Parquet batches can be prefetched before
@@ -117,7 +140,7 @@ private[rapids] object RowEvaluationRule {
           f.condition.isInstanceOf[BinaryComparison]
         }
         worthwhile && (source.wrapped match {
-          case _: RangeExec => gpuEligible(source)
+          case r: RangeExec => gpuEligible(source) && !largeReadAhead(consumer, r)
           case scan: FileSourceScanExec =>
             drained && scan.supportsColumnar &&
               scan.relation.fileFormat.isInstanceOf[ParquetFileFormat]
@@ -207,7 +230,10 @@ private[rapids] object RowEvaluationRule {
       case _: ProjectExec | _: FilterExec | _: HashAggregateExec | _: ShuffleExchangeExec |
            _: SortExec | _: CollectLimitExec | _: GlobalLimitExec | _: LocalLimitExec =>
         meta.parent.forall {
-          case p: SparkPlanMeta[_] => checkConsumers(p, pin, keepRows && !canResume)
+          case p: SparkPlanMeta[_] =>
+            // CollectLimit checked its child before this rule pinned it to rows.
+            val resume = canResume && !p.wrapped.isInstanceOf[CollectLimitExec]
+            checkConsumers(p, pin, keepRows && !resume)
           case _ => false
         }
       case _ => false

@@ -21,12 +21,13 @@ import com.nvidia.spark.rapids.shims.ShimSparkPlan
 import org.apache.spark.rapids.shims.GpuShuffleExchangeExec
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.Attribute
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, BinaryArithmetic, GreaterThan, Literal, Multiply, Subtract}
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Range}
 import org.apache.spark.sql.catalyst.plans.physical.{IdentityBroadcastMode, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.execution.{LocalLimitExec, ProjectExec, RangeExec, SparkPlan}
+import org.apache.spark.sql.execution.{FilterExec, LocalLimitExec, ProjectExec, RangeExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, REPARTITION_BY_NUM, ShuffleExchangeExec}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.execution.GpuBroadcastExchangeExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -75,6 +76,61 @@ class SparkPlanMetaSuite extends SparkQueryCompareTestSuite {
       assert(meta.canThisBeReplaced == (mode == "enabled"))
       assert(project.getTagValue(RapidsMeta.gpuSupportedTag)
         .exists(_.contains("row evaluation")) == (mode != "enabled"))
+    }
+  }
+
+  test("local limit read-ahead depends on both range partition size and batch size") {
+    def check(rows: Long, batchBytes: Int, expectGpu: Boolean): Unit = {
+      val range = RangeExec(Range(0L, rows, 1L, Some(4)))
+      val filter = FilterExec(GreaterThan(range.output.head, Literal(0L)), range)
+      val project = ProjectExec(filter.output, filter)
+      val conf = new RapidsConf(Map(RapidsConf.GPU_BATCH_SIZE_BYTES.key -> batchBytes.toString))
+      val meta = GpuOverrides.wrapPlan(LocalLimitExec(2, project), conf, None)
+      val consumer = meta.childPlans.head
+      consumer.requireRowEvaluation("row evaluation")
+      meta.tagForGpu()
+
+      val input = consumer.childPlans.head
+      assert(!consumer.canThisBeReplaced)
+      assert(input.canThisBeReplaced == expectGpu)
+      assert(input.childPlans.head.canThisBeReplaced == expectGpu)
+    }
+    // For LIMIT 2, eight longs must fit in both the first partition and the batch.
+    check(32L, 64, expectGpu = false)
+    check(31L, 64, expectGpu = true)
+    check(32L, 63, expectGpu = true)
+  }
+
+  test("resuming GPU arithmetic requires both the expression and the session to be non-ANSI") {
+    def withAnsi[T](enabled: Boolean)(body: => T): T = {
+      val conf = new SQLConf()
+      conf.setConfString("spark.sql.ansi.enabled", enabled.toString)
+      SQLConf.withExistingConf(conf)(body)
+    }
+
+    for {
+      expressionAnsi <- Seq(false, true)
+      sessionAnsi <- Seq(false, true)
+    } {
+      val input = RangeExec(Range(0L, 10L, 1L, Some(1)))
+      val id = input.output.head
+      val one = Literal(1L)
+      val expressions = withAnsi(expressionAnsi) {
+        Seq[BinaryArithmetic](Add(id, one), Subtract(id, one), Multiply(id, one))
+      }
+      withAnsi(sessionAnsi) {
+        expressions.foreach { expr =>
+          val consumer = ProjectExec(input.output, input)
+          val exchange = ShuffleExchangeExec(SinglePartition, consumer, REPARTITION_BY_NUM)
+          val project = ProjectExec(Seq(Alias(expr, "v")()), exchange)
+          val meta = GpuOverrides.wrapPlan(project, new RapidsConf(Map.empty[String, String]), None)
+          meta.childPlans.head.childPlans.head.requireRowEvaluation("row evaluation")
+          meta.tagForGpu()
+          assert(!meta.childPlans.head.canThisBeReplaced)
+          assert(meta.canThisBeReplaced == (!sessionAnsi && !expressionAnsi),
+            s"$expr, expression ANSI=$expressionAnsi, session ANSI=$sessionAnsi")
+        }
+      }
     }
   }
 

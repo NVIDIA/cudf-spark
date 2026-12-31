@@ -246,6 +246,26 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
     }
   }
 
+  test("a small collect limit stops a large range before generating a GPU batch") {
+    val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", "false")
+      .set(RapidsConf.GPU_BATCH_SIZE_BYTES.key, "1g")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key, "CollectLimitExec,ProjectExec,FilterExec,RangeExec")
+    def query(spark: SparkSession): DataFrame =
+      spark.range(0, 10000000, 1, 1).where("id > 0")
+        .selectExpr("substring_index('a_b', '_', if(id <= 2, 1, -2147483648))").limit(2)
+
+    val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+    assert(expected == List(Row("a"), Row("a")))
+    withGpuSparkSession(spark => {
+      val df = query(spark)
+      assert(df.collect().toList == expected)
+      val plan = df.queryExecution.executedPlan
+      assertRowPlan(plan)
+      val range = TestUtils.findOperator(plan, _.isInstanceOf[RangeExec]).get
+      assert(range.metrics("numOutputRows").value == 3L)
+    }, conf)
+  }
+
   test("a batch filter cannot evaluate an ANSI cast beyond the requested rows") {
     val conf = minCountFilterConf
       .set("spark.sql.adaptive.enabled", "false")
@@ -546,28 +566,37 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
       def query(spark: SparkSession): DataFrame =
         minCountFilter(spark).repartition(2).selectExpr("id + 1 as v")
 
-      // Draining this particular filter must evaluate the third row and throw.
-      def checkFailure(spark: SparkSession): Unit = {
-        val error = intercept[Exception](query(spark).collect())
-        assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null)
-          .exists(_.isInstanceOf[NegativeArraySizeException]), error)
+      // Before SPARK-58443, negating Int.MinValue overflows when Spark reaches row 3.
+      // On fixed runtimes that row is filtered out. Reject every other error or result.
+      def collectRows(df: DataFrame): Option[List[Long]] = {
+        try {
+          Some(df.collect().map(_.getLong(0)).sorted.toList)
+        } catch {
+          case e: Exception if Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+              .exists(_.isInstanceOf[NegativeArraySizeException]) => None
+        }
       }
       def valid(spark: SparkSession): DataFrame = spark.range(0, 2, 1, 1)
         .where(s"$minCountOnThirdRow is null").repartition(2).selectExpr("id + 1 as v")
       val expected = withCpuSparkSession(spark => {
-        checkFailure(spark)
-        valid(spark).collect().toSet
+        val result = collectRows(query(spark))
+        assert(result.orElse(collectRows(valid(spark))).contains(List(1L, 2L)))
+        result
       }, conf)
-      assert(expected == Set(Row(1L), Row(2L)))
       withGpuSparkSession(spark => {
-        checkFailure(spark)
-        val df = valid(spark)
+        val full = query(spark)
+        assert(collectRows(full) == expected)
+        // A failed query has no completed adaptive plan. Check the same shuffle with
+        // just the two valid rows on those runtimes.
+        val df = if (expected.isDefined) full else valid(spark)
+        if (expected.isEmpty) {
+          assert(collectRows(df).contains(List(1L, 2L)))
+        }
         val plan = df.queryExecution.executedPlan
         if (adaptive) {
           val aqe = plan.asInstanceOf[AdaptiveSparkPlanExec]
           assert(GpuOverrides.probablyGpuPlan(aqe, new RapidsConf(aqe.conf)), aqe)
         }
-        assert(df.collect().toSet == expected)
         ExecutionPlanCaptureCallback.assertContains(plan, "GpuProjectExec")
         val exchange = TestUtils.findOperator(plan, _.isInstanceOf[ShuffleExchangeExec])
           .getOrElse(fail(s"Expected a CPU shuffle:\n$plan"))
@@ -575,6 +604,25 @@ class StringOperatorsSuite extends SparkQueryCompareTestSuite {
         assertRowPlan(exchange)
       }, conf)
     }
+  }
+
+  test("collect limit stays on rows directly above a pinned repartition") {
+    val conf = minCountFilterConf.set("spark.sql.adaptive.enabled", "false")
+      .set("spark.cudf.sql.exec.CollectLimitExec", "true")
+      .set(RapidsConf.TEST_ALLOWED_NONGPU.key,
+        "CollectLimitExec,FilterExec,RangeExec,ShuffleExchangeExec")
+    def query(spark: SparkSession) = spark.range(0, 2, 1, 1)
+      .where(s"$minCountOnThirdRow is null").repartition(2).limit(1)
+
+    val expected = withCpuSparkSession(spark => query(spark).collect().toList, conf)
+    withGpuSparkSession(spark => {
+      val df = query(spark)
+      assert(df.collect().toList == expected)
+      val plan = df.queryExecution.executedPlan
+      ExecutionPlanCaptureCallback.assertContains(plan, "CollectLimitExec")
+      ExecutionPlanCaptureCallback.assertContains(plan, "ShuffleExchangeExec")
+      assertRowPlan(plan)
+    }, conf)
   }
 
   test("a global limit stops on rows before the remaining projection runs on GPU") {
