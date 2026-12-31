@@ -3733,8 +3733,10 @@ def test_sort_aggregate_distinct_offset_preserves_order(conf):
     assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
 
 
-@pytest.mark.skipif(is_databricks_runtime(),
-                    reason='https://github.com/NVIDIA/cudf-spark/issues/17728')
+@pytest.mark.skipif(
+    is_databricks_runtime(),
+    reason="Databricks EliminateSorts treats collect_list as order-irrelevant and removes "
+           "sortWithinPartitions below Aggregate")
 def test_sort_aggregate_collect_list_preserves_order():
     # When replaceHashWithSortAgg plans SortAggregateExec over sortWithinPartitions("k", "v"),
     # RAPIDS must retain the child sort for collect_list and preserve output row order.
