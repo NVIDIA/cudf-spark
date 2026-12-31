@@ -30,10 +30,10 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag, UnaryLike}
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.{ScalarSubquery, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.command.{DataWritingCommand, RunnableCommand}
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.TimeZoneDB
@@ -66,8 +66,44 @@ final class NoRuleDataFromReplacementRule extends DataFromReplacementRule {
 
 object RapidsMeta {
   val gpuSupportedTag = TreeNodeTag[Set[String]]("rapids.gpu.supported")
+  private[rapids] val requiredCpuPlanTag = TreeNodeTag[Set[String]]("rapids.plan.requiresCpu")
   private[rapids] final val NOT_ALL_EXPRS_REPLACEABLE_MSG = "not all expressions can be replaced"
   private[rapids] final val CANNOT_CONVERT_TO_GPU_MSG = "Cannot be converted to GPU"
+
+  // Query stages, adaptive plans and reused exchanges hide plans from ordinary children
+  // traversal. Do not visit expression subqueries: their row-execution boundary is separate.
+  private def foreachCpuPlanNode(plan: SparkPlan)(f: SparkPlan => Unit): Unit = {
+    val visited = new java.util.IdentityHashMap[SparkPlan, java.lang.Boolean]()
+    def visit(node: SparkPlan): Unit = {
+      if (visited.put(node, java.lang.Boolean.TRUE) == null) {
+        f(node)
+        node match {
+          case adaptive: AdaptiveSparkPlanExec =>
+            visit(adaptive.inputPlan)
+            visit(adaptive.executedPlan)
+          case stage: QueryStageExec => visit(stage.plan)
+          case reused: ReusedExchangeExec => visit(reused.child)
+          case _ => node.children.foreach(visit)
+        }
+      }
+    }
+    visit(plan)
+  }
+
+  private[rapids] def requireCpuPlan(plan: SparkPlan, because: String): Unit = {
+    foreachCpuPlanNode(plan) { node =>
+      val reasons = node.getTagValue(requiredCpuPlanTag).getOrElse(Set.empty)
+      node.setTagValue(requiredCpuPlanTag, reasons + because)
+    }
+  }
+
+  private[rapids] def requiredCpuPlanReasons(plan: SparkPlan): Set[String] = {
+    val reasons = mutable.Set.empty[String]
+    foreachCpuPlanNode(plan) { node =>
+      reasons ++= node.getTagValue(requiredCpuPlanTag).getOrElse(Set.empty)
+    }
+    reasons.toSet
+  }
 
   def noNeedToReplaceReason(klass: Class[_]) = s"there is no need to replace $klass"
 }
@@ -212,6 +248,20 @@ abstract class RapidsMeta[INPUT <: BASE, BASE, OUTPUT <: BASE](
     // to run any of the child query stages on the GPU
     willNotWorkOnGpu(because)
     childPlans.foreach(_.entirePlanWillNotWork(because))
+  }
+
+  /** Mark the enclosing operator. Its inputs have not yet been tagged for GPU execution. */
+  def requireRowEvaluation(because: String): Unit =
+    parent.foreach(_.requireRowEvaluation(because))
+
+  /** Require row execution for correctness, including when optional plan fallback is off. */
+  final def entirePlanMustRunOnCpu(because: String): Unit = parent match {
+    case Some(ancestor) => ancestor.entirePlanMustRunOnCpu(because)
+    case None => wrapped match {
+      case plan: SparkPlan =>
+        RapidsMeta.requireCpuPlan(plan, because)
+      case _ =>
+    }
   }
 
   final def shouldBeRemoved(because: String): Unit =
@@ -651,6 +701,25 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     rule: DataFromReplacementRule)
   extends RapidsMeta[INPUT, SparkPlan, GpuExec](plan, conf, parent, rule) {
 
+  // A row-sensitive expression is tagged before its input and ancestors. Defer the
+  // decision until the root has checked every operator's configuration and AQE tags.
+  private var rowConsumers = List.empty[(SparkPlanMeta[_], String)]
+
+  override final def requireRowEvaluation(because: String): Unit =
+    registerRowConsumer(this, because)
+
+  private def registerRowConsumer(consumer: SparkPlanMeta[_], reason: String): Unit =
+    parent match {
+      case Some(p: SparkPlanMeta[_]) => p.registerRowConsumer(consumer, reason)
+      case None =>
+        // A wide project may contain the same row-sensitive expression many times.
+        if (!rowConsumers.exists { case (plan, why) => (plan eq consumer) && why == reason }) {
+          val request: (SparkPlanMeta[_], String) = (consumer, reason)
+          rowConsumers = request :: rowConsumers
+        }
+      case _ => entirePlanMustRunOnCpu(reason)
+    }
+
   def tagForExplain(): Unit = {
     if (!canThisBeReplaced) {
       childExprs.foreach(_.recursiveSparkPlanPreventsRunningOnGpu())
@@ -708,8 +777,11 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
   }
 
   def getReasonsNotToReplaceEntirePlan: Set[String] = {
-    val childReasons = childPlans.flatMap(_.getReasonsNotToReplaceEntirePlan)
-    entirePlanExcludedReasons ++ childReasons
+    def optionalReasons(meta: SparkPlanMeta[_]): Set[String] = {
+      meta.entirePlanExcludedReasons ++ meta.childPlans.flatMap(optionalReasons)
+    }
+    val optional = if (conf.allowDisableEntirePlan) optionalReasons(this) else Set.empty[String]
+    RapidsMeta.requiredCpuPlanReasons(wrapped) ++ optional
   }
 
   // For adaptive execution we have to ensure we mark everything properly
@@ -862,6 +934,11 @@ abstract class SparkPlanMeta[INPUT <: SparkPlan](plan: INPUT,
     checkExistingTags()
 
     tagPlanForGpu()
+
+    if (rowConsumers.nonEmpty) {
+      RowEvaluationRule(rowConsumers)
+      rowConsumers = Nil
+    }
   }
 
   /**
