@@ -399,6 +399,42 @@ class AnsiCastOpSuite extends GpuExpressionTestSuite {
     assert(!GpuCast(input, target, ansiMode = false)().hasSideEffects)
   }
 
+  test("ANSI decimal casts have side effects when an overflow is possible") {
+    def check(from: DataType, to: DataType, canOverflow: Boolean): Unit = {
+      val input = GpuBoundReference(0, from, nullable = false)(NamedExpression.newExprId, "input")
+      assert(GpuCast(input, to, ansiMode = true)().hasSideEffects == canOverflow)
+      assert(!GpuCast(input, to, ansiMode = false)().hasSideEffects)
+    }
+
+    check(LongType, DecimalType(1, 0), canOverflow = true)
+    check(LongType, DecimalType(18, 0), canOverflow = true)
+    check(LongType, DecimalType(19, 0), canOverflow = false)
+    check(LongType, DecimalType(19, 1), canOverflow = true)
+    check(LongType, DecimalType(20, 1), canOverflow = false)
+    check(LongType, DecimalType(20, 0), canOverflow = false)
+    // Rounding 9.9 to 10 requires an additional whole digit.
+    check(DecimalType(2, 1), DecimalType(1, 0), canOverflow = true)
+    check(DecimalType(2, 1), DecimalType(2, 0), canOverflow = false)
+    check(ArrayType(IntegerType), ArrayType(DecimalType(9, 0)), canOverflow = true)
+  }
+
+  testSparkResultsAreEqual("ANSI BIGINT to DECIMAL(19, 0) keeps dynamic IN on GPU",
+    spark => {
+      import spark.implicits._
+      Seq((Long.MinValue, Long.MinValue), (Long.MaxValue, Long.MaxValue),
+        (Long.MinValue, Long.MaxValue), (0L, Long.MinValue)).toDF("v", "candidate")
+    }, sparkConf, existClasses = "GpuIn") { frame =>
+    frame.selectExpr("CAST(v AS DECIMAL(19, 0)) IN " +
+      "(CAST(0 AS DECIMAL(19, 0)), CAST(candidate AS DECIMAL(19, 0)))")
+  }
+
+  testSparkResultsAreEqual("ANSI struct cast skips an overflowing sibling field in IF",
+    spark => spark.range(2147483647L, 2147483649L, 1L, 1).toDF(),
+    sparkConf, repart = 0, existClasses = "GpuIf,GpuCast") { frame =>
+    frame.selectExpr("IF(id = 2147483647L, CAST(named_struct('a', id, 'b', id) AS " +
+      "STRUCT<a: DECIMAL(19, 0), b: INT>), NULL)")
+  }
+
   test("ansi_cast whitespace-padded string to decimal overflow") {
     val expected = "cannot be represented as Decimal(3, 0)"
     val castToDecimal = (spark: SparkSession) => {
