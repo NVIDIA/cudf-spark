@@ -39,6 +39,26 @@ def test_tiered_project_with_complex_transform():
     assert_gpu_and_cpu_are_equal_collect(do_project, conf=confs)
 
 
+@pytest.mark.parametrize('projection', [
+    pytest.param(
+        'transform(a, x -> x <> 0 AND 10 / x > 1 AND 10 / x < 5)',
+        id='transform'),
+    pytest.param(
+        'filter(a, x -> x = 0 OR (10 / x > 1 AND 10 / x < 5))',
+        id='filter')])
+def test_tiered_project_with_guarded_division_in_lambda(projection):
+    def do_project(spark):
+        return spark.createDataFrame(
+            [([0, 2, 5, None],), ([1, -1, 10],), (None,)],
+            "a array<int>").selectExpr(projection)
+
+    confs = {
+        'spark.sql.ansi.enabled': 'true',
+        'spark.rapids.sql.tiered.project.enabled': 'true'
+    }
+    assert_gpu_and_cpu_are_equal_collect(do_project, conf=confs)
+
+
 @pytest.mark.parametrize('data_gen, lambda_sql, init_sql', [
     (ArrayGen(IntegerGen(min_val=-100, max_val=100), max_length=8),
         '(acc, x) -> acc + CAST(x as BIGINT)', '0L'),
