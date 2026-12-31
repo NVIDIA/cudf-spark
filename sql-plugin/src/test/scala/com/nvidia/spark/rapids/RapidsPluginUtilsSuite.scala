@@ -59,6 +59,28 @@ class RapidsPluginUtilsSuite extends AnyFunSuite {
     }
   }
 
+  test("CPU task slots preserve exact fractional amounts and bounded capacity") {
+    val cases = Table(
+      ("cores", "taskCpus", "expected"),
+      (4, "1", 4),
+      (4, " 1 ", 4),
+      (4, "2", 2),
+      (4, "0.5", 8),
+      (4, " \t0.5\n ", 8),
+      (4, "1.5", 2),
+      (1, "0.1", 10),
+      (1, "1.000000001", 0),
+      (4, "5", 0),
+      (4, "0", 4),
+      (4, "-1", 4),
+      (Int.MaxValue, "0.000000001", Int.MaxValue))
+    forAll(cases) { (cores, taskCpus, expected) =>
+      val conf = new SparkConf(false).set("spark.task.cpus", taskCpus)
+      assert(RapidsPluginUtils.getTaskSlots(conf, cores) === expected)
+    }
+    assert(RapidsPluginUtils.getTaskSlots(new SparkConf(false), 4) === 4)
+  }
+
   test("shuffle manager auto-configuration follows Spark initialization support") {
     val conf = new SparkConf(false)
 

@@ -25,7 +25,7 @@ package org.apache.spark.sql.execution.datasources
 
 import java.util.Date
 
-import com.nvidia.spark.rapids.{DataFromReplacementRule, GpuExec, GpuMetric, RapidsConf, RapidsMeta, SparkPlanMeta}
+import com.nvidia.spark.rapids.{DataFromReplacementRule, GpuExec, GpuMetric, GpuSortExec, RapidsConf, RapidsMeta, SparkPlanMeta}
 import com.nvidia.spark.rapids.shims.ShimUnaryExecNode
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.mapreduce.{TaskAttemptContext, TaskAttemptID, TaskID, TaskType}
@@ -72,7 +72,7 @@ class GpuWriteFilesMeta(
       writeFilesExec.options,
       writeFilesExec.staticPartitions,
       conf.outputDebugDumpPrefix
-    )
+    )(GpuSortExec.materializeSortOrder(writeFilesExec.child.outputOrdering))
   }
 }
 
@@ -86,7 +86,10 @@ case class GpuWriteFilesExec(
     bucketSpec: Option[BucketSpec],
     options: Map[String, String],
     staticPartitions: TablePartitionSpec,
-    baseOutputDebugPath: Option[String]) extends ShimUnaryExecNode with GpuExec {
+    baseOutputDebugPath: Option[String])(
+    val cpuChildOrdering: Seq[SortOrder] = Nil) extends ShimUnaryExecNode with GpuExec {
+
+  override def otherCopyArgs: Seq[AnyRef] = cpuChildOrdering :: Nil
 
   override def output: Seq[Attribute] = Seq.empty
 

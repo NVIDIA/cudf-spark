@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2025 NVIDIA CORPORATION.
+ * Copyright (c) 2019-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -60,6 +60,7 @@ class HashSortOptimizeSuite extends SparkQueryCompareTestSuite with FunSuiteWith
     assert(gse.children.length == 1)
     assert(!gse.global)
     assert(gse.sortType == SortEachBatch)
+    assert(gse.outputOrdering.isEmpty)
     val sortChild = gse.children.head
     assertResult(joinNode) { sortChild }
   }

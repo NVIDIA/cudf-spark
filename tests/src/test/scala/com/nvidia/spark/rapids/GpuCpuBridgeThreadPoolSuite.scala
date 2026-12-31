@@ -19,6 +19,9 @@ package com.nvidia.spark.rapids
 import java.util.concurrent.Callable
 
 import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.prop.TableDrivenPropertyChecks._
+
+import org.apache.spark.SparkConf
 
 class GpuCpuBridgeThreadPoolSuite extends AnyFunSuite {
 
@@ -60,5 +63,30 @@ class GpuCpuBridgeThreadPoolSuite extends AnyFunSuite {
 
   test("CPU bridge keeps a below-threshold batch sequential") {
     assert(GpuCpuBridgeThreadPool.getSubBatchCount(499999) === 1)
+  }
+
+  test("CPU bridge default thread pool size caps fractional task CPUs at estimated cores") {
+    val cases = Table(
+      ("cores", "taskCpus", "expected"),
+      (8, "1", 8),
+      (8, "2", 4),
+      (8, "1.5", 5),
+      (8, "0.5", 8),
+      (8, "0.01", 8),
+      (8, "16", 1))
+    forAll(cases) { (cores, taskCpus, expected) =>
+      val conf = new SparkConf(false)
+        .setMaster(s"local[$cores]")
+        .set("spark.task.cpus", taskCpus)
+      assert(GpuCpuBridgeThreadPool.getThreadPoolSize(conf) === expected)
+    }
+  }
+
+  test("CPU bridge explicit thread pool size override is preserved") {
+    val conf = new SparkConf(false)
+      .setMaster("local[4]")
+      .set("spark.task.cpus", "0.01")
+      .set(RapidsConf.CPU_BRIDGE_THREAD_POOL_SIZE.key, "12")
+    assert(GpuCpuBridgeThreadPool.getThreadPoolSize(conf) === 12)
   }
 }

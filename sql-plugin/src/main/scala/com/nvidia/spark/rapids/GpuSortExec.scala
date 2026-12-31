@@ -61,11 +61,20 @@ class GpuSortMeta(
       sort.global,
       childPlans.head.convertIfNeeded(),
       if (conf.stableSort) FullSortSingleBatch else OutOfCoreSort
-    )(sort.sortOrder)
+    )(GpuSortExec.materializeSortOrder(sort.sortOrder))
   }
 }
 
 object GpuSortExec {
+  /**
+   * Ensure `SortOrder` sequences and their `sameOrderExpressions` are strict `List`s so they
+   * cannot hold Scala `Stream`/`LazyList` instances (produced by Spark 3.5-4.1
+   * `AliasAwareQueryOutputOrdering`) that fail task serialization.
+   */
+  def materializeSortOrder(order: Seq[SortOrder]): Seq[SortOrder] = {
+    order.map(so => so.copy(sameOrderExpressions = so.sameOrderExpressions.toList)).toList
+  }
+
   def targetSize(sqlConf: SQLConf): Long = {
     val batchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sqlConf)
     targetSize(batchSize)
@@ -134,7 +143,11 @@ case class GpuSortExec(
 
   override def output: Seq[Attribute] = child.output
 
-  override def outputOrdering: Seq[SortOrder] = cpuSortOrder
+  // SortEachBatch only orders rows within each batch, not across batches in a partition.
+  override def outputOrdering: Seq[SortOrder] = sortType match {
+    case SortEachBatch => Nil
+    case _ => cpuSortOrder
+  }
 
   // sort performed is local within a given partition so will retain
   // child operator's partitioning

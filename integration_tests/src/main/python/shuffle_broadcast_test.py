@@ -14,6 +14,7 @@
 
 import os
 import re
+from decimal import Decimal
 
 import pytest
 from pyspark import InheritableThread, TaskContext
@@ -760,7 +761,7 @@ def test_driverless_broadcast_independent_builds_overlap():
         configured_max = int(startup.get('spark.cores.max', '0'))
         if configured_max > 0:
             cores = min(cores, configured_max)
-        slots = cores // int(startup.get('spark.task.cpus', '1'))
+        slots = int(Decimal(cores) // Decimal(startup.get('spark.task.cpus', '1')))
     required = os.environ.get('REQUIRE_DRIVERLESS_PARALLEL_BUILD_TEST') == '1'
     if slots < 2:
         reason = 'Parallel-build overlap requires at least two CPU task slots'

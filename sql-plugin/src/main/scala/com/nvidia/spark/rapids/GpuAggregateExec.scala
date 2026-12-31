@@ -40,8 +40,10 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, UnspecifiedDistribution}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.truncatedString
-import org.apache.spark.sql.execution.{ExplainUtils, SortExec, SparkPlan}
+import org.apache.spark.sql.execution.{ExplainUtils, FilterExec, ProjectExec, SortExec, SparkPlan, TakeOrderedAndProjectExec}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ShuffleExchangeLike}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledHashJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.aggregate.{CudfAggregate, GpuAggregateExpression}
 import org.apache.spark.sql.rapids.execution.{GpuBatchSubPartitioner, GpuShuffleMeta, TrampolineUtil}
@@ -1493,9 +1495,12 @@ abstract class GpuTypedImperativeSupportedAggregateExecMeta[INPUT <: BaseAggrega
       case _ => true
     }
 
+  protected def tagPlanBeforeBufferHandling(): Unit = ()
+
   override def tagPlanForGpu(): Unit = {
     super.tagPlanForGpu()
     aggBufTypeOverrideFailure.foreach(willNotWorkOnGpu)
+    tagPlanBeforeBufferHandling()
 
     // If a typedImperativeAggregate function run across CPU and GPU (ex: Partial mode on CPU,
     // Merge mode on GPU), it will lead to a runtime crash. Because aggregation buffers produced
@@ -1930,6 +1935,56 @@ class GpuHashAggregateMeta(
   }
 }
 
+object GpuSortAggregateExecMeta {
+  private val sortSupportedOutputTypes: TypeSig =
+    (pluginSupportedOrderableSig + TypeSig.ARRAY +
+      TypeSig.STRUCT + TypeSig.MAP + TypeSig.BINARY).nested()
+
+  private[rapids] def hasOrderSensitiveAgg(agg: BaseAggregateExec): Boolean =
+    agg.aggregateExpressions.exists { aggExpr =>
+      aggExpr.aggregateFunction match {
+        case _: First | _: Last | _: CollectList => true
+        case _ => false
+      }
+    }
+
+  private def isSameAggregateMerge(
+      childAgg: SortAggregateExec,
+      parentAgg: SortAggregateExec): Boolean = {
+    (parentAgg.child eq childAgg) &&
+      childAgg.aggregateExpressions.nonEmpty &&
+      childAgg.aggregateExpressions.forall(e => e.mode == Partial || e.mode == PartialMerge) &&
+      parentAgg.aggregateExpressions.forall(e => e.mode == Final || e.mode == PartialMerge)
+  }
+
+  /**
+   * Determine whether a SortAggregateExec's outputOrdering may be observed by an ancestor or the
+   * query root. Avoids adding a redundant post-sort when an ancestor discards input ordering.
+   */
+  @tailrec
+  private def needsOutputOrdering(
+      meta: Option[RapidsMeta[_, _, _]],
+      childAgg: SortAggregateExec): Boolean = meta match {
+    case None => true
+    case Some(p: SparkPlanMeta[_]) =>
+      p.wrapped match {
+        case _: ShuffleExchangeLike | _: BroadcastExchangeLike |
+             _: SortExec | _: TakeOrderedAndProjectExec => false
+        case h: HashAggregateExec => hasOrderSensitiveAgg(h)
+        case o: ObjectHashAggregateExec => hasOrderSensitiveAgg(o)
+        case s: SortAggregateExec =>
+          !isSameAggregateMerge(childAgg, s) && hasOrderSensitiveAgg(s)
+        // Hash joins propagate streamedPlan.outputOrdering (for non-FullOuter joins), so keep
+        // walking up to see whether an ancestor or root can observe this ordering.
+        case _: FilterExec | _: ProjectExec |
+             _: ShuffledHashJoinExec | _: BroadcastHashJoinExec =>
+          needsOutputOrdering(p.parent, childAgg)
+        case _ => true
+      }
+    case _ => true
+  }
+}
+
 class GpuSortAggregateExecMeta(
     override val agg: SortAggregateExec,
     conf: RapidsConf,
@@ -1937,43 +1992,106 @@ class GpuSortAggregateExecMeta(
     rule: DataFromReplacementRule)
   extends GpuTypedImperativeSupportedAggregateExecMeta(agg,
     agg.requiredChildDistributionExpressions, conf, parent, rule) {
+
+  private lazy val outputOrderingToPreserve: Seq[SortOrder] = {
+    // Keep only the leading orderings whose expressions only reference attributes present in
+    // agg.outputSet (Spark 3.3 retains unprojected grouping keys in outputOrdering), and
+    // materialize sameOrderExpressions to strict Lists (Spark 3.5-4.1 may hold Stream/LazyList).
+    val outputSet = agg.outputSet
+    agg.outputOrdering.iterator.map { so =>
+      val validExprs = so.children.filter(_.references.subsetOf(outputSet))
+      if (validExprs.nonEmpty) {
+        Some(so.copy(child = validExprs.head, sameOrderExpressions = validExprs.tail.toList))
+      } else {
+        None
+      }
+    }.takeWhile(_.isDefined).flatten.toList
+  }
+
+  private lazy val preserveOutputOrdering: Boolean =
+    outputOrderingToPreserve.nonEmpty && GpuSortAggregateExecMeta.needsOutputOrdering(parent, agg)
+
+  private lazy val outputOrderingMeta: Seq[BaseExprMeta[SortOrder]] =
+    if (preserveOutputOrdering) {
+      outputOrderingToPreserve.map(GpuOverrides.wrapExpr(_, conf, Some(this)))
+    } else {
+      Nil
+    }
+
+  override protected def tagPlanBeforeBufferHandling(): Unit = {
+    if (canThisBeReplaced && preserveOutputOrdering) {
+      val sortRule = GpuOverrides.execs.get(classOf[SortExec])
+      if (!sortRule.exists(r =>
+        conf.isOperatorEnabled(r.confKey, r.incompatDoc.isDefined, r.disabledMsg.isDefined))) {
+        willNotWorkOnGpu(
+          "SortExec is disabled, cannot preserve SortAggregateExec output ordering")
+      } else {
+        outputOrderingMeta.foreach(_.tagForGpu())
+        if (!outputOrderingMeta.forall(_.canThisBeReplaced)) {
+          willNotWorkOnGpu(
+            "output ordering of SortAggregateExec cannot be sorted on GPU")
+        }
+        val unsupported = agg.output.filterNot(a =>
+          GpuSortAggregateExecMeta.sortSupportedOutputTypes.isSupportedByPlugin(a.dataType))
+        if (unsupported.nonEmpty) {
+          willNotWorkOnGpu(
+            s"output types ${unsupported.map(_.dataType).distinct.mkString(", ")} " +
+              "cannot be sorted on GPU to preserve SortAggregateExec output ordering")
+        }
+      }
+    }
+
+    if (canThisBeReplaced) {
+      childPlans.foreach { plan =>
+        if (plan.wrapped.isInstanceOf[SortExec] && !plan.canThisBeReplaced) {
+          willNotWorkOnGpu("one of the preceding SortExec's cannot be replaced")
+        }
+      }
+    }
+  }
+
   override def tagPlanForGpu(): Unit = {
     super.tagPlanForGpu()
 
-    // Make sure this is the last check - if this is SortAggregate, the children can be sorts and we
-    // want to validate they can run on GPU and remove them before replacing this with a
-    // HashAggregate.
+    // Make sure this is the last check - if this is SortAggregate, the children can be sorts and
+    // we only remove them once replacing this with a HashAggregate is finalized (including
+    // TypedImperativeAggregate buffer handling).
     if (canThisBeReplaced) {
       childPlans.foreach { plan =>
         if (plan.wrapped.isInstanceOf[SortExec]) {
-          if (!plan.canThisBeReplaced) {
-            willNotWorkOnGpu("one of the preceding SortExec's cannot be replaced")
+          // But if this includes an order-sensitive aggregate (first, last, or collect_list) and
+          // the sort includes more than what the group by requires we cannot drop the sort. For
+          // example if the group by is on a single key "a", but the ordering is on "a" and "b",
+          // then we have to keep the sort, so that the rows are ordered to take "b" into account
+          // before the aggregate works on it.
+          val shouldRemoveSort = if (GpuSortAggregateExecMeta.hasOrderSensitiveAgg(agg)) {
+            val sortedOrder = plan.wrapped.asInstanceOf[SortExec].sortOrder
+            val groupByRequiredOrdering = agg.requiredChildOrdering.head
+            sortedOrder == groupByRequiredOrdering
           } else {
-            // But if this includes a first or last aggregate and the sort includes more than what
-            // the group by requires we cannot drop the sort. For example
-            // if the group by is on a single key "a", but the ordering is on "a" and "b", then
-            // we have to keep the sort, so that the rows are ordered to take "b" into account
-            // before first/last work on it.
-            val hasFirstOrLast = agg.aggregateExpressions.exists { agg =>
-              agg.aggregateFunction match {
-                case _: First | _: Last => true
-                case _ => false
-              }
-            }
-            val shouldRemoveSort = if (hasFirstOrLast) {
-              val sortedOrder = plan.wrapped.asInstanceOf[SortExec].sortOrder
-              val groupByRequiredOrdering = agg.requiredChildOrdering.head
-              sortedOrder == groupByRequiredOrdering
-            } else {
-              true
-            }
+            true
+          }
 
-            if (shouldRemoveSort) {
-              plan.shouldBeRemoved("replacing sort aggregate with hash aggregate")
-            }
+          if (shouldRemoveSort) {
+            plan.shouldBeRemoved("replacing sort aggregate with hash aggregate")
           }
         }
       }
+    }
+  }
+
+  override def convertToGpu(): GpuExec = {
+    val hashAgg = super.convertToGpu()
+    if (preserveOutputOrdering) {
+      val gpuSortOrder = outputOrderingMeta.map(_.convertToGpu().asInstanceOf[SortOrder])
+      GpuSortExec(
+        gpuSortOrder,
+        global = false,
+        hashAgg,
+        if (conf.stableSort) FullSortSingleBatch else OutOfCoreSort
+      )(outputOrderingToPreserve)
+    } else {
+      hashAgg
     }
   }
 }

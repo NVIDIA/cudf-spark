@@ -16,11 +16,13 @@
 
 package org.apache.spark.sql.rapids
 
+import java.util.Optional
+
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.util.hashing.{MurmurHash3 => ScalaMurmur3Hash}
 
-import ai.rapids.cudf.{ColumnVector => CudfColumnVector, OrderByArg, Scalar, Table}
+import ai.rapids.cudf.{BinaryOp, ColumnVector => CudfColumnVector, ColumnView, DType, OrderByArg, Scalar, Table}
 import com.nvidia.spark.TimingUtils
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
@@ -549,20 +551,77 @@ class GpuDynamicPartitionDataSingleWriter(
     }
   }
 
-  // distinct value sorted the same way the input data is sorted.
-  private def distinctAndSort(t: Table): Table = {
-    val columnIds = 0 until t.getNumberOfColumns
-    withResource(t.groupBy(columnIds: _*).aggregate()) { distinct =>
-      distinct.orderBy(columnIds.map(OrderByArg.asc(_, nullsSmallest)): _*)
+  private def compareAdjacentRows(col: ColumnView, numRows: Int): CudfColumnVector = {
+    withResource(col.splitAsViews(numRows - 1)) { prevViews =>
+      withResource(col.splitAsViews(1)) { currViews =>
+        prevViews(0).binaryOp(BinaryOp.NULL_NOT_EQUALS, currViews(1), DType.BOOL8)
+      }
     }
   }
 
-  // Get the split indexes for t given the keys we want to split on
-  private def splitIndexes(t: Table, keys: Table): Array[Int] = {
-    val nullsSmallestArray = Array.fill[Boolean](t.getNumberOfColumns)(nullsSmallest)
-    val desc = Array.fill[Boolean](t.getNumberOfColumns)(false)
-    withResource(t.upperBound(nullsSmallestArray, keys, desc)) { cv =>
-      GpuColumnVector.toIntArray(cv)
+  private def computeColumnRunDiff(col: ColumnView, numRows: Int): CudfColumnVector = {
+    if (col.getNullCount == numRows) {
+      withResource(Scalar.fromBool(false)) { falseScalar =>
+        CudfColumnVector.fromScalar(falseScalar, numRows - 1)
+      }
+    } else if (col.getType == DType.LIST) {
+      // BinaryType is represented as LIST<UINT8>, which cuDF binaryOp does not accept directly.
+      // Viewing the raw bytes and offsets as STRING compares byte-for-byte with NULL == NULL.
+      withResource(col.getChildColumnView(0)) { dataCol =>
+        withResource(new ColumnView(DType.STRING, col.getRowCount,
+          Optional.of[java.lang.Long](col.getNullCount),
+          dataCol.getData, col.getValid, col.getOffsets)) { strView =>
+          compareAdjacentRows(strView, numRows)
+        }
+      }
+    } else {
+      compareAdjacentRows(col, numRows)
+    }
+  }
+
+  // Compute row indices where adjacent key rows differ (treating NULL == NULL as equal).
+  private def findRunBoundaryIndices(keysTable: Table): Array[Int] = {
+    val numRows = keysTable.getRowCount.toInt
+    val numCols = keysTable.getNumberOfColumns
+    val mask = withResource((0 until numCols).safeMap(i =>
+      computeColumnRunDiff(keysTable.getColumn(i), numRows))) { diffs =>
+      if (diffs.size == 1) {
+        diffs.head.incRefCount()
+      } else {
+        diffs.tail.foldLeft(diffs.head.incRefCount()) { (acc, next) =>
+          withResource(acc)(_.or(next))
+        }
+      }
+    }
+    withResource(mask) { _ =>
+      val rowIds = withResource(Scalar.fromInt(1)) { one =>
+        CudfColumnVector.sequence(one, numRows - 1)
+      }
+      withResource(rowIds) { _ =>
+        withResource(new Table(rowIds)) { rowIdTable =>
+          withResource(rowIdTable.filter(mask)) { filtered =>
+            GpuColumnVector.toIntArray(filtered.getColumn(0))
+          }
+        }
+      }
+    }
+  }
+
+  // Split contiguous key runs regardless of sort direction or null ordering.
+  // Returns (exclusive end indices of each run, one representative key row per run).
+  private def findContiguousKeySplits(keysTable: Table): (Array[Int], Table) = {
+    val numRows = keysTable.getRowCount.toInt
+    if (numRows == 1) {
+      val singleRow = new Table((0 until keysTable.getNumberOfColumns).map(keysTable.getColumn): _*)
+      (Array(1), singleRow)
+    } else {
+      val boundaries = findRunBoundaryIndices(keysTable)
+      val splitIds = boundaries :+ numRows
+      val keyRowIndices = 0 +: boundaries
+      val runKeysTable = withResource(CudfColumnVector.fromInts(keyRowIndices: _*)) { gatherMap =>
+        keysTable.gather(gatherMap)
+      }
+      (splitIds, runKeysTable)
     }
   }
 
@@ -579,42 +638,43 @@ class GpuDynamicPartitionDataSingleWriter(
    * paths and bucket ids to use to write each partition and(or) bucket file.
    */
   private def splitBatchByKeyAndClose(batch: ColumnarBatch): Array[SplitPack] = {
-    if (hasFloatingPartition) {
-      val input = closeOnExcept(batch) { _ =>
-        SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
-      }
-      return withRetryNoSplit(input) { scb =>
+    if (batch.numRows() == 0) {
+      return withResource(batch)(_ => Array.empty[SplitPack])
+    }
+    val input = closeOnExcept(batch) { _ =>
+      SpillableColumnarBatch(batch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY)
+    }
+    withRetryNoSplit(input) { scb =>
+      if (hasFloatingPartition) {
         splitFloatingPartitionBatchAndClose(scb.getColumnarBatch())
+      } else {
+        splitNonFloatingPartitionBatchAndClose(scb.getColumnarBatch())
       }
     }
+  }
+
+  private def splitNonFloatingPartitionBatchAndClose(batch: ColumnarBatch): Array[SplitPack] = {
     val (keysCb, dataCb) = withResource(batch) { _ =>
       closeOnExcept(getDataColumnsAsBatch(batch)) { data =>
         (getKeysBatch(batch), data)
       }
     }
     val (keyHostCb, splitIds) = closeOnExcept(dataCb) { _ =>
-      val (splitIds, distinctKeysTbl, keysCbTypes) = withResource(keysCb) { _ =>
+      val (splitIds, runKeysTbl, keysCbTypes) = withResource(keysCb) { _ =>
         val keysCbTypes = GpuColumnVector.extractTypes(keysCb)
         withResource(GpuColumnVector.from(keysCb)) { keysTable =>
-          closeOnExcept(distinctAndSort(keysTable)) { distinctKeysTbl =>
-            (splitIndexes(keysTable, distinctKeysTbl), distinctKeysTbl, keysCbTypes)
-          }
+          val (ids, runKeys) = findContiguousKeySplits(keysTable)
+          (ids, runKeys, keysCbTypes)
         }
       }
-      withResource(distinctKeysTbl) { _ =>
-        (copyToHostAsBatch(distinctKeysTbl, keysCbTypes), splitIds)
+      withResource(runKeysTbl) { _ =>
+        (copyToHostAsBatch(runKeysTbl, keysCbTypes), splitIds)
       }
     }
     val splits = closeOnExcept(keyHostCb) { _ =>
-      val scbOutput = closeOnExcept(dataCb)( _ =>
-        SpillableColumnarBatch(dataCb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
-      withRetryNoSplit(scbOutput) { scb =>
-        withResource(scb.getColumnarBatch()) { outCb =>
-          withResource(GpuColumnVector.from(outCb)) { outputColumnsTbl =>
-            withResource(outputColumnsTbl) { _ =>
-              outputColumnsTbl.contiguousSplit(splitIds: _*)
-            }
-          }
+      withResource(dataCb) { _ =>
+        withResource(GpuColumnVector.from(dataCb)) { outputColumnsTbl =>
+          outputColumnsTbl.contiguousSplit(splitIds: _*)
         }
       }
     }
@@ -699,17 +759,17 @@ class GpuDynamicPartitionDataSingleWriter(
       dataTypes: Array[DataType]): Array[SplitPack] = {
     val (splitIds, hostBatch) =
       withResource(new Table(keyTypes.indices.map(sorted.getColumn): _*)) { keys =>
-        withResource(distinctAndSort(keys)) { distinct =>
-          val ids = splitIndexes(keys, distinct)
-          val host = withResource(
+        val (ids, runKeys) = findContiguousKeySplits(keys)
+        val host = withResource(runKeys) { distinct =>
+          withResource(
               GpuFloatingPointKeyUtils.decode(distinct, keyTypes, orderPreserving = true)) {
             decoded =>
               withResource(GpuColumnVector.from(decoded)) { decodedTable =>
                 copyToHostAsBatch(decodedTable, keyTypes)
               }
           }
-          (ids, host)
         }
+        (ids, host)
       }
     withResource(hostBatch) { host =>
       val getPart = genGetPartValuesFunc(host)

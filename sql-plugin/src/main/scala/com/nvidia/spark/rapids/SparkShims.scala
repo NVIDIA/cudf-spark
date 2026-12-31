@@ -21,13 +21,13 @@ import org.apache.hadoop.fs.FileStatus
 import org.apache.parquet.schema.MessageType
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{SparkSession => SqlSparkSession}
+import org.apache.spark.sql.{SaveMode, SparkSession => SqlSparkSession}
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTablePartition}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CreateMap, Expression,
   MapConcat, MapFromArrays, MapFromEntries, ScalaUDF, StringToMap}
-import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, Partitioning}
+import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, Partitioning, PartitioningCollection}
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.util.DateFormatter
 import org.apache.spark.sql.connector.read.Scan
@@ -86,6 +86,11 @@ trait SparkShims {
   def getExecs: Map[Class[_ <: SparkPlan], ExecRule[_ <: SparkPlan]]
   def getScans: Map[Class[_ <: Scan], ScanRule[_ <: Scan]]
   def getPartitionings: Map[Class[_ <: Partitioning], PartRule[_ <: Partitioning]] = Map.empty
+  def isCtasRootPathCheckRequired(saveMode: SaveMode): Boolean =
+    saveMode == SaveMode.ErrorIfExists
+  // Construct inner-join output metadata using the Spark version's keyed invariants.
+  def createInnerJoinPartitioning(partitionings: Seq[Partitioning]): PartitioningCollection =
+    PartitioningCollection(partitionings)
   def getDataWriteCmds: Map[Class[_ <: DataWritingCommand],
     DataWritingCommandRule[_ <: DataWritingCommand]]
   def getRunnableCmds: Map[Class[_ <: RunnableCommand], RunnableCommandRule[_ <: RunnableCommand]]
@@ -134,6 +139,8 @@ trait SparkShims {
   def hasAliasQuoteFix: Boolean
 
   def hasCastFloatTimestampUpcast: Boolean
+
+  def timestampSecondsOverflowPrecedesRounding: Boolean = false
 
   def filesFromFileIndex(fileCatalog: PartitioningAwareFileIndex): Seq[FileStatus]
 

@@ -17,13 +17,13 @@
 package org.apache.spark.sql.rapids.execution.python
 
 import ai.rapids.cudf.{Cuda, RmmAllocationMode}
-import com.nvidia.spark.rapids.{GpuDeviceManager, RapidsConf}
+import com.nvidia.spark.rapids.{GpuDeviceManager, RapidsConf, RapidsPluginUtils}
 import com.nvidia.spark.rapids.python.PythonConfEntries._
 
 import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.api.python.ChainedPythonFunctions
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.config.{CPUS_PER_TASK, EXECUTOR_CORES}
+import org.apache.spark.internal.config.EXECUTOR_CORES
 import org.apache.spark.internal.config.Python._
 import org.apache.spark.sql.internal.SQLConf
 
@@ -84,10 +84,8 @@ object GpuPythonHelper extends Logging {
       (initAllocTotal / concurrentPythonWorkers, maxAllocTotal / concurrentPythonWorkers)
     } else {
       // When semaphore is disabled or invalid, use the number of cpu task slots instead.
-      // Spark does not throw exception even the value of CPUS_PER_TASK is negative, so
-      // return 1 if it is less than zero to continue the task.
-      val cpusPerTask = Math.max(1.0, sparkConf.get(CPUS_PER_TASK).toDouble)
-      val cpuTaskSlots = Math.max(1, (sparkConf.get(EXECUTOR_CORES).toDouble / cpusPerTask).toInt)
+      val cpuTaskSlots = Math.max(1,
+        RapidsPluginUtils.getTaskSlots(sparkConf, sparkConf.get(EXECUTOR_CORES)))
       (initAllocTotal / cpuTaskSlots, maxAllocTotal / cpuTaskSlots)
     }
   }

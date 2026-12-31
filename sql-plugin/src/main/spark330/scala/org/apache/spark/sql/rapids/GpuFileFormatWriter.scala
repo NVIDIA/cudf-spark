@@ -164,16 +164,11 @@ object GpuFileFormatWriter extends Logging {
     // sorting columns.
     val requiredOrdering = partitionColumns.drop(numStaticPartitionCols) ++
       writerBucketSpec.map(_.bucketIdExpression) ++ sortColumns
-    // the sort order doesn't matter
-    val actualOrdering = empty2NullPlan.outputOrdering.map(_.child)
-    val orderingMatched = if (requiredOrdering.length > actualOrdering.length) {
-      false
-    } else {
-      requiredOrdering.zip(actualOrdering).forall {
-        case (requiredOrder, childOutputOrder) =>
-          requiredOrder.semanticEquals(childOutputOrder)
-      }
-    }
+    // Compare against CPU bucket id expression because outputOrdering holds CPU expressions.
+    val cpuRequiredOrdering = partitionColumns.drop(numStaticPartitionCols) ++
+      BucketingUtilsShim.getCpuBucketIdExpression(bucketSpec, dataColumns, options) ++ sortColumns
+    val orderingMatched = GpuV1WriteUtils.isOrderingMatched(
+      cpuRequiredOrdering, empty2NullPlan.outputOrdering)
 
     SQLExecution.checkSQLExecutionId(sparkSession)
 
@@ -206,8 +201,7 @@ object GpuFileFormatWriter extends Logging {
         // aliases. Here we bind the expression ahead to avoid potential attribute ids mismatch.
         // Using Internal method: simple SortOrder expressions for file writing
         val orderingExpr = GpuBindReferences.bindReferencesNoMetrics(
-          requiredOrdering
-              .map(attr => SortOrder(attr, Ascending)), finalOutputSpec.outputColumns)
+          requiredOrdering.map(SortOrder(_, Ascending)), finalOutputSpec.outputColumns)
         if (concurrentWritersEnabled) {
           val batchSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(sparkSession.sessionState.conf)
           (empty2NullPlan.executeColumnar(),

@@ -2306,3 +2306,26 @@ def test_from_json_input_wrapped_in_whitespaces():
         lambda spark : unary_op_df(spark, json_string_gen) \
             .select(f.from_json('a', 'struct<key:string>')),
         conf=_enable_all_types_conf)
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(), reason="Spark 4.3 JSON embedded arrays")
+@pytest.mark.parametrize('use_v1', ['json', ''])
+@pytest.mark.parametrize('payload,expected_count', [
+    ('{"Records":[]}', 0),
+    ('{"Records":[{"a":1},{"a":2},{"a":3}]}', 3)])
+@allow_non_gpu('FileSourceScanExec', 'BatchScanExec')
+def test_json_embedded_array_count_fallback(spark_tmp_path, use_v1, payload, expected_count):
+    # SPARK-57678: counting JSON document lines does not count the exploded records.
+    path = spark_tmp_path + '/embedded_array'
+    with_cpu_session(lambda spark: spark.createDataFrame(
+        [(payload,)], 'value string').coalesce(1).write.text(path))
+    conf = {'spark.sql.sources.useV1SourceList': use_v1}
+
+    def query(spark):
+        return spark.read.option('explodeEmbeddedArray', 'Records').json(path).agg(
+            f.count('*').alias('records'))
+
+    cpu_rows = with_cpu_session(lambda spark: query(spark).collect(), conf=conf)
+    assert [tuple(row) for row in cpu_rows] == [(expected_count,)]
+    assert_gpu_fallback_collect(
+        query, 'FileSourceScanExec' if use_v1 else 'BatchScanExec', conf=conf)

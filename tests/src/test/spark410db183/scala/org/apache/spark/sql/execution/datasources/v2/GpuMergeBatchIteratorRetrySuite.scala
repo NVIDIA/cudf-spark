@@ -17,7 +17,7 @@
 /*** spark-rapids-shim-json-lines
 {"spark":["410db183"],"carryForward":"none"}
 {"spark":["411"],"carryForward":"all"}
-{"spark":["420"],"carryForward":"sameMinor"}
+{"spark":["420","430"],"carryForward":"sameMinor"}
 spark-rapids-shim-json-lines ***/
 package org.apache.spark.sql.execution.datasources.v2
 

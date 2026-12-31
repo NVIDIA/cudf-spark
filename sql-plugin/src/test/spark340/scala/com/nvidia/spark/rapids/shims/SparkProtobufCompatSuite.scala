@@ -126,7 +126,8 @@ class SparkProtobufCompatSuite extends AnyFunSuite {
     }
     val descriptor = new FakeModernDescriptor("proto2")
     val version = org.apache.spark.SPARK_VERSION
-    val raw = if (version.startsWith("4.2.") || version.startsWith("5.0.") ||
+    val raw = if (version.startsWith("4.2.") || version.startsWith("4.3.") ||
+        version.startsWith("5.0.") ||
         ShimLoader.getShimVersion == DatabricksShimVersion(4, 1, 0, "18.3")) {
       new DescriptorWithExtensions(descriptor)
     } else {

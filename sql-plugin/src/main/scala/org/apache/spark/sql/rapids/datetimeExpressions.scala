@@ -16,6 +16,7 @@
 
 package org.apache.spark.sql.rapids
 
+import java.math.RoundingMode
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 
@@ -30,12 +31,13 @@ import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.jni.{Arithmetic, CastException, CastStrings, DateTimeUtils,
   GpuTimeZoneDB}
 import com.nvidia.spark.rapids.shims.{NullIntolerantShim, ShimBinaryExpression, ShimExpression,
-  TruncTimestampShims}
+  SparkShimImpl, TruncTimestampShims}
 
 import org.apache.spark.sql.catalyst.expressions.{BinaryExpression, ExpectsInputTypes, Expression, FromUnixTime, FromUTCTimestamp, ImplicitCastInputTypes, MonthsBetween, TimeZoneAwareExpression, ToUTCTimestamp, TruncDate, TruncTimestamp}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.shims.RapidsErrorUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -432,15 +434,40 @@ trait GpuNumberToTimestampUnaryExpression extends GpuUnaryExpression {
    * Test whether if input * multiplier will cause Long-overflow. In Math.multiplyExact,
    * if there is an integer-overflow, then it will throw an ArithmeticException "long overflow"
    */
-  def checkLongMultiplicationOverflow(input: ColumnVector, multiplier: Long): Unit = {
-    withResource(input.max()) { maxValue =>
-      if (maxValue.isValid) {
-        Math.multiplyExact(maxValue.getLong, multiplier)
+  def checkLongMultiplicationOverflow(
+      input: ColumnVector,
+      multiplier: Long,
+      unit: String): Unit = {
+    val minValid = Long.MinValue / multiplier
+    val maxValid = Long.MaxValue / multiplier
+    val hasOverflow = withResource(input.min()) { minS =>
+      withResource(input.max()) { maxS =>
+        (minS.isValid && minS.getLong < minValid) ||
+          (maxS.isValid && maxS.getLong > maxValid)
       }
     }
-    withResource(input.min()) { minValue =>
-      if (minValue.isValid) {
-        Math.multiplyExact(minValue.getLong, multiplier)
+    if (hasOverflow) {
+      val mask = {
+        val lt = withResource(Scalar.fromLong(minValid))(input.lessThan)
+        withResource(lt) { _ =>
+          val gt = withResource(Scalar.fromLong(maxValid))(input.greaterThan)
+          withResource(gt)(lt.or)
+        }
+      }
+      val rowId = withResource(mask) { _ =>
+        withResource(mask.copyToHost()) { hcv =>
+          (0L until mask.getRowCount)
+            .find(i => !hcv.isNull(i) && hcv.getBoolean(i))
+            .get
+        }
+      }
+      val offending = withResource(input.getScalarElement(rowId.toInt))(_.getLong)
+      try {
+        Math.multiplyExact(offending, multiplier)
+      } catch {
+        case e: ArithmeticException =>
+          throw RapidsErrorUtils.timestampConstructorOverflowError(
+            offending, LongType, unit, e.getMessage)
       }
     }
   }
@@ -452,7 +479,13 @@ trait GpuNumberToTimestampUnaryExpression extends GpuUnaryExpression {
   }
 }
 
+object GpuSecondsToTimestamp {
+  private val MinDecimalSeconds = java.math.BigDecimal.valueOf(Long.MinValue, 6)
+  private val MaxDecimalSeconds = java.math.BigDecimal.valueOf(Long.MaxValue, 6)
+}
+
 case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestampUnaryExpression {
+  import GpuSecondsToTimestamp._
 
   // Overflow and decimal rounding checks can throw even when ANSI mode is disabled.
   override def hasSideEffects: Boolean = super.hasSideEffects || (child.dataType match {
@@ -467,38 +500,128 @@ case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestamp
     case _ => child.nullable
   }
 
-  private def checkRoundingNecessary(input: ColumnVector, dt: DecimalType): Unit = {
-    // SecondsToTimestamp supports decimals with a scale of 6 or less, which can be represented
-    // as microseconds. An exception will be thrown if the scale is more than 6.
-    val decimalTypeSupported = DType.create(DType.DTypeEnum.DECIMAL128, -6)
-    if (dt.scale > 6) {
-      // Match the behavior of `BigDecimal.longValueExact()`, if decimal is equal to the value
-      // casted to decimal128 with scale 6, then no rounding is necessary.
-      val decimalTypeAllScale = DType.create(DType.DTypeEnum.DECIMAL128, -dt.scale)
-      val castedAllScale = withResource(input.castTo(decimalTypeSupported)) { casted =>
-        casted.castTo(decimalTypeAllScale)
-      }
-      val isEqual = withResource(castedAllScale) { _ =>
-        withResource(input.castTo(decimalTypeAllScale)) { original =>
-          original.equalTo(castedAllScale)
-        }
-      }
-      val roundUnnecessity = withResource(isEqual) { _ =>
-        withResource(isEqual.all()) { all =>
-          all.isValid && all.getBoolean()
-        }
-      }
-      if (!roundUnnecessity) {
-        throw new ArithmeticException("Rounding necessary")
+  private def hasDecimalOverflow(input: ColumnVector): Boolean = {
+    withResource(input.min()) { minInput =>
+      withResource(input.max()) { maxInput =>
+        (minInput.isValid && minInput.getBigDecimal.compareTo(MinDecimalSeconds) < 0) ||
+          (maxInput.isValid && maxInput.getBigDecimal.compareTo(MaxDecimalSeconds) > 0)
       }
     }
+  }
+
+  private def buildDecimalOverflowMask(input: ColumnVector, dt: DecimalType): ColumnVector = {
+    val minBound = MinDecimalSeconds.setScale(dt.scale, RoundingMode.CEILING)
+    val maxBound = MaxDecimalSeconds.setScale(dt.scale, RoundingMode.FLOOR)
+    withResource(GpuScalar.from(minBound, dt)) { minS =>
+      withResource(GpuScalar.from(maxBound, dt)) { maxS =>
+        withResource(input.lessThan(minS)) { lt =>
+          withResource(input.greaterThan(maxS)) { gt =>
+            lt.or(gt)
+          }
+        }
+      }
+    }
+  }
+
+  private def findFirstOffendingDecimal(
+      input: ColumnVector,
+      offendingMask: ColumnVector): java.math.BigDecimal = {
+    val rowId = withResource(offendingMask.copyToHost()) { hcv =>
+      (0L until offendingMask.getRowCount)
+        .find(i => !hcv.isNull(i) && hcv.getBoolean(i))
+        .get
+    }
+    withResource(input.getScalarElement(rowId.toInt)) { scalar =>
+      scalar.getBigDecimal
+    }
+  }
+
+  private def throwDecimalError(
+      offending: java.math.BigDecimal,
+      dt: DecimalType): Nothing = {
+    val isOutOfRange = offending.compareTo(MinDecimalSeconds) < 0 ||
+      offending.compareTo(MaxDecimalSeconds) > 0
+    val needsRounding = dt.scale > 6 &&
+      offending.setScale(6, RoundingMode.DOWN).compareTo(offending) != 0
+    if (isOutOfRange &&
+        (!needsRounding || SparkShimImpl.timestampSecondsOverflowPrecedesRounding)) {
+      throw RapidsErrorUtils.timestampConstructorOverflowError(Decimal(offending), dt, "seconds")
+    } else {
+      throw new ArithmeticException("Rounding necessary")
+    }
+  }
+
+  private def throwFirstOffendingDecimal(
+      input: ColumnVector,
+      dt: DecimalType,
+      isEqualOpt: Option[ColumnVector]): Nothing = {
+    val offending = withResource(buildDecimalOverflowMask(input, dt)) { overflowMask =>
+      isEqualOpt match {
+        case Some(isEqual) =>
+          withResource(isEqual.not()) { roundingMask =>
+            withResource(overflowMask.or(roundingMask)) { offendingMask =>
+              findFirstOffendingDecimal(input, offendingMask)
+            }
+          }
+        case None =>
+          findFirstOffendingDecimal(input, overflowMask)
+      }
+    }
+    throwDecimalError(offending, dt)
+  }
+
+  private def convertDecimal(input: ColumnVector, dt: DecimalType): ColumnVector = {
+    val canOverflow = dt.precision - dt.scale > 12
+    val hasOverflow = canOverflow && hasDecimalOverflow(input)
+    val decimalTypeSupported = DType.create(DType.DTypeEnum.DECIMAL128, -6)
+
+    val castedScale6 = if (dt.scale > 6) {
+      // Match the behavior of `BigDecimal.longValueExact()`: if a decimal equals its value
+      // truncated to scale 6, then no rounding is necessary.
+      val decimalTypeAllScale = DType.create(DType.DTypeEnum.DECIMAL128, -dt.scale)
+      val truncated = input.castTo(decimalTypeSupported)
+      closeOnExcept(truncated) { _ =>
+        val isEqual = withResource(truncated.castTo(decimalTypeAllScale)) { castedAllScale =>
+          withResource(input.castTo(decimalTypeAllScale)) { original =>
+            original.equalTo(castedAllScale)
+          }
+        }
+        withResource(isEqual) { _ =>
+          val hasRoundingError = withResource(isEqual.all()) { all =>
+            all.isValid && !all.getBoolean()
+          }
+          if (hasOverflow && hasRoundingError) {
+            throwFirstOffendingDecimal(input, dt, Some(isEqual))
+          } else if (hasOverflow) {
+            throwFirstOffendingDecimal(input, dt, None)
+          } else if (hasRoundingError) {
+            throw new ArithmeticException("Rounding necessary")
+          }
+        }
+      }
+      truncated
+    } else {
+      if (hasOverflow) {
+        throwFirstOffendingDecimal(input, dt, None)
+      }
+      input.castTo(decimalTypeSupported)
+    }
+
+    val mul = withResource(castedScale6) { _ =>
+      withResource(Scalar.fromLong(DateTimeConstants.MICROS_PER_SECOND)) { scalar =>
+        castedScale6.mul(scalar, decimalTypeSupported)
+      }
+    }
+    val longs = withResource(mul)(_.castTo(DType.INT64))
+    withResource(longs)(_.asTimestampMicroseconds())
   }
 
   @transient
   protected lazy val convertTo: GpuColumnVector => ColumnVector = child.dataType match {
     case LongType =>
       (input: GpuColumnVector) => {
-        checkLongMultiplicationOverflow(input.getBase, DateTimeConstants.MICROS_PER_SECOND)
+        checkLongMultiplicationOverflow(
+          input.getBase, DateTimeConstants.MICROS_PER_SECOND, "seconds")
         val mul = withResource(Scalar.fromLong(DateTimeConstants.MICROS_PER_SECOND)) { scalar =>
           input.getBase.mul(scalar)
         }
@@ -511,46 +634,7 @@ case class GpuSecondsToTimestamp(child: Expression) extends GpuNumberToTimestamp
         GpuCast.doCast(input.getBase, input.dataType, TimestampType)
       }
     case dt: DecimalType =>
-      (input: GpuColumnVector) => {
-        checkRoundingNecessary(input.getBase, dt)
-        // Cast to decimal128 to avoid overflow, scala of 6 is enough after rounding check.
-        val decimalTypeSupported = DType.create(DType.DTypeEnum.DECIMAL128, -6)
-        val mul = withResource(input.getBase.castTo(decimalTypeSupported)) { decimal =>
-          withResource(Scalar.fromLong(DateTimeConstants.MICROS_PER_SECOND)) { scalar =>
-            decimal.mul(scalar, decimalTypeSupported)
-          }
-        }
-        // Match the behavior of `BigDecimal.longValueExact()`:
-        closeOnExcept(mul) { _ =>
-          val greaterThanMax = withResource(Scalar.fromLong(Long.MaxValue)) { longMax =>
-              mul.greaterThan(longMax)
-          }
-          val largerThanLongMax = withResource(greaterThanMax) { greaterThanMax =>
-            withResource(greaterThanMax.any()) { any =>
-              any.isValid && any.getBoolean()
-            }
-          }
-          lazy val smallerThanLongMin: Boolean = {
-            val lessThanMin = withResource(Scalar.fromLong(Long.MinValue)) { longMin =>
-                mul.lessThan(longMin)
-            }
-            withResource(lessThanMin) { lessThanMin =>
-              withResource(lessThanMin.any()) { any =>
-                any.isValid && any.getBoolean()
-              }
-            }
-          }
-          if (largerThanLongMax || smallerThanLongMin) {
-            throw new java.lang.ArithmeticException("Overflow")
-          }
-        }
-        val longs = withResource(mul) { _ =>
-          mul.castTo(DType.INT64)
-        }
-        withResource(longs) { _ =>
-          longs.asTimestampMicroseconds()
-        }
-      }
+      (input: GpuColumnVector) => convertDecimal(input.getBase, dt)
     case IntegerType | ShortType | ByteType =>
       (input: GpuColumnVector) =>
         withResource(input.getBase.castTo(DType.INT64)) { longs =>
@@ -570,7 +654,8 @@ case class GpuMillisToTimestamp(child: Expression) extends GpuNumberToTimestampU
   protected lazy val convertTo: GpuColumnVector => ColumnVector = child.dataType match {
     case LongType =>
       (input: GpuColumnVector) => {
-        checkLongMultiplicationOverflow(input.getBase, DateTimeConstants.MICROS_PER_MILLIS)
+        checkLongMultiplicationOverflow(
+          input.getBase, DateTimeConstants.MICROS_PER_MILLIS, "milliseconds")
         input.getBase.asTimestampMilliseconds()
       }
     case IntegerType | ShortType | ByteType =>

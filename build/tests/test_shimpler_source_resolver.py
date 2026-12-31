@@ -283,6 +283,7 @@ class SourceResolverTest(unittest.TestCase):
             '414': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
             '420': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
             '421': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
+            '430': (['cudf-spark-delta-stub'], ['delta-lake/delta-stub']),
         }
         for target, (artifact_ids, delta_modules) in expected.items():
             profile = profiles['release' + target]
@@ -361,17 +362,22 @@ class SourceResolverTest(unittest.TestCase):
         targets = set(root_graph) | set(graph)
         cases = {
             'sql-plugin': (
-                'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsCastErrorUtilsShims.scala',
-                'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsErrorUtils.scala',
-                'src/main/scala/org/apache/spark/sql/rapids/shims/RapidsQueryErrorUtils.scala',
-                'src/main/scala/org/apache/spark/sql/execution/datasources/'
-                'parquet/rapids/shims/ShimVectorizedColumnReader.scala',
+                ('src/main/scala/org/apache/spark/sql/rapids/shims/'
+                 'RapidsCastErrorUtilsShims.scala', 'spark500'),
+                ('src/main/scala/org/apache/spark/sql/rapids/shims/'
+                 'RapidsErrorUtils.scala', 'spark430'),
+                ('src/main/scala/org/apache/spark/sql/rapids/shims/'
+                 'RapidsQueryErrorUtils.scala', 'spark500'),
+                ('src/main/scala/org/apache/spark/sql/execution/datasources/'
+                 'parquet/rapids/shims/ShimVectorizedColumnReader.scala', 'spark500'),
             ),
             'tests': (
-                'src/test/scala/org/apache/spark/sql/rapids/execution/'
-                'DriverlessBroadcastTestShim.scala',
-                'src/test/scala/org/apache/spark/sql/rapids/shims/RapidsQueryErrorUtilsSuite.scala',
-                'src/test/scala/org/apache/spark/sql/rapids/shims/RapidsCastErrorUtilsSuite.scala',
+                ('src/test/scala/org/apache/spark/sql/rapids/execution/'
+                 'DriverlessBroadcastTestShim.scala', 'spark430'),
+                ('src/test/scala/org/apache/spark/sql/rapids/shims/'
+                 'RapidsQueryErrorUtilsSuite.scala', 'spark500'),
+                ('src/test/scala/org/apache/spark/sql/rapids/shims/'
+                 'RapidsCastErrorUtilsSuite.scala', 'spark500'),
             ),
         }
         for module, paths in cases.items():
@@ -379,9 +385,9 @@ class SourceResolverTest(unittest.TestCase):
                                               EXTERNAL_EXACT_TARGETS)
             for target in ('500', '501', '510'):
                 selected = resolve_sources(graph, variants, target)
-                for logical in paths:
+                for logical, owner in paths:
                     with self.subTest(module=module, target=target, logical=logical):
-                        expected = logical.replace('/scala/', '/spark500/scala/', 1)
+                        expected = logical.replace('/scala/', f'/{owner}/scala/', 1)
                         actual = Path(selected[logical].physical_path).relative_to(ROOT)
                         self.assertEqual(actual.as_posix(), f'{module}/{expected}')
 

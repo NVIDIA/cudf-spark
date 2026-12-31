@@ -16,7 +16,7 @@ import pytest
 
 from asserts import assert_cpu_and_gpu_are_equal_collect_with_capture, assert_gpu_and_cpu_are_equal_collect, assert_gpu_and_cpu_error, assert_gpu_fallback_collect, collect_plan_nodes, plan_metric
 from spark_session import (is_before_spark_320, is_databricks_version,
-                           is_spark_411_or_later, is_spark_500_or_later,
+                           is_spark_411_or_later, is_spark_430_or_later,
                            with_cpu_session)
 from conftest import is_not_utc
 from data_gen import *
@@ -538,20 +538,28 @@ def test_hash_partition_zero_column_literal_key(num_parts, by_partition):
         gpu_plan_assertion = _assert_zero_column_exchange('GpuHashPartitioning'))
 
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
-                    reason="SPARK-58317 PartitioningCollection intersection is Spark 5.0+ only")
+def _create_union_test_view(spark, name, columns, rows):
+    # VALUES becomes a CPU LocalTableScan, which keeps its AQE shuffle on the CPU.
+    # Range-backed rows exercise the GPU exchanges whose partitioning reaches the union.
+    spark.range(len(rows), numPartitions=2).select(*[
+        f.array(*[f.lit(row[i]).cast('int') for row in rows])[
+            f.col('id').cast('int')].alias(column)
+        for i, column in enumerate(columns)
+    ]).createOrReplaceTempView(name)
+
+
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="SPARK-58317 PartitioningCollection intersection requires Spark 4.3+")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
 def test_union_partitioning_collection_intersection(aqe_enabled):
     def doit(spark):
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t1 AS "
-                  "SELECT * FROM VALUES (1, 2, 4), (1, 3, 5), (2, 2, 3) AS t1(c1, c2, c3)")
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t2 AS "
-                  "SELECT * FROM VALUES (1, 9), (2, 9) AS t2(c1, x)")
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t3 AS "
-                  "SELECT * FROM VALUES (1, 2, 4), (2, 4, 5), (3, 6, 7) AS t3(c1, c2, c3)")
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t4 AS "
-                  "SELECT * FROM VALUES (1, 9), (3, 9) AS t4(c1, y)")
+        _create_union_test_view(spark, 't1', ['c1', 'c2', 'c3'],
+                                [(1, 2, 4), (1, 3, 5), (2, 2, 3)])
+        _create_union_test_view(spark, 't2', ['c1', 'x'], [(1, 9), (2, 9)])
+        _create_union_test_view(spark, 't3', ['c1', 'c2', 'c3'],
+                                [(1, 2, 4), (2, 4, 5), (3, 6, 7)])
+        _create_union_test_view(spark, 't4', ['c1', 'y'], [(1, 9), (3, 9)])
         return spark.sql("""
             SELECT c1, c2, c3, k, count(*) FROM (
               SELECT /*+ SHUFFLE_HASH(t2) */ t1.c1, t1.c2, t1.c3, t2.c1 AS k
@@ -573,20 +581,16 @@ def test_union_partitioning_collection_intersection(aqe_enabled):
         conf=conf)
 
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
-                    reason="SPARK-58317 PartitioningCollection pass-through is Spark 5.0+ only")
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="SPARK-58317 PartitioningCollection pass-through requires Spark 4.3+")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
 def test_union_partitioning_collection_multi_candidate(aqe_enabled):
     def doit(spark):
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t1 AS "
-                  "SELECT * FROM VALUES (1, 10), (2, 20), (3, 30) AS t1(c1, v)")
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t2 AS "
-                  "SELECT * FROM VALUES (1, 100), (2, 200) AS t2(c1, w)")
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t3 AS "
-                  "SELECT * FROM VALUES (1, 40), (3, 50) AS t3(c1, v)")
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t4 AS "
-                  "SELECT * FROM VALUES (1, 300), (3, 400) AS t4(c1, w)")
+        _create_union_test_view(spark, 't1', ['c1', 'v'], [(1, 10), (2, 20), (3, 30)])
+        _create_union_test_view(spark, 't2', ['c1', 'w'], [(1, 100), (2, 200)])
+        _create_union_test_view(spark, 't3', ['c1', 'v'], [(1, 40), (3, 50)])
+        _create_union_test_view(spark, 't4', ['c1', 'w'], [(1, 300), (3, 400)])
         return spark.sql("""
             SELECT a, b, sum(v), sum(w) FROM (
               SELECT /*+ SHUFFLE_HASH(t2) */ t1.c1 AS a, t2.c1 AS b, t1.v, t2.w
@@ -624,22 +628,23 @@ def test_union_partitioning_collection_multi_candidate(aqe_enabled):
         gpu_plan_assertion=_assert_multi_candidate_collection)
 
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
-                    reason="SPARK-58819 attribute normalization is Spark 5.0+ only")
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="Partitioning-aware union output remapping requires Spark 4.3+")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
 def test_union_attribute_normalization(aqe_enabled):
     def doit(spark):
         # t1 and t2 include nulls to ensure nullable input columns
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t1 AS "
-                  "SELECT * FROM VALUES (1, 10), (2, 20), (cast(null as int), 30), (4, 40) AS t1(id, v)")
-        spark.sql("CREATE OR REPLACE TEMPORARY VIEW t2 AS "
-                  "SELECT * FROM VALUES (1, 30), (3, 40), (cast(null as int), 50), (4, 60) AS t2(id, v)")
-        # Child 1: IS NOT NULL narrows id nullability to non-nullable; repartitioned by id
-        # Child 2: preserves nullable id with nulls; repartitioned by id
+        _create_union_test_view(spark, 't1', ['id', 'v'],
+                                [(1, 10), (2, 20), (None, 30), (4, 40)])
+        _create_union_test_view(spark, 't2', ['id', 'v'],
+                                [(1, 30), (3, 40), (None, 50), (4, 60)])
+        # Make the first key explicitly non-nullable; filtering alone does not always
+        # change a projected attribute's nullability. The second key retains its nulls.
         return spark.sql("""
             SELECT id, sum(v) FROM (
-              SELECT /*+ REPARTITION(4, id) */ t1.id, t1.v FROM t1 WHERE t1.id IS NOT NULL
+              SELECT /*+ REPARTITION(4, id) */ coalesce(t1.id, 0) AS id, t1.v
+              FROM t1 WHERE t1.id IS NOT NULL
               UNION ALL
               SELECT /*+ REPARTITION(4, id) */ t2.id, t2.v FROM t2
             ) GROUP BY id
@@ -651,6 +656,12 @@ def test_union_attribute_normalization(aqe_enabled):
     }
 
     def _assert_union_preserves_hash_partitioning(cpu_plan, gpu_plan):
+        cpu_unions = [
+            node for node in collect_plan_nodes(cpu_plan, include_wrapped=True, deduplicate=True)
+            if node.getClass().getSimpleName() == "UnionExec"
+        ]
+        assert len(cpu_unions) == 1
+        assert cpu_unions[0].outputPartitioning().getClass().getSimpleName() == "HashPartitioning"
         union_nodes = [
             node for node in collect_plan_nodes(gpu_plan, include_wrapped=True, deduplicate=True)
             if node.getClass().getSimpleName() == "GpuUnionExec"
@@ -658,6 +669,9 @@ def test_union_attribute_normalization(aqe_enabled):
         assert len(union_nodes) == 1, f"Expected 1 GpuUnionExec, got {len(union_nodes)}"
         union_node = union_nodes[0]
         partitioning = union_node.outputPartitioning()
+        assert not union_node.children().apply(0).output().apply(0).nullable()
+        assert union_node.children().apply(1).output().apply(0).nullable()
+        assert union_node.output().apply(0).nullable()
         assert partitioning.getClass().getSimpleName() == "HashPartitioning", \
             f"Expected HashPartitioning, got {partitioning.getClass().getSimpleName()}"
         assert partitioning.numPartitions() == 4
@@ -670,8 +684,8 @@ def test_union_attribute_normalization(aqe_enabled):
 
 
 @allow_non_gpu("BatchScanExec")
-@pytest.mark.skipif(not is_spark_500_or_later(),
-                    reason="Spark 5.0 KeyedPartitioning union support")
+@pytest.mark.skipif(not is_spark_430_or_later(),
+                    reason="Spark 4.3+ KeyedPartitioning union support")
 @pytest.mark.parametrize('aqe_enabled', ['false', 'true'], ids=['aqe_off', 'aqe_on'])
 @ignore_order(local=True)
 def test_union_keyed_partitioning(aqe_enabled):

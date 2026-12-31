@@ -29,7 +29,7 @@ from pyspark.sql.types import *
 from marks import *
 import pyspark.sql.functions as f
 from spark_session import is_databricks104_or_later, with_cpu_session, is_spark_340_or_later, \
-    is_spark_420_or_later, is_spark_500_or_later, is_before_spark_352
+    is_spark_420_or_later, is_spark_430_or_later, is_before_spark_352
 
 pytestmark = pytest.mark.nightly_resource_consuming_test
 
@@ -1838,18 +1838,18 @@ def exact_percentile_reduction(df):
 
 _exact_percentile_issue = 'https://github.com/NVIDIA/cudf-spark/issues/15516'
 _exact_percentile_strict_skip_reason = \
-    f'{_exact_percentile_issue}: Spark 5 exact percentile coverage uses the Spark 500 variant'
+    f'{_exact_percentile_issue}: Spark 4.3+ exact percentile coverage uses the endpoint-delta variant'
 _exact_percentile_tolerance_reason = \
-    f'{_exact_percentile_issue}: Spark 5 exact percentile result tolerance'
+    f'{_exact_percentile_issue}: Spark 4.3+ exact percentile result tolerance'
 
-@pytest.mark.skipif(is_spark_500_or_later(),
+@pytest.mark.skipif(is_spark_430_or_later(),
                     reason=_exact_percentile_strict_skip_reason)
 @pytest.mark.parametrize('data_gen', exact_percentile_reduction_data_gen, ids=idfn)
 def test_exact_percentile_reduction(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: exact_percentile_reduction(gen_df(spark, data_gen)))
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 @approximate_float
 @pytest.mark.parametrize('data_gen', exact_percentile_reduction_data_gen, ids=idfn)
@@ -1857,7 +1857,7 @@ def test_exact_percentile_reduction_spark500(data_gen):
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: exact_percentile_reduction(gen_df(spark, data_gen)))
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 def test_exact_percentile_endpoint_delta_reduction_spark500():
     assert_gpu_and_cpu_are_equal_collect(
@@ -1974,7 +1974,7 @@ def _assert_exact_percentile_reduction_partial_fallback_to_cpu(
               'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg}
     )
 
-@pytest.mark.skipif(is_spark_500_or_later(),
+@pytest.mark.skipif(is_spark_430_or_later(),
                     reason=_exact_percentile_strict_skip_reason)
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
                'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
@@ -1988,7 +1988,7 @@ def test_exact_percentile_reduction_partial_fallback_to_cpu(data_gen,  replace_m
     _assert_exact_percentile_reduction_partial_fallback_to_cpu(
         data_gen, replace_mode, use_obj_hash_agg)
 
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 @approximate_float
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
@@ -2036,7 +2036,7 @@ def exact_percentile_groupby(df):
     )
 
 @ignore_order
-@pytest.mark.skipif(is_spark_500_or_later(),
+@pytest.mark.skipif(is_spark_430_or_later(),
                     reason=_exact_percentile_strict_skip_reason)
 @pytest.mark.parametrize('data_gen', exact_percentile_groupby_data_gen, ids=idfn)
 def test_exact_percentile_groupby(data_gen):
@@ -2044,7 +2044,7 @@ def test_exact_percentile_groupby(data_gen):
         lambda spark: exact_percentile_groupby(gen_df(spark, data_gen)))
 
 @ignore_order
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 @approximate_float
 @pytest.mark.parametrize('data_gen', exact_percentile_groupby_data_gen, ids=idfn)
@@ -2053,7 +2053,7 @@ def test_exact_percentile_groupby_spark500(data_gen):
         lambda spark: exact_percentile_groupby(gen_df(spark, data_gen)))
 
 @ignore_order(local=True)
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 def test_exact_percentile_endpoint_delta_groupby_frequency_spark500():
     # The first group distinguishes endpoint-delta from weighted-endpoints across -Inf. The second
@@ -2082,7 +2082,7 @@ exact_percentile_groupby_cpu_fallback_data_gen = [
     for data_gen in [IntegerGen(), _exact_percentile_fp_gen(DoubleGen)]]
 
 @ignore_order
-@pytest.mark.skipif(is_spark_500_or_later(),
+@pytest.mark.skipif(is_spark_430_or_later(),
                     reason=_exact_percentile_strict_skip_reason)
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
                'AggregateExpression', 'Alias', 'Cast', 'Literal', 'ProjectExec',
@@ -2118,7 +2118,7 @@ def test_exact_percentile_groupby_partial_fallback_to_cpu(data_gen, replace_mode
               'spark.sql.execution.useObjectHashAggregateExec': use_obj_hash_agg})
 
 @ignore_order
-@pytest.mark.skipif(not is_spark_500_or_later(),
+@pytest.mark.skipif(not is_spark_430_or_later(),
                     reason=_exact_percentile_tolerance_reason)
 @approximate_float
 @allow_non_gpu('ObjectHashAggregateExec', 'SortAggregateExec', 'ShuffleExchangeExec', 'HashPartitioning',
@@ -3690,3 +3690,141 @@ def test_hash_agg_with_aliased_grouping_key_in_result_expr():
             "spark.sql.adaptive.enabled": "true"
         }
     )
+
+
+@pytest.mark.parametrize('conf', [
+    {},
+    {'spark.sql.execution.replaceHashWithSortAgg': 'true'},
+], ids=idfn)
+def test_sort_aggregate_distinct_preserves_order(conf):
+    # SPARK-58210 enables replaceHashWithSortAgg by default in Spark 4.3, causing Spark to
+    # plan SortAggregateExec and remove the outer SortExec. Converting SortAggregateExec to
+    # GpuHashAggregateExec must preserve row order.
+    def do_it(spark):
+        spark.range(0, 10000).selectExpr(
+            "CAST((id * 37) % 1000 AS INT) AS k"
+        ).createOrReplaceTempView("sort_agg_distinct_a")
+        return spark.sql(
+            "SELECT DISTINCT k FROM (SELECT k FROM sort_agg_distinct_a ORDER BY k LIMIT 5000) "
+            "ORDER BY k"
+        )
+
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+
+@pytest.mark.skipif(not is_spark_340_or_later(), reason="OFFSET requires Spark 3.4+")
+@allow_non_gpu('CollectLimitExec')
+@pytest.mark.parametrize('conf', [
+    {},
+    {'spark.sql.execution.replaceHashWithSortAgg': 'true'},
+], ids=idfn)
+def test_sort_aggregate_distinct_offset_preserves_order(conf):
+    # With OFFSET, Spark drops the SortExec below GlobalLimitExec when SortAggregateExec
+    # advertises outputOrdering; losing that order returns the wrong rows after OFFSET.
+    def do_it(spark):
+        spark.range(0, 10000).selectExpr(
+            "CAST((id * 37) % 1000 AS INT) AS k"
+        ).createOrReplaceTempView("sort_agg_offset_a")
+        return spark.sql(
+            "SELECT DISTINCT k FROM (SELECT k FROM sort_agg_offset_a ORDER BY k LIMIT 5000) "
+            "ORDER BY k OFFSET 10"
+        )
+
+    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+
+
+@pytest.mark.skipif(
+    is_databricks_runtime(),
+    reason="Databricks EliminateSorts treats collect_list as order-irrelevant and removes "
+           "sortWithinPartitions below Aggregate")
+def test_sort_aggregate_collect_list_preserves_order():
+    # When replaceHashWithSortAgg plans SortAggregateExec over sortWithinPartitions("k", "v"),
+    # RAPIDS must retain the child sort for collect_list and preserve output row order.
+    def do_it(spark):
+        return spark.range(0, 2000, 1, 1).selectExpr(
+            "CAST((id * 37) % 53 AS INT) AS k",
+            "CAST((id * 97) % 1000 AS INT) AS v"
+        ).sortWithinPartitions("k", "v").groupBy("k").agg(f.collect_list("v").alias("vs"))
+
+    def assert_sort_agg_plan(cpu_plan, gpu_plan):
+        cpu_names = [n.getClass().getSimpleName()
+                     for n in collect_plan_nodes(cpu_plan, include_wrapped=True)]
+        assert "SortAggregateExec" in cpu_names, \
+            "Expected CPU SortAggregateExec in:\n{}".format(cpu_plan)
+        sort_agg_idx = cpu_names.index("SortAggregateExec")
+        assert "SortExec" in cpu_names[sort_agg_idx + 1:], \
+            "Expected CPU SortExec below SortAggregateExec in:\n{}".format(cpu_plan)
+
+        gpu_names = [n.getClass().getSimpleName()
+                     for n in collect_plan_nodes(gpu_plan, include_wrapped=True)]
+        assert "SortAggregateExec" not in gpu_names, \
+            "Expected SortAggregateExec to be replaced on GPU in:\n{}".format(gpu_plan)
+        assert "GpuHashAggregateExec" in gpu_names, \
+            "Expected GpuHashAggregateExec in:\n{}".format(gpu_plan)
+        gpu_agg_idx = gpu_names.index("GpuHashAggregateExec")
+        assert "GpuSortExec" in gpu_names[:gpu_agg_idx], \
+            "Expected post-agg GpuSortExec preserving output ordering in:\n{}".format(gpu_plan)
+        assert "GpuSortExec" in gpu_names[gpu_agg_idx + 1:], \
+            "Expected retained child GpuSortExec below GpuHashAggregateExec in:\n{}".format(gpu_plan)
+
+    # On Spark 4.3+ replaceHashWithSortAgg is enabled by default so test with default settings;
+    # on earlier Spark versions enable it explicitly to exercise the SortAggregateExec path.
+    conf = {} if is_spark_430_or_later() else {'spark.sql.execution.replaceHashWithSortAgg': 'true'}
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, conf=conf, gpu_plan_assertion=assert_sort_agg_plan)
+    # Also verify intra-group collect_list element order with default settings on all versions.
+    assert_gpu_and_cpu_are_equal_collect(lambda spark: do_it(spark).orderBy("k"))
+
+
+@allow_non_gpu('BroadcastHashJoinExec', 'BroadcastExchangeExec', 'HashedRelationBroadcastMode',
+               'AttributeReference', 'KnownFloatingPointNormalized', 'NormalizeNaNAndZero')
+def test_sort_aggregate_streamed_broadcast_join_preserves_order():
+    # Hash joins propagate streamedPlan.outputOrdering, so RemoveRedundantSorts can eliminate an
+    # outer ORDER BY above a CPU BroadcastHashJoinExec whose streamed child is SortAggregateExec.
+    # GpuSortAggregateExecMeta must still preserve output ordering across the hash join.
+    def do_it(spark):
+        a = spark.range(0, 200, 1, 1).select(
+            ((f.col("id") * 37) % 50).alias("k"),
+            f.col("id").cast("string").alias("v"),
+        )
+        b = spark.range(0, 50, 1, 1).select(
+            f.col("id").alias("k"),
+            (f.col("id") * 10).alias("w"),
+        )
+        return a.groupBy("k").agg(f.max("v").alias("mv")) \
+            .join(f.broadcast(b), "k").orderBy("k")
+
+    assert_gpu_and_cpu_are_equal_collect(
+        do_it,
+        conf={
+            'spark.sql.adaptive.enabled': 'false',
+            'spark.sql.shuffle.partitions': '1',
+            'spark.cudf.sql.exec.BroadcastHashJoinExec': 'false',
+        })
+
+
+@ignore_order
+def test_sort_aggregate_grouping_key_not_selected():
+    # String max() plans SortAggregateExec on all Spark versions.
+    # Verify:
+    # 1) Spark 3.5-4.1 LazyList in sameOrderExpressions is materialized so GpuSortExec serializes.
+    # 2) Spark 3.3 unprojected grouping keys in outputOrdering do not fail binding or sort on
+    #    non-leading keys when an earlier grouping key is omitted from the output.
+    def make_df(spark):
+        return spark.range(0, 200, 1, 2).select(
+            ((f.col("id") * 37) % 23).alias("k1"),
+            ((f.col("id") * 17) % 7).alias("k2"),
+            f.col("id").cast("string").alias("s"),
+        )
+
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).groupBy("k1").agg(f.max("s").alias("ms")))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).groupBy("k1").agg(f.max("s").alias("ms")).select("ms"))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).groupBy("k1", "k2")
+        .agg(f.max("s").alias("ms")).select("k1", "ms"))
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: make_df(spark).groupBy("k1", "k2")
+        .agg(f.max("s").alias("ms")).select("k2", "ms"))
+

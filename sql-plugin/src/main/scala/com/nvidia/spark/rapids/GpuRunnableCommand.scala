@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.net.URI
 
-import com.nvidia.spark.rapids.shims.ShimUnaryCommand
+import com.nvidia.spark.rapids.shims.{ShimUnaryCommand, SparkShimImpl}
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.SparkContext
@@ -74,7 +74,7 @@ object GpuRunnableCommand {
   }
 
   def assertEmptyRootPath(tablePath: URI, saveMode: SaveMode, hadoopConf: Configuration): Unit = {
-    if (saveMode == SaveMode.ErrorIfExists && !getAllowNonEmptyLocationInCTAS) {
+    if (SparkShimImpl.isCtasRootPathCheckRequired(saveMode) && !getAllowNonEmptyLocationInCTAS) {
       val filePath = new org.apache.hadoop.fs.Path(tablePath)
       val fs = filePath.getFileSystem(hadoopConf)
       if (fs.exists(filePath) &&
