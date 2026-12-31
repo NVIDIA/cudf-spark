@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import java.util.concurrent.{CountDownLatch, CyclicBarrier, Executors, FutureTask, TimeUnit}
 
-import ai.rapids.cudf.{ColumnVector, Cuda, DType, Rmm, Scalar}
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, MemoryCleaner, Rmm, Scalar}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.jni.RmmSpark
 import org.scalatest.concurrent.Eventually.eventually
@@ -27,6 +27,7 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.{Millis, Seconds, Span}
 
 import org.apache.spark.SparkConf
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
 
 class GpuScalarCacheSuite extends AnyFunSuite {
@@ -253,6 +254,40 @@ class GpuScalarCacheSuite extends AnyFunSuite {
       assert(get(1) eq get(1))
     }
     assert(!Rmm.isInitialized)
+  }
+
+  test("exit leak-check hook is skipped when device teardown does not finish") {
+    TrampolineUtil.cleanupAnyExistingSession()
+    var hookRuns = 0
+    val hook = RapidsExecutorPlugin.leakCheckHook(() => hookRuns += 1)
+    assert(GpuDeviceManager.isMemoryUninitialized)
+    hook.run()
+    assert(hookRuns == 1)
+    val conf = new SparkConf().set(RapidsConf.SCALAR_CACHE_MAX_ENTRIES.key, "1")
+    TestUtils.withGpuSparkSession(conf) { _ =>
+      val (paused, resume) = pauseNextReap(timeoutMs = 50)
+      var dead: Scalar = null
+      withWorker(get(7))(t => dead = t.get(30, TimeUnit.SECONDS))
+      assert(get(7) ne dead)
+      assert(paused.await(30, TimeUnit.SECONDS))
+      try {
+        intercept[IllegalStateException](GpuDeviceManager.shutdown())
+        assert(!GpuDeviceManager.isMemoryUninitialized)
+        hook.run()
+        assert(hookRuns == 1)
+        RapidsExecutorPlugin.leakCheckHook(MemoryCleaner.removeDefaultShutdownHook()).run()
+        assert(dead.getScalarHandle != 0)
+      } finally {
+        resume.countDown()
+        drainWorker()
+      }
+      assert(dead.getScalarHandle == 0 && !GpuDeviceManager.isMemoryUninitialized)
+      hook.run()
+      assert(hookRuns == 1)
+    }
+    assert(!Rmm.isInitialized && GpuDeviceManager.isMemoryUninitialized)
+    hook.run()
+    assert(hookRuns == 2)
   }
 
   cacheTest(1, "concurrent misses and same-stream eviction after an async read") {

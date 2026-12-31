@@ -75,6 +75,9 @@ object GpuDeviceManager extends Logging {
   @volatile private var singletonMemoryInitialized: MemoryState = Uninitialized
   @volatile private var deviceId: Option[Int] = None
 
+  private[rapids] def isMemoryUninitialized: Boolean =
+    singletonMemoryInitialized == Uninitialized
+
   /**
    * Exposes the device id used while initializing the RMM pool
    */
