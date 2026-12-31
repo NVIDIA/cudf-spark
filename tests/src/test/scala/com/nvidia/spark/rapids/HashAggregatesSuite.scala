@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference,
   BindReferences, Expression, ExprId, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateMode, Complete, Final, Partial, PartialMerge, Sum}
-import org.apache.spark.sql.execution.{LeafExecNode, SparkPlan, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{LeafExecNode, SortExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, BroadcastQueryStageExec, QueryStageExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.functions._
@@ -715,6 +715,50 @@ class HashAggregatesSuite extends SparkQueryCompareTestSuite {
       assert(df.queryExecution.executedPlan.find(_.isInstanceOf[SortAggregateExec]).isDefined)
       df.collect()
     }, conf)
+  }
+
+  test("SortAggregateExec with collect_list retains wider child sort and preserves ordering") {
+    val baseConf = new SparkConf()
+      .set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
+      .set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, "false")
+      .set("spark.sql.execution.replaceHashWithSortAgg", "true")
+    def buildDf(spark: SparkSession): DataFrame = {
+      spark.range(0, 200, 1, 1)
+        .selectExpr(
+          "CAST((id * 37) % 13 AS INT) AS k",
+          "CAST((id * 97) % 100 AS INT) AS v")
+        .sortWithinPartitions("k", "v")
+        .groupBy("k")
+        .agg(collect_list("v").alias("vs"))
+    }
+
+    val cpuRows = withCpuSparkSession(spark => {
+      val df = buildDf(spark)
+      val cpuPlan = df.queryExecution.executedPlan
+      val sortAgg = cpuPlan.collectFirst { case s: SortAggregateExec => s }
+      assert(sortAgg.isDefined, s"Expected SortAggregateExec in:\n$cpuPlan")
+      assert(sortAgg.get.child.find(_.isInstanceOf[SortExec]).isDefined,
+        s"Expected SortExec below SortAggregateExec in:\n$cpuPlan")
+      df.collect()
+    }, baseConf)
+
+    val gpuRows = withGpuSparkSession(spark => {
+      val df = buildDf(spark)
+      val gpuPlan = df.queryExecution.executedPlan
+      assert(gpuPlan.find(_.isInstanceOf[SortAggregateExec]).isEmpty)
+      val gpuAgg = gpuPlan.collectFirst { case g: GpuHashAggregateExec => g }
+      assert(gpuAgg.isDefined, s"Expected GpuHashAggregateExec in:\n$gpuPlan")
+      // Post-agg GpuSortExec preserves SortAggregateExec output ordering (k ASC).
+      val postSort = gpuPlan.collectFirst { case s: GpuSortExec => s }
+      assert(postSort.isDefined && postSort.get.find(_ eq gpuAgg.get).isDefined,
+        s"Expected post-agg GpuSortExec above GpuHashAggregateExec in:\n$gpuPlan")
+      // Child GpuSortExec(k, v) is retained because collect_list is order-sensitive.
+      assert(gpuAgg.get.child.find(_.isInstanceOf[GpuSortExec]).isDefined,
+        s"Expected retained child GpuSortExec below GpuHashAggregateExec in:\n$gpuPlan")
+      df.collect()
+    }, baseConf)
+
+    assert(gpuRows.sameElements(cpuRows))
   }
 
   IGNORE_ORDER_testMatrixSparkResultsAreEqual(

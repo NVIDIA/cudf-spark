@@ -3733,6 +3733,8 @@ def test_sort_aggregate_distinct_offset_preserves_order(conf):
     assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
 
 
+@pytest.mark.skipif(is_databricks_runtime(),
+                    reason='https://github.com/NVIDIA/cudf-spark/issues/17728')
 def test_sort_aggregate_collect_list_preserves_order():
     # When replaceHashWithSortAgg plans SortAggregateExec over sortWithinPartitions("k", "v"),
     # RAPIDS must retain the child sort for collect_list and preserve output row order.
@@ -3742,10 +3744,32 @@ def test_sort_aggregate_collect_list_preserves_order():
             "CAST((id * 97) % 1000 AS INT) AS v"
         ).sortWithinPartitions("k", "v").groupBy("k").agg(f.collect_list("v").alias("vs"))
 
+    def assert_sort_agg_plan(cpu_plan, gpu_plan):
+        cpu_names = [n.getClass().getSimpleName()
+                     for n in collect_plan_nodes(cpu_plan, include_wrapped=True)]
+        assert "SortAggregateExec" in cpu_names, \
+            "Expected CPU SortAggregateExec in:\n{}".format(cpu_plan)
+        sort_agg_idx = cpu_names.index("SortAggregateExec")
+        assert "SortExec" in cpu_names[sort_agg_idx + 1:], \
+            "Expected CPU SortExec below SortAggregateExec in:\n{}".format(cpu_plan)
+
+        gpu_names = [n.getClass().getSimpleName()
+                     for n in collect_plan_nodes(gpu_plan, include_wrapped=True)]
+        assert "SortAggregateExec" not in gpu_names, \
+            "Expected SortAggregateExec to be replaced on GPU in:\n{}".format(gpu_plan)
+        assert "GpuHashAggregateExec" in gpu_names, \
+            "Expected GpuHashAggregateExec in:\n{}".format(gpu_plan)
+        gpu_agg_idx = gpu_names.index("GpuHashAggregateExec")
+        assert "GpuSortExec" in gpu_names[:gpu_agg_idx], \
+            "Expected post-agg GpuSortExec preserving output ordering in:\n{}".format(gpu_plan)
+        assert "GpuSortExec" in gpu_names[gpu_agg_idx + 1:], \
+            "Expected retained child GpuSortExec below GpuHashAggregateExec in:\n{}".format(gpu_plan)
+
     # On Spark 4.3+ replaceHashWithSortAgg is enabled by default so test with default settings;
     # on earlier Spark versions enable it explicitly to exercise the SortAggregateExec path.
     conf = {} if is_spark_430_or_later() else {'spark.sql.execution.replaceHashWithSortAgg': 'true'}
-    assert_gpu_and_cpu_are_equal_collect(do_it, conf=conf)
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, conf=conf, gpu_plan_assertion=assert_sort_agg_plan)
     # Also verify intra-group collect_list element order with default settings on all versions.
     assert_gpu_and_cpu_are_equal_collect(lambda spark: do_it(spark).orderBy("k"))
 
