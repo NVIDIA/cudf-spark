@@ -1078,3 +1078,80 @@ def test_parquet_append_with_downcast(spark_tmp_table_factory, spark_tmp_path):
         do_append,
         lambda spark, path: spark.read.parquet(path),
         data_path)
+
+
+_EMPTY_STRUCT_WRITE_EXPRS = [
+    ("top_level", "if(id > 0, struct(), null)"),
+    ("nested_struct", "named_struct('a', id, 'e', if(id > 0, struct(), null))"),
+    ("array_of_empty_struct", "if(id > 0, array(struct(), struct()), array())"),
+    ("array_of_nested_struct",
+     "if(id > 0, array(named_struct('a', id, 'e', struct())), array())"),
+    ("nested_array",
+     "if(id > 0, array(array(named_struct('a', id, 'e', struct()))), array())"),
+    ("map_value", "map(id, if(id > 0, struct(), null))"),
+    ("map_key", "if(id > 0, map(struct(), id), map())"),
+]
+
+
+@allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+def test_parquet_write_empty_struct_falls_back(spark_tmp_path):
+    # Spark DataSource.validateSchema rejects top-level/nested empty structs at analysis time
+    # (covered with allowEmptySchemaWrite=true below), whereas array/map shapes reach the writer.
+    for name, expr in _EMPTY_STRUCT_WRITE_EXPRS:
+        if name in ("top_level", "nested_struct"):
+            continue
+        def write(spark, path, e=expr):
+            spark.range(3).selectExpr("id", f"{e} AS c").write.parquet(path)
+        assert_gpu_fallback_write_error(
+            write,
+            f"{spark_tmp_path}/empty_struct_{name}",
+            "DataWritingCommandExec",
+            "Cannot write a schema with an empty group")
+
+
+@allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+def test_parquet_sql_write_empty_struct_falls_back(spark_tmp_table_factory):
+    for _, expr in _EMPTY_STRUCT_WRITE_EXPRS:
+        base_ctas = spark_tmp_table_factory.get()
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"CREATE TABLE {tbl} USING parquet AS SELECT id, {e} AS c FROM range(3)"),
+            base_ctas,
+            "DataWritingCommandExec",
+            "Cannot write a schema with an empty group")
+
+        base_insert = spark_tmp_table_factory.get()
+        def setup_insert(spark, tbl, e=expr):
+            schema = spark.range(1).selectExpr("id", f"{e} AS c").schema
+            ddl = ", ".join(f"{field.name} {field.dataType.simpleString()}" for field in schema)
+            spark.sql(f"CREATE TABLE {tbl} ({ddl}) USING parquet")
+        assert_gpu_fallback_write_error(
+            lambda spark, tbl, e=expr: spark.sql(
+                f"INSERT INTO {tbl} SELECT id, {e} AS c FROM range(3)"),
+            base_insert,
+            "DataWritingCommandExec",
+            "Cannot write a schema with an empty group",
+            setup_func=setup_insert)
+
+
+@pytest.mark.skipif(is_before_spark_340(),
+                    reason="spark.sql.legacy.allowEmptySchemaWrite requires Spark 3.4+")
+@allow_non_gpu("DataWritingCommandExec", "ExecutedCommandExec", "WriteFilesExec")
+def test_parquet_write_empty_struct_and_zero_col_legacy_conf_falls_back(spark_tmp_path):
+    legacy_conf = {"spark.sql.legacy.allowEmptySchemaWrite": "true"}
+    for name, expr in _EMPTY_STRUCT_WRITE_EXPRS:
+        if name not in ("top_level", "nested_struct"):
+            continue
+        assert_gpu_fallback_write_error(
+            lambda spark, path, e=expr: spark.range(3).selectExpr("id", f"{e} AS s")
+                .write.parquet(path),
+            f"{spark_tmp_path}/legacy_{name}",
+            "DataWritingCommandExec",
+            "Cannot write a schema with an empty group",
+            conf=legacy_conf)
+    assert_gpu_fallback_write_error(
+        lambda spark, path: spark.createDataFrame([()], StructType([])).write.parquet(path),
+        f"{spark_tmp_path}/legacy_zero_col",
+        "DataWritingCommandExec",
+        "Cannot write a schema with an empty group",
+        conf=legacy_conf)

@@ -25,6 +25,7 @@ import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.rapids.{DeltaCommandShims, GpuDeltaLog}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.execution.command.RunnableCommand
+import org.apache.spark.sql.types.StructType
 
 class DeltaDynamicPartitionOverwriteCommandMetaBase(
     overwriteCommand: DeltaDynamicPartitionOverwriteCommand,
@@ -50,7 +51,19 @@ class DeltaDynamicPartitionOverwriteCommandMetaBase(
       willNotWorkOnGpu("Writes with deletion vectors are not supported on GPU")
     }
 
-    RapidsDeltaUtils.tagForDeltaWrite(this, overwriteCommand.table.schema,
+    // Check both schemas for Delta and Parquet write support. Schema evolution can add
+    // columns to the query, including timestamps that require legacy rebasing.
+    val tableSchema = overwriteCommand.table.schema
+    val querySchema = overwriteCommand.query.schema
+    // Concatenating fields would hide an empty root struct from the write checks.
+    val schemaToCheck = if (tableSchema.isEmpty || querySchema == tableSchema) {
+      tableSchema
+    } else if (querySchema.isEmpty) {
+      querySchema
+    } else {
+      StructType(tableSchema.fields ++ querySchema.fields)
+    }
+    RapidsDeltaUtils.tagForDeltaWrite(this, schemaToCheck,
       Some(overwriteCommand.deltaTable.deltaLog),
       overwriteCommand.writeOptions, overwriteCommand.deltaTable.spark)
   }

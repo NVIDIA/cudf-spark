@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2021-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -29,6 +29,12 @@ object DataTypeUtils {
     case _: ArrayType | StringType | _: BinaryType => true
     case _ => false
   }
+
+  def hasEmptyStruct(dataType: DataType): Boolean =
+    TrampolineUtil.dataTypeExistsRecursively(dataType, {
+      case s: StructType => s.isEmpty
+      case _ => false
+    })
 
   def hasNestedTypes(schema: StructType): Boolean =
     schema.exists(f => isNestedType(f.dataType))

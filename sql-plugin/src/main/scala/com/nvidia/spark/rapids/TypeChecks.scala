@@ -775,6 +775,9 @@ class FileFormatChecks private (
 }
 
 object FileFormatChecks {
+  private val parquetFormats: Set[FileFormatType] =
+    Set(ParquetFormatType, DeltaFormatType, IcebergFormatType)
+
   /**
    * File format checks with separate read and write signatures for cudf.
    */
@@ -799,6 +802,12 @@ object FileFormatChecks {
       fileType: FileFormatType,
       op: FileFormatOp): Unit = {
     GpuOverrides.fileFormats(fileType)(op).tag(meta, schema, fileType, op)
+    // Parquet rejects empty groups even inside arrays or maps. Let the CPU writer
+    // report the error instead of silently losing data in the GPU writer.
+    if (op == WriteFileOp && parquetFormats.contains(fileType) &&
+        DataTypeUtils.hasEmptyStruct(schema)) {
+      meta.willNotWorkOnGpu(s"empty structs are not supported in $fileType writes")
+    }
   }
 }
 
