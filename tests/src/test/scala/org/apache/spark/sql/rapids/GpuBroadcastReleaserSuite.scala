@@ -20,7 +20,7 @@ import java.util.concurrent.{CountDownLatch, ScheduledThreadPoolExecutor, Thread
 import java.util.concurrent.atomic.AtomicReference
 
 import ai.rapids.cudf.Rmm
-import com.nvidia.spark.rapids.{DatabricksShimVersion, LogCaptureUtils,
+import com.nvidia.spark.rapids.{DatabricksShimVersion, LogCaptureUtils, RapidsConf,
   RapidsShuffleReclaimPollMsg, RapidsShuffleReclaimResponseMsg, ShimLoader,
   ShuffleCleanupEndpoint, TestUtils, UcxCatalogReclaimer}
 import com.nvidia.spark.rapids.shims.SparkShimImpl
@@ -75,6 +75,7 @@ class GpuBroadcastReleaserSuite extends AnyFunSuite {
       .set("spark.rapids.memory.cleanup.queryEnd", "broadcast")
       // the tests run their own GCs, after they check the value before the cleaning
       .set("spark.rapids.memory.cleanup.queryEnd.driverGcDelay", "600000")
+      .set(RapidsConf.SCALAR_CACHE_MAX_ENTRIES.key, "0")
     TestUtils.withGpuSparkSession(conf)(body)
   }
 

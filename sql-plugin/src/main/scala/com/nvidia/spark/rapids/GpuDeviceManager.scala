@@ -75,6 +75,9 @@ object GpuDeviceManager extends Logging {
   @volatile private var singletonMemoryInitialized: MemoryState = Uninitialized
   @volatile private var deviceId: Option[Int] = None
 
+  private[rapids] def isMemoryUninitialized: Boolean =
+    singletonMemoryInitialized == Uninitialized
+
   /**
    * Exposes the device id used while initializing the RMM pool
    */
@@ -219,6 +222,7 @@ object GpuDeviceManager extends Logging {
     poolSizeLimit = 0L
 
     GpuShuffleEnv.closeBroadcastCacheAndThen {
+      GpuScalarCache.shutdown()
       SpillFramework.shutdown()
 
       // If we close RMM resources in the shutdown hook in `MemoryCleaner`, will
@@ -751,6 +755,7 @@ object GpuDeviceManager extends Logging {
           // of pinned memory if it is configured
           initializeSpillAndMemoryEvents(conf)
           GpuShuffleEnv.init(conf)
+          GpuScalarCache.initialize(conf.get(RapidsConf.SCALAR_CACHE_MAX_ENTRIES))
           singletonMemoryInitialized = Initialized
         }
       }

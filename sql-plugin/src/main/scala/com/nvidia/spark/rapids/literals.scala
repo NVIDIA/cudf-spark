@@ -17,17 +17,21 @@
 package com.nvidia.spark.rapids
 
 import java.lang.{Boolean => JBoolean, Byte => JByte, Double => JDouble, Float => JFloat, Long => JLong, Short => JShort}
+import java.lang.ref.WeakReference
 import java.math.BigInteger
 import java.time.{LocalDate, OffsetDateTime}
 import java.util
 import java.util.{List => JList, Objects}
+import java.util.concurrent.{CountDownLatch, ExecutorService, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 
 import scala.collection.JavaConverters._
 import scala.reflect.runtime.universe.TypeTag
+import scala.util.control.NonFatal
 
-import ai.rapids.cudf.{ColumnVector, DType, HostColumnVector, Scalar}
+import ai.rapids.cudf.{ColumnVector, Cuda, DType, HostColumnVector, Scalar}
 import ai.rapids.cudf.ast
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingArray
 import com.nvidia.spark.rapids.shims.{GpuTypeShims, SparkShimImpl}
 import org.apache.commons.codec.binary.{Hex => ApacheHex}
@@ -44,6 +48,189 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
 
 
+
+/**
+ * Per-thread LRU cache for fixed-width GPU scalars. Even on legacy streams, cuDF scalar reads
+ * mutate a host bounce buffer (cudf#26404).
+ *
+ * Lock order: `GpuScalarCache` monitor before any `Lru` monitor. Never acquire `GpuScalarCache`
+ * while holding an `Lru` monitor, and never nest two `Lru` monitors. Scalar allocation (`create`),
+ * CUDA device synchronization, and native `close` calls must remain outside `Lru` monitors, and
+ * scalar allocation must remain outside `GpuScalarCache` so RMM OOM retries can proceed.
+ */
+private[rapids] object GpuScalarCache extends Logging {
+  private case class Key(device: Int, dataType: DataType, bits: Any)
+  private val defaultSelect: Int => Unit = device =>
+    if (Cuda.getDevice != device) Cuda.setDevice(device)
+  @volatile private var generation = 0L
+  private val reapEpoch = new AtomicLong()
+  private[rapids] def reapCount: Long = reapEpoch.get()
+  private[rapids] def hasPendingReap: Boolean = pending.get() > 0
+  private class Lru(owner: Thread, reap: Long = 0L)
+      extends util.LinkedHashMap[Key, Scalar](16, 0.75f, true) {
+    private val ownerRef = if (owner == null) null else new WeakReference(owner)
+    val isDisabled: Boolean = owner == null
+    val epoch: Long = generation
+    private var cooldown = 1024
+    def isDead: Boolean = {
+      val t = if (ownerRef == null) null else ownerRef.get()
+      t == null || !t.isAlive
+    }
+    def isStale: Boolean = epoch != generation || (isDisabled && {
+      val stale = reap != reapEpoch.get() || cooldown <= 0
+      if (!stale) cooldown -= 1
+      stale
+    })
+    def detach(): List[(Key, Scalar)] = synchronized {
+      val retained = this.asScala.toList
+      clear()
+      retained
+    }
+  }
+  private val local = new ThreadLocal[Lru]
+  private val pending = new AtomicInteger()
+  private val reaper: ExecutorService =
+    TrampolineUtil.newDaemonSingleThreadExecutor("GpuScalarCache")
+  private val defaultDrainTimeoutMs = 30000L
+  private var drainTimeoutMs = defaultDrainTimeoutMs
+  private var pendingDrain: CountDownLatch = _
+  private var caches = List.empty[Lru]
+  private var selectDevice: Int => Unit = defaultSelect
+  private var maxOwners = 64
+  @volatile private var capacity = 0
+
+  def initialize(
+      maxEntries: Int,
+      select: Int => Unit = defaultSelect,
+      owners: Int = 64,
+      timeoutMs: Long = -1L): Unit = synchronized {
+    val nextTimeoutMs = if (timeoutMs < 0) defaultDrainTimeoutMs else timeoutMs
+    if (capacity > 0 || caches.nonEmpty || pending.get() > 0 || pendingDrain != null) {
+      shutdown(timeoutMs = if (timeoutMs < 0) drainTimeoutMs else timeoutMs)
+    }
+    generation += 1
+    selectDevice = select
+    maxOwners = owners
+    drainTimeoutMs = nextTimeoutMs
+    capacity = maxEntries
+  }
+
+  private def release(expired: List[Lru], select: Int => Unit): Unit = {
+    expired.flatMap(_.detach()).groupBy(_._1.device).foreach { case (device, retained) =>
+      try {
+        withResource(retained.map(_._2)) { _ =>
+          select(device)
+          Cuda.deviceSynchronize()
+        }
+      } catch {
+        case NonFatal(e) => logWarning(s"Failed to drain scalars on device $device", e)
+      }
+    }
+  }
+
+  private def awaitReaper(timeoutMs: Long): Unit = {
+    val done = if (pendingDrain != null) pendingDrain else {
+      val latch = new CountDownLatch(1)
+      reaper.execute(() => latch.countDown())
+      pendingDrain = latch
+      latch
+    }
+    val waitMs = math.max(0L, timeoutMs)
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+    var interrupted = false
+    var finished = done.getCount == 0
+    try {
+      while (!finished && System.nanoTime() - deadline < 0) {
+        try {
+          finished = done.await(math.max(1L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
+        } catch {
+          case _: InterruptedException =>
+            interrupted = true
+            finished = done.getCount == 0
+        }
+      }
+      if (!finished) finished = done.getCount == 0
+      if (finished) {
+        pendingDrain = null
+      } else {
+        drainTimeoutMs = waitMs
+        throw new IllegalStateException(
+          s"Timed out after ${waitMs}ms waiting for GpuScalarCache reaper to drain")
+      }
+    } finally if (interrupted) Thread.currentThread().interrupt()
+  }
+
+  def shutdown(
+      select: Int => Unit = defaultSelect,
+      timeoutMs: Long = drainTimeoutMs): Unit = synchronized {
+    capacity = 0
+    generation += 1
+    val retained = caches
+    caches = Nil
+    release(retained, select)
+    // Registration enqueues under this monitor. Await the FIFO tail even if interrupted.
+    if (pending.get() > 0 || pendingDrain != null) awaitReaper(timeoutMs)
+    selectDevice = defaultSelect
+    maxOwners = 64
+    drainTimeoutMs = defaultDrainTimeoutMs
+  }
+
+  private def register(): Lru = synchronized {
+    val observedReap = reapEpoch.get()
+    val (dead, live) = caches.partition(_.isDead)
+    if (dead.nonEmpty) {
+      val select = selectDevice
+      pendingDrain = null
+      pending.addAndGet(dead.size)
+      reaper.execute(() => {
+        try release(dead, select) finally {
+          pending.addAndGet(-dead.size)
+          reapEpoch.incrementAndGet()
+        }
+      })
+      caches = live
+    }
+    val entries = if (capacity <= 0 || live.size + pending.get() >= maxOwners) {
+      new Lru(null, observedReap)
+    } else {
+      caches = new Lru(Thread.currentThread()) :: live
+      caches.head
+    }
+    local.set(entries)
+    entries
+  }
+
+  def get(t: DataType, bits: Any)(create: => Scalar): Scalar = {
+    if (capacity <= 0) create else {
+      val current = local.get()
+      val entries = if (current == null || current.isStale) register() else current
+      if (entries.isDisabled) create else {
+        val key = Key(Cuda.getDevice, t, bits)
+        val hit = entries.synchronized { Option(entries.get(key)).map(_.incRefCount()) }
+        hit.getOrElse {
+          // RMM may block or request a retry. Never allocate under the cache lock.
+          withResource(create) { fresh =>
+            var evicted: Scalar = null
+            val result = entries.synchronized {
+              if (entries.epoch != generation) fresh.incRefCount() else {
+                Option(entries.get(key)).getOrElse {
+                  closeOnExcept(fresh.incRefCount())(entries.put(key, _))
+                  if (entries.size() > capacity) {
+                    val oldest = entries.values().iterator()
+                    evicted = oldest.next()
+                    oldest.remove()
+                  }
+                  fresh
+                }.incRefCount()
+              }
+            }
+            closeOnExcept(result)(borrowed => withResource(evicted)(_ => borrowed))
+          }
+        }
+      }
+    }
+  }
+}
 
 object GpuScalar extends Logging {
 
@@ -245,7 +432,23 @@ object GpuScalar extends Logging {
    * @param t the data type of the scalar
    * @return a cudf Scalar. It should be closed to avoid memory leak.
    */
-  def from(v: Any, t: DataType): Scalar = t match {
+  def from(v: Any, t: DataType): Scalar = (t, v) match {
+    // Only key accepted inputs. Numeric equality must not turn an invalid cast into a hit.
+    case (LongType, _: Long | _: Int | _: Short | _: Byte) |
+         (IntegerType, _: Int | _: Short | _: Byte) | (ShortType, _: Short | _: Byte) |
+         (ByteType, _: Byte) | (BooleanType, _: Boolean) |
+         (TimestampType, _: Long | _: OffsetDateTime) | (DateType, _: Int | _: LocalDate) =>
+      GpuScalarCache.get(t, v)(create(v, t))
+    case (DoubleType, d: Double) => doubleScalar(d)
+    case (DoubleType, f: Float) => doubleScalar(f.toDouble)
+    case (FloatType, f: Float) => GpuScalarCache.get(t, JFloat.floatToRawIntBits(f))(create(v, t))
+    case _ => create(v, t)
+  }
+
+  private def doubleScalar(d: Double): Scalar =
+    GpuScalarCache.get(DoubleType, JDouble.doubleToRawLongBits(d))(Scalar.fromDouble(d))
+
+  private def create(v: Any, t: DataType): Scalar = t match {
     case nullType if v == null => nullType match {
       // Typed nulls are required for null-column materialization. Non-null Variant literals are
       // not registered for GPU execution and require Spark-4-specific VariantVal conversion.
@@ -281,9 +484,9 @@ object GpuScalar extends Logging {
           s" java.math.BigDecimal")
       }
       convertDecimalTo(dec, decType) match {
-        case element: Int => Scalar.fromDecimal(-decType.scale, element)
-        case element: Long => Scalar.fromDecimal(-decType.scale, element)
-        case element: BigInteger => Scalar.fromDecimal(-decType.scale, element)
+        case n: Int => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
+        case n: Long => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
+        case n: BigInteger => GpuScalarCache.get(t, n)(Scalar.fromDecimal(-decType.scale, n))
         case _ => throw new IllegalArgumentException(s"Expecting Long, Int or BigInteger")
       }
     case LongType => v match {

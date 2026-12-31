@@ -512,12 +512,17 @@ class ParallelUnitTestRunnerSuite extends AnyFunSuite {
     val warehouseSentinel = Files.createFile(warehouseDir.resolve("sentinel"))
 
     try {
+      GpuScalarCache.initialize(1)
+      val leakedScalar = Arm.withResource(
+        GpuScalar.from(7, org.apache.spark.sql.types.IntegerType))(identity)
+      assert(leakedScalar.getScalarHandle != 0)
       assert(!spark.sparkContext.isStopped)
       assert(SparkSession.getActiveSession.contains(spark))
       assert(SparkSession.getDefaultSession.contains(spark))
 
       ParallelUnitTestRunner.cleanupWorkerState(tmpDir)
 
+      assert(leakedScalar.getScalarHandle == 0)
       assert(spark.sparkContext.isStopped)
       assert(SparkSession.getActiveSession.isEmpty)
       assert(SparkSession.getDefaultSession.isEmpty)

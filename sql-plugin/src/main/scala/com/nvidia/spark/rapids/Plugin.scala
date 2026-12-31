@@ -823,7 +823,8 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       //
       // Here use `Spark ShutdownHookManager` to manage hooks with priority.
       // 20 priority is small enough, will run after Spark hooks.
-      TrampolineUtil.addShutdownHook(20, MemoryCleaner.removeDefaultShutdownHook())
+      TrampolineUtil.addShutdownHook(
+        20, RapidsExecutorPlugin.leakCheckHook(MemoryCleaner.removeDefaultShutdownHook()))
     }
   }
 
@@ -950,6 +951,15 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
 }
 
 object RapidsExecutorPlugin extends Logging {
+  private[rapids] def leakCheckHook(hook: Runnable): Runnable = () => {
+    if (GpuDeviceManager.isMemoryUninitialized) {
+      hook.run()
+    } else {
+      logWarning("Skipping cuDF leak-check shutdown hook because GPU device teardown did not " +
+        "finish")
+    }
+  }
+
   private def waitForProcess(cmd: Process, durationMs: Long): Option[Int] = {
     val endTime = System.currentTimeMillis() + durationMs
     do {

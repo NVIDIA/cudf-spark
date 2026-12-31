@@ -663,6 +663,7 @@ object ParallelUnitTestRunner {
             }
       }
     }
+    cleanup(GpuScalarCache.shutdown())
     cleanup(SpillFramework.shutdown())
     if (failures.nonEmpty) {
       failures.tail.foreach(failures.head.addSuppressed)
