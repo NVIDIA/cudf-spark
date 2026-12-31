@@ -21,7 +21,7 @@ import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.shims.{GpuBroadcastJoinMeta, ShimBinaryExecNode}
 
 import org.apache.spark.TaskContext
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{GpuRddUtils, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.{JoinType, LeftAnti}
@@ -124,6 +124,99 @@ object GpuBroadcastHashJoinExecBase {
       input: Seq[Attribute],
       conf: SQLConf): GpuTieredProject =
     GpuBindReferences.bindGpuReferencesTieredNoMetrics(projectList, input, conf)
+
+  private def makeBuildSidePostProjection(
+      boundProjects: List[GpuTieredProject]): Option[ColumnarBatch => ColumnarBatch] =
+    if (boundProjects.isEmpty) {
+      None
+    } else {
+      Some((batch: ColumnarBatch) => boundProjects.foldLeft(batch) {
+        case (currentBatch, boundProject) =>
+          boundProject.projectAndCloseWithRetrySingleBatch(
+            SpillableColumnarBatch(currentBatch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+      })
+    }
+
+  private[execution] def execute(
+      plan: GpuBroadcastHashJoinExecBase,
+      isNullAwareAntiJoin: Boolean): RDD[ColumnarBatch] = {
+    import GpuMetric._
+    val numOutputRows = plan.gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = plan.gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = plan.gpuLongMetric(OP_TIME_LEGACY)
+    val streamTime = plan.gpuLongMetric(STREAM_TIME)
+    val joinTime = plan.gpuLongMetric(JOIN_TIME)
+    val hashTableBuilds = plan.gpuLongMetric(HASH_TABLE_BUILDS)
+    val hashTableRebuilds = plan.gpuLongMetric(HASH_TABLE_REBUILDS)
+    val hashTableReuses = plan.gpuLongMetric(HASH_TABLE_REUSES)
+
+    val conf = plan.conf
+    val joinOptions = RapidsConf.getJoinOptions(conf, RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf))
+    val enableHashTableReuse = RapidsConf.HASH_TABLE_REUSE.get(conf)
+    val (buildPlan, streamedPlan, buildKeys) = if (plan.buildSide == GpuBuildLeft) {
+      (plan.left, plan.right, plan.leftKeys)
+    } else {
+      (plan.right, plan.left, plan.rightKeys)
+    }
+    val broadcastRelation = plan.broadcastExchange.executeColumnarBroadcast[Any]()
+    val rdd = streamedPlan.executeColumnar()
+    val buildSchema = plan.getBroadcastPlan(buildPlan).schema
+    val postProjectionAndClose = plan.buildSidePostProjection
+    // The cache needs the build and post projection keys to identify a cached build side, and uses
+    // the post projection function during construction and rebuilds. We bind these without metrics,
+    // since they can outlive the task that creates the cached artifact.
+    val (cachedPostProjectionAndClose, cachedPostProjectionKey, cachedBoundBuildKeys) =
+      if (enableHashTableReuse) {
+        (plan.cachedBuildSidePostProjection, plan.buildSidePostProjectionKey,
+          GpuBindReferences.bindGpuReferencesNoMetrics(buildKeys, buildPlan.output))
+      } else {
+        (None, Seq.empty[Seq[Expression]], Seq.empty[GpuExpression])
+      }
+    val localJoinId = plan.id
+    val joinConfig = GpuHashJoin.extractJoinConfig(plan)
+    GpuRddUtils.mapPartitionsNoClean(rdd, (tc, _, it: Iterator[ColumnarBatch]) => {
+      import joinConfig._
+      val (broadcastBuiltBatch, streamIter) =
+        GpuBroadcastHelper.getBroadcastBuiltBatchAndStreamIter(
+          broadcastRelation, buildSchema,
+          new CollectTimeIterator(NvtxRegistry.BROADCAST_JOIN_STREAM, it, streamTime))
+      val hashBackendProvider = closeOnExcept(broadcastBuiltBatch) { _ =>
+        // Check that the broadcast batch is not an empty relation before we pass it to the join.
+        broadcastRelation.value match {
+          case batch: SerializeConcatHostBuffersDeserializeBatch if enableHashTableReuse =>
+            val taskContext = if (tc != null) tc else TaskContext.get()
+            val demandId = HashBuildDemandId(localJoinId, taskContext.stageId(),
+              taskContext.stageAttemptNumber())
+            batch.createCachedHashBackendProvider(buildSide, demandId, cachedPostProjectionKey,
+              cachedBoundBuildKeys, compareNullsEqual, filterOutNull, cachedPostProjectionAndClose,
+              HashBuildMetrics(hashTableBuilds, hashTableRebuilds, hashTableReuses))
+          case _ => OnDemandHashBackendProvider
+        }
+      }
+      val builtBatch = postProjectionAndClose.map(_(broadcastBuiltBatch))
+        .getOrElse(broadcastBuiltBatch)
+      if (isNullAwareAntiJoin) {
+        // Support null-aware anti join (spark.sql.optimizeNullAwareAntiJoin); Spark guarantees
+        // LeftAnti, BuildRight, and single key.
+        if (builtBatch.numRows() == 0) {
+          withResource(builtBatch)(_ => streamIter)
+        } else if (closeOnExcept(builtBatch)(GpuHashJoin.anyNullInKey(_, boundBuildKeys))) {
+          withResource(builtBatch)(_ => Iterator.empty)
+        } else {
+          val nullFilteredStreamIter = streamIter.map { cb =>
+            GpuHashJoin.filterNullsWithRetryAndClose(
+              SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY), boundStreamKeys)
+          }
+          GpuHashJoin.doJoin(joinConfig, builtBatch, nullFilteredStreamIter, joinOptions,
+            numOutputRows, numOutputBatches, opTime, joinTime, hashBackendProvider)
+        }
+      } else {
+        // builtBatch will be closed in doJoin
+        GpuHashJoin.doJoin(joinConfig, builtBatch, streamIter, joinOptions, numOutputRows,
+          numOutputBatches, opTime, joinTime, hashBackendProvider)
+      }
+    })
+  }
 }
 
 abstract class GpuBroadcastHashJoinExecBase(
@@ -204,18 +297,9 @@ abstract class GpuBroadcastHashJoinExecBase(
 
   private def makeBuildSidePostProjection(
       bindProject: GpuProjectExec => GpuTieredProject):
-      Option[ColumnarBatch => ColumnarBatch] = {
-    if (buildSidePostProjects.nonEmpty) {
-      val boundProjects = buildSidePostProjects.map(bindProject)
-      Some((batch: ColumnarBatch) => boundProjects.foldLeft(batch) {
-        case (currentBatch, boundProject) =>
-          boundProject.projectAndCloseWithRetrySingleBatch(
-            SpillableColumnarBatch(currentBatch, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
-      })
-    } else {
-      None
-    }
-  }
+      Option[ColumnarBatch => ColumnarBatch] =
+    GpuBroadcastHashJoinExecBase.makeBuildSidePostProjection(
+      buildSidePostProjects.map(bindProject))
 
   protected def buildSidePostProjection: Option[ColumnarBatch => ColumnarBatch] = {
     // Spark prepares the build subtree before the join executes. The extracted projects are
@@ -248,98 +332,8 @@ abstract class GpuBroadcastHashJoinExecBase(
     throw new IllegalStateException(
       "GpuBroadcastHashJoin does not support row-based processing")
 
-  protected def doColumnarBroadcastJoin(): RDD[ColumnarBatch] = {
-    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
-    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
-    val opTime = gpuLongMetric(OP_TIME_LEGACY)
-    val streamTime = gpuLongMetric(STREAM_TIME)
-    val joinTime = gpuLongMetric(JOIN_TIME)
-    val hashTableBuilds = gpuLongMetric(HASH_TABLE_BUILDS)
-    val hashTableRebuilds = gpuLongMetric(HASH_TABLE_REBUILDS)
-    val hashTableReuses = gpuLongMetric(HASH_TABLE_REUSES)
-
-    val targetSize = RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf)
-    val joinOptions = RapidsConf.getJoinOptions(conf, targetSize)
-    val enableHashTableReuse = RapidsConf.HASH_TABLE_REUSE.get(conf)
-
-    val broadcastRelation = broadcastExchange.executeColumnarBroadcast[Any]()
-
-    val rdd = streamedPlan.executeColumnar()
-    val buildSchema = getBroadcastPlan(buildPlan).schema
-    val postProjectionAndClose = buildSidePostProjection
-    // The cache needs the build and post projection keys to identify a cached build side, and uses
-    // the post projection function during construction and rebuilds. We bind these without metrics,
-    // since they can outlive the task that creates the cached artifact.
-    val (cachedPostProjectionAndClose, cachedPostProjectionKey, cachedBoundBuildKeys) =
-      if (enableHashTableReuse) {
-        (
-          cachedBuildSidePostProjection,
-          buildSidePostProjectionKey,
-          GpuBindReferences.bindGpuReferencesNoMetrics(buildKeys, buildPlan.output))
-      } else {
-        (None, Seq.empty[Seq[Expression]], Seq.empty[GpuExpression])
-      }
-    val localIsNullAwareAntiJoin = isNullAwareAntiJoin
-    val localJoinId = id
-    rdd.mapPartitions { it =>
-      val (broadcastBuiltBatch, streamIter) =
-        GpuBroadcastHelper.getBroadcastBuiltBatchAndStreamIter(
-          broadcastRelation,
-          buildSchema,
-          new CollectTimeIterator(NvtxRegistry.BROADCAST_JOIN_STREAM, it, streamTime))
-      val hashBackendProvider = closeOnExcept(broadcastBuiltBatch) { _ =>
-        // Check that the broadcast batch is not an empty relation before we pass it to the join.
-        val broadcastBatch = broadcastRelation.value match {
-          case batch: SerializeConcatHostBuffersDeserializeBatch => Some(batch)
-          case _ => None
-        }
-        if (enableHashTableReuse) {
-          broadcastBatch.map { batch =>
-            val taskContext = TaskContext.get()
-            val demandId = HashBuildDemandId(localJoinId, taskContext.stageId(),
-              taskContext.stageAttemptNumber())
-            val filterOutNulls = GpuHashJoin.buildSideNeedsNullFilter(
-              joinType, compareNullsEqual, buildSide, buildKeys)
-            batch.createCachedHashBackendProvider(buildSide, demandId, cachedPostProjectionKey,
-              cachedBoundBuildKeys, compareNullsEqual, filterOutNulls,
-              cachedPostProjectionAndClose,
-              HashBuildMetrics(hashTableBuilds, hashTableRebuilds, hashTableReuses))
-          }.getOrElse(OnDemandHashBackendProvider)
-        } else {
-          OnDemandHashBackendProvider
-        }
-      }
-      val builtBatch = postProjectionAndClose.map(_(broadcastBuiltBatch))
-          .getOrElse(broadcastBuiltBatch)
-      if (localIsNullAwareAntiJoin) {
-        // This is to support the null-aware anti join for the LeftAnti join with
-        // BuildRight. See the config "spark.sql.optimizeNullAwareAntiJoin".
-        // Spark already executes all the check for the requirements, e.g. join type,
-        // build side, keys length == 1. So no need to do it here again.
-        // This will cover mainly 3 cases as below, similar as what Spark does.
-        if (builtBatch.numRows() == 0) {
-          // Build side is empty, return the stream iterator directly.
-          withResource(builtBatch)(_ => streamIter)
-        } else if (closeOnExcept(builtBatch)(GpuHashJoin.anyNullInKey(_, boundBuildKeys))) {
-          // Spark will return an empty iterator if any nulls in the right table
-          withResource(builtBatch)(_ => Iterator.empty)
-        } else {
-          // Nulls will be filtered out
-          val nullFilteredStreamIter = streamIter.map { cb =>
-            GpuHashJoin.filterNullsWithRetryAndClose(
-              SpillableColumnarBatch(cb, SpillPriorities.ACTIVE_ON_DECK_PRIORITY),
-              boundStreamKeys)
-          }
-          doJoin(builtBatch, nullFilteredStreamIter, joinOptions, numOutputRows,
-            numOutputBatches, opTime, joinTime, hashBackendProvider)
-        }
-      } else {
-        // builtBatch will be closed in doJoin
-        doJoin(builtBatch, streamIter, joinOptions, numOutputRows, numOutputBatches, opTime,
-          joinTime, hashBackendProvider)
-      }
-    }
-  }
+  protected def doColumnarBroadcastJoin(): RDD[ColumnarBatch] =
+    GpuBroadcastHashJoinExecBase.execute(this, isNullAwareAntiJoin)
 
   override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
     doColumnarBroadcastJoin()

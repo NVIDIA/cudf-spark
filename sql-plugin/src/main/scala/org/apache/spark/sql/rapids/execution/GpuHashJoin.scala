@@ -872,6 +872,98 @@ object GpuHashJoin {
     keys.forall(_.dataType.isInstanceOf[IntegralType]) &&
       keys.map(_.dataType.defaultSize).sum <= 8
   }
+
+  final case class HashJoinConfig(
+      joinType: JoinType,
+      buildSide: GpuBuildSide,
+      compareNullsEqual: Boolean,
+      filterOutNull: Boolean,
+      boundBuildKeys: Seq[GpuExpression],
+      boundStreamKeys: Seq[GpuExpression],
+      boundConditionLeftRight: Option[GpuExpression],
+      condition: Option[Expression],
+      leftOutputSize: Int,
+      rightOutputSize: Int,
+      streamedOutput: Seq[Attribute])
+
+  def extractJoinConfig(plan: GpuHashJoin): HashJoinConfig = {
+    val compareNullsEqual = plan.compareNullsEqual
+    HashJoinConfig(
+      plan.joinType,
+      plan.buildSide,
+      compareNullsEqual,
+      buildSideNeedsNullFilter(plan.joinType, compareNullsEqual, plan.buildSide, plan.buildKeys),
+      plan.boundBuildKeys,
+      plan.boundStreamKeys,
+      plan.boundConditionLeftRight,
+      plan.condition,
+      plan.left.output.size,
+      plan.right.output.size,
+      plan.streamedPlan.output)
+  }
+
+  def doJoin(
+      joinConfig: HashJoinConfig,
+      builtBatch: ColumnarBatch,
+      stream: Iterator[ColumnarBatch],
+      joinOptions: JoinOptions,
+      numOutputRows: GpuMetric,
+      numOutputBatches: GpuMetric,
+      opTime: GpuMetric,
+      joinTime: GpuMetric,
+      hashBackendProvider: HashBackendProvider =
+        OnDemandHashBackendProvider): Iterator[ColumnarBatch] = {
+    import joinConfig._
+
+    val nullFiltered = if (filterOutNull) {
+      val sb = closeOnExcept(builtBatch)(
+        SpillableColumnarBatch(_, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
+      filterNullsWithRetryAndClose(sb, boundBuildKeys)
+    } else {
+      builtBatch
+    }
+
+    val spillableBuiltBatch = withResource(nullFiltered)(LazySpillableColumnarBatch(_, "built"))
+    val lazyStream = stream.map { cb =>
+      withResource(cb)(LazySpillableColumnarBatch(_, "stream_batch"))
+    }
+    def newLazyCond(): Option[LazyCompiledCondition] =
+      boundConditionLeftRight.map(LazyCompiledCondition(_, leftOutputSize, rightOutputSize))
+
+    // The HashJoinIterator takes ownership of the built keys and built data. It will close
+    // them when it is done
+    val joinIterator = joinType match {
+      case ExistenceJoin(_) =>
+        new HashedExistenceJoinIterator(spillableBuiltBatch, boundBuildKeys, lazyStream,
+          boundStreamKeys, newLazyCond(), buildSide, joinConfig.compareNullsEqual, opTime, joinTime)
+      case FullOuter | LeftOuter | RightOuter if joinType == FullOuter ||
+          (joinType == LeftOuter && buildSide == GpuBuildLeft) ||
+          (joinType == RightOuter && buildSide == GpuBuildRight) =>
+        // Build rows can match any stream batch. Emit unmatched build rows only after all
+        // stream batches have been processed, including when the stream is empty.
+        new HashOuterJoinIterator(joinType, spillableBuiltBatch, boundBuildKeys, None, None,
+          lazyStream, boundStreamKeys, streamedOutput, newLazyCond(), joinOptions, buildSide,
+          joinConfig.compareNullsEqual, condition, opTime, joinTime, hashBackendProvider)
+      case _ =>
+        newLazyCond() match {
+          case Some(lazyCond) =>
+            new ConditionalHashJoinIterator(spillableBuiltBatch, boundBuildKeys, None,
+              lazyStream, boundStreamKeys, streamedOutput, lazyCond, joinOptions, joinType,
+              buildSide, joinConfig.compareNullsEqual, condition, opTime, joinTime,
+              hashBackendProvider)
+          case None =>
+            new HashJoinIterator(spillableBuiltBatch, boundBuildKeys, None, lazyStream,
+              boundStreamKeys, streamedOutput, joinOptions, joinType, buildSide,
+              joinConfig.compareNullsEqual, condition, opTime, joinTime, hashBackendProvider)
+        }
+    }
+
+    joinIterator.map { cb =>
+      numOutputRows += cb.numRows()
+      numOutputBatches += 1
+      cb
+    }
+  }
 }
 
 
@@ -2466,84 +2558,9 @@ trait GpuHashJoin extends GpuJoinExec {
       joinTime: GpuMetric,
       hashBackendProvider: HashBackendProvider =
         OnDemandHashBackendProvider): Iterator[ColumnarBatch] = {
-
-    val filterOutNull = GpuHashJoin.buildSideNeedsNullFilter(joinType, compareNullsEqual,
-      buildSide, buildKeys)
-
-    val nullFiltered = if (filterOutNull) {
-      val sb = closeOnExcept(builtBatch)(
-        SpillableColumnarBatch(_, SpillPriorities.ACTIVE_ON_DECK_PRIORITY))
-      GpuHashJoin.filterNullsWithRetryAndClose(sb, boundBuildKeys)
-    } else {
-      builtBatch
-    }
-
-    val spillableBuiltBatch = withResource(nullFiltered) {
-      LazySpillableColumnarBatch(_, "built")
-    }
-
-    val lazyStream = stream.map { cb =>
-      withResource(cb) { cb =>
-        LazySpillableColumnarBatch(cb, "stream_batch")
-      }
-    }
-
-    // The HashJoinIterator takes ownership of the built keys and built data. It will close
-    // them when it is done
-    val joinIterator = joinType match {
-      case ExistenceJoin(_) =>
-        // Create a new LazyCompiledCondition for this iterator (it takes ownership)
-        val lazyCond = boundConditionLeftRight.map { cond =>
-          LazyCompiledCondition(cond, left.output.size, right.output.size)
-        }
-        new HashedExistenceJoinIterator(
-          spillableBuiltBatch,
-          boundBuildKeys,
-          lazyStream,
-          boundStreamKeys,
-          lazyCond,
-          buildSide,
-          compareNullsEqual,
-          opTime,
-          joinTime)
-      case FullOuter | LeftOuter | RightOuter if joinType == FullOuter ||
-          (joinType == LeftOuter && buildSide == GpuBuildLeft) ||
-          (joinType == RightOuter && buildSide == GpuBuildRight) =>
-        // Build rows can match any stream batch. Emit unmatched build rows only after all
-        // stream batches have been processed, including when the stream is empty.
-        // Create a new LazyCompiledCondition for this iterator (it takes ownership)
-        val lazyCond = boundConditionLeftRight.map { cond =>
-          LazyCompiledCondition(cond, left.output.size, right.output.size)
-        }
-        new HashOuterJoinIterator(joinType, spillableBuiltBatch, boundBuildKeys, None,
-          None,
-          lazyStream, boundStreamKeys, streamedPlan.output,
-          lazyCond, joinOptions, buildSide,
-          compareNullsEqual, condition, opTime, joinTime, hashBackendProvider)
-      case _ =>
-        if (boundConditionLeftRight.isDefined) {
-          // ConditionalHashJoinIterator will close the LazyCompiledCondition
-          // Create a new LazyCompiledCondition for this iterator (it takes ownership)
-          val lazyCond = LazyCompiledCondition(
-            boundConditionLeftRight.get,
-            left.output.size,
-            right.output.size)
-          new ConditionalHashJoinIterator(spillableBuiltBatch, boundBuildKeys, None,
-            lazyStream, boundStreamKeys, streamedPlan.output, lazyCond,
-            joinOptions, joinType, buildSide,
-            compareNullsEqual, condition, opTime, joinTime, hashBackendProvider)
-        } else {
-          new HashJoinIterator(spillableBuiltBatch, boundBuildKeys, None,
-            lazyStream, boundStreamKeys, streamedPlan.output, joinOptions,
-            joinType, buildSide, compareNullsEqual, condition, opTime, joinTime,
-            hashBackendProvider)
-        }
-    }
-
-    joinIterator.map { cb =>
-      numOutputRows += cb.numRows()
-      numOutputBatches += 1
-      cb
-    }
+    GpuHashJoin.doJoin(
+      GpuHashJoin.extractJoinConfig(this),
+      builtBatch, stream, joinOptions, numOutputRows, numOutputBatches,
+      opTime, joinTime, hashBackendProvider)
   }
 }
