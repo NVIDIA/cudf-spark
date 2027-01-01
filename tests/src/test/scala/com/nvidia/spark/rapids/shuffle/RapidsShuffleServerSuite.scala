@@ -1867,7 +1867,11 @@ class RapidsShuffleServerSuite extends RapidsShuffleTestHelper {
       RapidsShuffleTransport.closeServerThenTransport(Some(server), Some(transport)))
     // the caller still sees the interrupt
     assert(thrown eq interrupted)
+    verify(server, times(1)).close()
     verify(transport, times(1)).close()
+    val closes = inOrder(server, transport)
+    closes.verify(server).close()
+    closes.verify(transport).close()
   }
 
   /**
@@ -1894,7 +1898,7 @@ class RapidsShuffleServerSuite extends RapidsShuffleTestHelper {
   }
 
   test("a driver shuffle manager stops without starting UCX regardless of SparkEnv") {
-    Seq(null, mockSparkEnv("driver"), mockSparkEnv("1")).foreach { env =>
+    Seq(mockSparkEnv("driver"), null, mockSparkEnv("1")).foreach { env =>
       val server = mock[RapidsShuffleServer]
       withSparkEnv(env) {
         withExecutorManager(server, isDriver = true) { (manager, transports) =>

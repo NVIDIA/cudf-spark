@@ -56,6 +56,7 @@ object TestUtils extends Assertions {
   private[rapids] def mockSparkEnv(executorId: String): SparkEnv = {
     val env = mock[SparkEnv]
     when(env.executorId).thenReturn(executorId)
+    when(env.conf).thenReturn(new SparkConf(loadDefaults = false))
     env
   }
 
