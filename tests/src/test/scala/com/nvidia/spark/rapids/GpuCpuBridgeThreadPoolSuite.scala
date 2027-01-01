@@ -18,7 +18,6 @@ package com.nvidia.spark.rapids
 
 import java.util.concurrent.Callable
 
-import com.nvidia.spark.rapids.TestUtils.{mockSparkEnv, withSparkEnv}
 import org.scalatest.funsuite.AnyFunSuite
 
 class GpuCpuBridgeThreadPoolSuite extends AnyFunSuite {
@@ -59,14 +58,18 @@ class GpuCpuBridgeThreadPoolSuite extends AnyFunSuite {
     assert(future.submitTime === 123L)
   }
 
-  test("the CPU bridge JVM hook stops the pool only outside a cluster executor") {
-    Seq((mockSparkEnv("1"), false), (mockSparkEnv("driver"), true), (null, true)).foreach {
-      case (env, expected) =>
-        var stopped = false
-        withSparkEnv(env) {
-          GpuCpuBridgeThreadPool.runShutdownHook { stopped = true }
-        }
-        assert(stopped == expected)
+  test("the CPU bridge JVM hook uses the captured executor role") {
+    try {
+      GpuCpuBridgeThreadPool.setClusterExecutor(true)
+      var stopped = false
+      GpuCpuBridgeThreadPool.runShutdownHook { stopped = true }
+      assert(!stopped)
+
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
+      GpuCpuBridgeThreadPool.runShutdownHook { stopped = true }
+      assert(stopped)
+    } finally {
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
     }
   }
 

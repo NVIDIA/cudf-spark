@@ -695,15 +695,15 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
   // Captured at init; a null or driver environment at shutdown must not change the role.
   @volatile private var isClusterExecutor: Boolean = false
 
-  /** True for a cluster executor, whether recorded at init or visible in the live environment. */
-  private def shouldSkipShutdownTeardown: Boolean =
-    isClusterExecutor || TrampolineUtil.isClusterExecutor(SparkEnv.get)
+  /** True when this plugin initialized on a cluster executor. */
+  private def shouldSkipShutdownTeardown: Boolean = isClusterExecutor
 
   override def init(
       pluginContext: PluginContext,
       extraConf: java.util.Map[String, String]): Unit = {
     // Keep the process role even if SparkEnv is cleared before shutdown.
     isClusterExecutor = TrampolineUtil.isClusterExecutor(SparkEnv.get)
+    GpuCpuBridgeThreadPool.setClusterExecutor(isClusterExecutor)
     initializeExecutor(pluginContext, extraConf)
   }
 
@@ -840,22 +840,17 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
       // Here use `Spark ShutdownHookManager` to manage hooks with priority.
       // 20 priority is small enough, will run after Spark hooks.
       val hook = MemoryCleaner.removeDefaultShutdownHook()
-      TrampolineUtil.addShutdownHook(20, wrapCheckLeakHook(hook))
+      TrampolineUtil.addShutdownHook(20,
+        RapidsExecutorPlugin.wrapCheckLeakHook(hook, isClusterExecutor))
     }
   }
 
   /**
-   * Runs `delegate` unless this is a cluster executor, where remaining native entries can still
-   * belong to running tasks. The live environment is also checked on each run because the role
-   * may not be visible when the hook is registered.
+   * Runs `delegate` unless this plugin was initialized on a cluster executor, where remaining
+   * native entries can still belong to running tasks.
    */
-  private[rapids] def wrapCheckLeakHook(delegate: Runnable): Runnable = () => {
-    if (shouldSkipShutdownTeardown) {
-      logInfo("Skipping RAPIDS leak checks on cluster executor exit")
-    } else {
-      delegate.run()
-    }
-  }
+  private[rapids] def wrapCheckLeakHook(delegate: Runnable): Runnable =
+    RapidsExecutorPlugin.wrapCheckLeakHook(delegate, isClusterExecutor)
 
   private def checkCudfVersion(conf: RapidsConf): Unit = {
     try {
@@ -889,10 +884,11 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
   }
 
   /**
-   * On a cluster executor, skip destructive teardown of native memory, spill, shuffle, and pools:
-   * Spark's `Executor.stop()` does not wait for running tasks, and the executor process exits
-   * right after shutdown. Only the profilers still run, to flush and close their output. Local
-   * mode and a null or driver environment keep the full teardown.
+   * On a cluster executor, skip destructive teardown of RAPIDS native memory, spill, shuffle,
+   * and pools: Spark's `Executor.stop()` does not wait for running tasks, and the executor
+   * process exits right after shutdown. Profilers and extra executor plugins still shut down so
+   * they can flush or release their own resources. Local mode and a driver environment keep the
+   * full teardown.
    */
   override def shutdown(): Unit = {
     if (shouldSkipShutdownTeardown) {
@@ -900,7 +896,8 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
         "Spark tasks can still be running")
       RapidsPluginUtils.safeShutdown(Seq(
         () => shutdownProfiler(),
-        () => shutdownAsyncProfilerIfEnabled()))
+        () => shutdownAsyncProfilerIfEnabled()) ++
+        extraExecutorPlugins.map(plugin => () => plugin.shutdown()))
     } else {
       shutdownInProcess()
     }
@@ -917,8 +914,16 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
    */
   private[rapids] def shutdownAsyncProfilerIfEnabled(): Unit = {
     if (isAsyncProfilerEnabled) {
-      AsyncProfilerOnExecutor.shutdown()
+      shutdownAsyncProfiler()
     }
+  }
+
+  /** Stops the async profiler; separated from the enabled gate for test doubles. */
+  private[rapids] def shutdownAsyncProfiler(): Unit = AsyncProfilerOnExecutor.shutdown()
+
+  /** Sets the async profiler enablement flag; used by tests of the shutdown gate. */
+  private[rapids] def setAsyncProfilerEnabled(enabled: Boolean): Unit = {
+    isAsyncProfilerEnabled = enabled
   }
 
   /** Runs the full teardown for local mode or when no cluster executor role is known. */
@@ -1012,6 +1017,20 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
 }
 
 object RapidsExecutorPlugin extends Logging {
+  /**
+   * Wraps `delegate` with a captured cluster-executor role. The closure holds only the delegate
+   * and the role value, so a registered JVM hook does not retain a plugin instance.
+   */
+  private[rapids] def wrapCheckLeakHook(
+      delegate: Runnable,
+      isClusterExecutor: Boolean): Runnable = () => {
+    if (isClusterExecutor) {
+      logInfo("Skipping RAPIDS leak checks on cluster executor exit")
+    } else {
+      delegate.run()
+    }
+  }
+
   private def waitForProcess(cmd: Process, durationMs: Long): Option[Int] = {
     val endTime = System.currentTimeMillis() + durationMs
     do {

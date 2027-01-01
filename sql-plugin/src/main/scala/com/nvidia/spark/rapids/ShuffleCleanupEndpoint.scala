@@ -22,7 +22,6 @@ import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.jni.RmmSpark
 
-import org.apache.spark.SparkEnv
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.{GpuBroadcastReleaser, GpuShuffleEnv}
@@ -51,6 +50,7 @@ class ShuffleCleanupEndpoint(
   extends Logging with AutoCloseable {
 
   private val executorId: String = pluginContext.executorID()
+  private val isClusterExecutor: Boolean = TrampolineUtil.isClusterExecutorId(executorId)
 
   private val pollTask = new Runnable {
     override def run(): Unit = {
@@ -105,11 +105,12 @@ class ShuffleCleanupEndpoint(
   }
 
   /**
-   * Runs `cleanup` unless the endpoint is closed or this JVM is a cluster executor, where tasks
-   * may still be using the shuffle catalog. The environment is read when the hook runs.
+   * Runs `cleanup` unless the endpoint is closed or its owning executor is a cluster executor,
+   * where tasks may still be using the shuffle catalog. The role comes from the endpoint's
+   * plugin context, not the mutable global environment.
    */
   private[rapids] def runShutdownHook(cleanup: => Unit): Unit = {
-    if (!closed && !TrampolineUtil.isClusterExecutor(SparkEnv.get)) {
+    if (!closed && !isClusterExecutor) {
       logInfo("Shutdown hook triggered, performing final cleanup")
       try {
         cleanup

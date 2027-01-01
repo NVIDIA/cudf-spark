@@ -46,7 +46,7 @@ class RapidsExecutorPluginSuite extends AnyFunSuite {
       calls += "profiler"
     }
 
-    override private[rapids] def shutdownAsyncProfilerIfEnabled(): Unit = {
+    override private[rapids] def shutdownAsyncProfiler(): Unit = {
       calls += "async profiler"
     }
   }
@@ -61,52 +61,86 @@ class RapidsExecutorPluginSuite extends AnyFunSuite {
       }
   }
 
-  test("cluster executor shutdown flushes both profilers without in-process teardown") {
-    val plugin = new RecordingExecutorPlugin
-    withSparkEnv(mockSparkEnv("1")) {
-      plugin.shutdown()
+  test("cluster executor shutdown flushes profiler and only enabled async profiler") {
+    try {
+      Seq(true -> Seq("profiler", "async profiler"), false -> Seq("profiler")).foreach {
+        case (asyncEnabled, expected) =>
+          val plugin = new RecordingExecutorPlugin
+          plugin.setAsyncProfilerEnabled(asyncEnabled)
+          withSparkEnv(mockSparkEnv("1")) {
+            plugin.init(mock[PluginContext], Collections.emptyMap[String, String]())
+            SparkEnv.set(null)
+            plugin.shutdown()
+          }
+          assert(plugin.calls.toSeq == expected)
+      }
+    } finally {
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
     }
-    assert(plugin.calls.toSeq == Seq("profiler", "async profiler"))
   }
 
   test("executor shutdown runs in-process teardown in local mode or without a SparkEnv") {
-    Seq(mockSparkEnv("driver"), null).foreach { env =>
-      val plugin = new RecordingExecutorPlugin
-      withSparkEnv(env) {
-        plugin.shutdown()
+    try {
+      Seq(mockSparkEnv("driver"), null).foreach { env =>
+        val plugin = new RecordingExecutorPlugin
+        withSparkEnv(env) {
+          plugin.init(mock[PluginContext], Collections.emptyMap[String, String]())
+          plugin.shutdown()
+        }
+        assert(plugin.calls.toSeq == Seq("teardown"))
       }
-      assert(plugin.calls.toSeq == Seq("teardown"))
+    } finally {
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
     }
   }
 
   test("cluster executor shutdown and leak checks stay guarded after SparkEnv is cleared") {
-    val plugin = new RecordingExecutorPlugin
-    val checkLeaks = mock[Runnable]
-    withSparkEnv(mockSparkEnv("1")) {
-      plugin.init(mock[PluginContext], Collections.emptyMap[String, String]())
-      SparkEnv.set(null)
-      plugin.shutdown()
-      plugin.wrapCheckLeakHook(checkLeaks).run()
+    try {
+      val plugin = new RecordingExecutorPlugin
+      val checkLeaks = mock[Runnable]
+      withSparkEnv(mockSparkEnv("1")) {
+        plugin.init(mock[PluginContext], Collections.emptyMap[String, String]())
+        SparkEnv.set(null)
+        plugin.shutdown()
+        plugin.wrapCheckLeakHook(checkLeaks).run()
+      }
+      assert(plugin.calls.toSeq == Seq("profiler"))
+      verifyNoInteractions(checkLeaks)
+    } finally {
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
     }
-    assert(plugin.calls.toSeq == Seq("profiler", "async profiler"))
-    verifyNoInteractions(checkLeaks)
   }
 
-  test("the leak check hook reads the live environment when no cluster executor was captured") {
-    val plugin = new RecordingExecutorPlugin
-    var checks = 0
-    val hook = plugin.wrapCheckLeakHook(() => { checks += 1 })
-    withSparkEnv(mockSparkEnv("1")) {
-      hook.run()
-      assert(checks == 0)
-    }
-    withSparkEnv(mockSparkEnv("driver")) {
-      hook.run()
-      assert(checks == 1)
-    }
-    withSparkEnv(null) {
-      hook.run()
-      assert(checks == 2)
+  test("the leak check hook uses the captured role rather than the live environment") {
+    try {
+      val plugin = new RecordingExecutorPlugin
+      var checks = 0
+      val hook = plugin.wrapCheckLeakHook(() => { checks += 1 })
+      withSparkEnv(mockSparkEnv("1")) {
+        hook.run()
+        assert(checks == 1)
+      }
+      withSparkEnv(null) {
+        hook.run()
+        assert(checks == 2)
+      }
+
+      val clusterPlugin = new RecordingExecutorPlugin
+      withSparkEnv(mockSparkEnv("1")) {
+        clusterPlugin.init(mock[PluginContext], Collections.emptyMap[String, String]())
+      }
+      var clusterChecks = 0
+      val clusterHook = clusterPlugin.wrapCheckLeakHook(() => { clusterChecks += 1 })
+      withSparkEnv(mockSparkEnv("driver")) {
+        clusterHook.run()
+        assert(clusterChecks == 0)
+      }
+      withSparkEnv(null) {
+        clusterHook.run()
+        assert(clusterChecks == 0)
+      }
+    } finally {
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
     }
   }
 

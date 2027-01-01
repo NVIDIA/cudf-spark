@@ -207,18 +207,39 @@ class ShuffleCleanupEndpointSuite extends AnyFunSuite {
     }
   }
 
-  test("the shuffle cleanup hook runs final cleanup only outside a cluster executor") {
-    val ctx = mock[PluginContext]
-    when(ctx.executorID()).thenReturn("1")
-    val endpoint = new ShuffleCleanupEndpoint(ctx, executorService = mock[ScheduledExecutorService])
-    Seq((mockSparkEnv("1"), false), (mockSparkEnv("driver"), true), (null, true)).foreach {
-      case (env, expected) =>
+  test("the shuffle cleanup hook uses the endpoint's executor role") {
+    Seq("1" -> false, "driver" -> true, "" -> true).foreach { case (id, expected) =>
+      val ctx = mock[PluginContext]
+      when(ctx.executorID()).thenReturn(id)
+      val endpoint = new ShuffleCleanupEndpoint(ctx,
+        executorService = mock[ScheduledExecutorService])
+      Seq(mockSparkEnv("driver"), null, mockSparkEnv("1")).foreach { env =>
         var cleaned = false
         withSparkEnv(env) {
           endpoint.runShutdownHook { cleaned = true }
         }
         assert(cleaned == expected)
+      }
     }
+  }
+
+  test("the shuffle cleanup hook skips closed endpoints and swallows cleanup failures") {
+    val ctx = mock[PluginContext]
+    when(ctx.executorID()).thenReturn("driver")
+    val endpoint = new ShuffleCleanupEndpoint(ctx,
+      executorService = mock[ScheduledExecutorService])
+    endpoint.runShutdownHook {
+      throw new IllegalStateException("injected cleanup failure")
+    }
+
+    var cleaned = false
+    endpoint.runShutdownHook { cleaned = true }
+    assert(cleaned)
+
+    endpoint.close()
+    var cleanedAfterClose = false
+    endpoint.runShutdownHook { cleanedAfterClose = true }
+    assert(!cleanedAfterClose)
   }
 
   test("a closed UCX endpoint starts no further reclaim") {

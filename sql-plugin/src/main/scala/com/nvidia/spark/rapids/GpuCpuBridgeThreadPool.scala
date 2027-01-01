@@ -108,6 +108,7 @@ object GpuCpuBridgeThreadPool extends Logging {
   @volatile private var threadPool: Option[ThreadPoolExecutor] = None
   @volatile private var hasShutdown: Boolean = false
   @volatile private var shutdownHookRegistered: Boolean = false
+  @volatile private var clusterExecutor: Boolean = false
   private val lock = new Object()
   
   /**
@@ -203,7 +204,8 @@ object GpuCpuBridgeThreadPool extends Logging {
               
               threadPool = Some(newPool)
               
-              // Register the JVM shutdown hook once; it reads the process role when it runs.
+              // Register the JVM shutdown hook once; it uses the executor role captured at
+              // plugin initialization.
               if (!shutdownHookRegistered) {
                 Runtime.getRuntime.addShutdownHook(new Thread("gpu-cpu-bridge-shutdown") {
                   override def run(): Unit = runShutdownHook { shutdown() }
@@ -273,13 +275,18 @@ object GpuCpuBridgeThreadPool extends Logging {
     }
   }
   
+  /** Sets the executor role captured by `RapidsExecutorPlugin.init`. */
+  private[rapids] def setClusterExecutor(value: Boolean): Unit = {
+    clusterExecutor = value
+  }
+
   /**
    * Runs `stopPool` unless this JVM is a cluster executor, where tasks can still use the shared
-   * pool while the process exits. The environment is read when the hook runs because this
-   * singleton registers its hook once.
+   * pool while the process exits. The role is captured at initialization, not re-read from the
+   * mutable global environment.
    */
   private[rapids] def runShutdownHook(stopPool: => Unit): Unit = {
-    if (!TrampolineUtil.isClusterExecutor(SparkEnv.get)) {
+    if (!clusterExecutor) {
       stopPool
     }
   }

@@ -1875,14 +1875,16 @@ class RapidsShuffleServerSuite extends RapidsShuffleTestHelper {
    * mocks. The manager builds the configured transport class by reflection, and a constructor
    * mock makes that transport serve `server` and lets `body` observe any construction.
    */
-  private def withExecutorManager(server: RapidsShuffleServer)(
+  private def withExecutorManager(
+      server: RapidsShuffleServer,
+      isDriver: Boolean)(
       body: (RapidsShuffleInternalManagerBase, MockedConstruction[UCXShuffleTransport]) => Unit
   ): Unit = {
     val conf = new SparkConf(loadDefaults = false).set("spark.rapids.shuffle.mode", "UCX")
     withResource(mockConstruction(classOf[UCXShuffleTransport],
         (transport: UCXShuffleTransport, _: MockedConstruction.Context) =>
           when(transport.makeServer(any())).thenReturn(server))) { transports =>
-      val manager = new RapidsShuffleInternalManagerBase(conf, isDriver = false) {
+      val manager = new RapidsShuffleInternalManagerBase(conf, isDriver) {
         override protected lazy val env: SparkEnv = mock[SparkEnv](RETURNS_DEEP_STUBS)
         override protected def getCatalogOrThrow: ShuffleBufferCatalog =
           mock[ShuffleBufferCatalog]
@@ -1891,56 +1893,28 @@ class RapidsShuffleServerSuite extends RapidsShuffleTestHelper {
     }
   }
 
-  private def assertClosedOnceInOrder(
-      server: RapidsShuffleServer,
-      transports: MockedConstruction[UCXShuffleTransport]): Unit = {
-    assert(transports.constructed().size() == 1)
-    val transport = transports.constructed().get(0)
-    verify(server, times(1)).close()
-    verify(transport, times(1)).close()
-    // the transport's close stops UCX, so it comes after the server's
-    val closes = inOrder(server, transport)
-    closes.verify(server).close()
-    closes.verify(transport).close()
-  }
-
-  test("the shuffle manager's stop closes the transport when the server's close is interrupted") {
-    val server = mock[RapidsShuffleServer]
-    val interrupted = new InterruptedException("stop interrupted in test")
-    // doThrow refuses a checked exception that the Scala method does not declare
-    doAnswer(_ => throw interrupted).when(server).close()
-    withSparkEnv(null) {
-      withExecutorManager(server) { (manager, transports) =>
-        val thrown = intercept[InterruptedException](manager.stop())
-        assert(thrown eq interrupted)
-        assertClosedOnceInOrder(server, transports)
-      }
-    }
-  }
-
-  test("the shuffle manager closes server then transport with a driver or missing SparkEnv") {
-    Seq(mockSparkEnv("driver"), null).foreach { env =>
+  test("a driver shuffle manager stops without starting UCX regardless of SparkEnv") {
+    Seq(null, mockSparkEnv("driver"), mockSparkEnv("1")).foreach { env =>
       val server = mock[RapidsShuffleServer]
       withSparkEnv(env) {
-        withExecutorManager(server) { (manager, transports) =>
+        withExecutorManager(server, isDriver = true) { (manager, transports) =>
           manager.stop()
-          assertClosedOnceInOrder(server, transports)
+          assert(transports.constructed().isEmpty)
+          verifyNoInteractions(server)
         }
       }
     }
   }
 
-  test("a cluster executor stops its shuffle manager without starting UCX") {
-    val server = mock[RapidsShuffleServer]
-    withSparkEnv(null) {
-      // Spark can construct the shuffle manager before publishing the executor environment.
-      withExecutorManager(server) { (manager, transports) =>
-        withSparkEnv(mockSparkEnv("1")) {
+  test("a non-driver shuffle manager stops without starting UCX regardless of SparkEnv") {
+    Seq(mockSparkEnv("driver"), null, mockSparkEnv("1")).foreach { env =>
+      val server = mock[RapidsShuffleServer]
+      withSparkEnv(env) {
+        withExecutorManager(server, isDriver = false) { (manager, transports) =>
           manager.stop()
+          assert(transports.constructed().isEmpty)
+          verifyNoInteractions(server)
         }
-        manager.stop()
-        assert(transports.constructed().isEmpty)
-        verifyNoInteractions(server)
       }
     }
   }
