@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2026, NVIDIA CORPORATION.
+# Copyright (c) 2022-2027, NVIDIA CORPORATION.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -593,16 +593,32 @@ def test_delta_write_explicit_stats_columns_leftover_physical_name(spark_tmp_pat
             output.write(bytearray(rewritten, "utf-8"))
         finally:
             output.close()
-        if is_databricks_runtime():
-            jvm.com.databricks.sql.transaction.tahoe.DeltaLog.clearCache()
-        else:
-            jvm.org.apache.spark.sql.delta.DeltaLog.clearCache()
+        delta_log_cls = (
+            jvm.com.databricks.sql.transaction.tahoe.DeltaLog
+            if is_databricks_runtime()
+            else jvm.org.apache.spark.sql.delta.DeltaLog
+        )
+        delta_log_cls.clearCache()
+        # Verify the reloaded snapshot actually observes the patched field metadata from the
+        # rewritten JSON rather than silently falling back to cached or checksum metadata.
+        reloaded_schema = json.loads(
+            delta_log_cls.forTable(spark._jsparkSession, path)
+            .unsafeVolatileSnapshot().metadata().schemaString())
+        reloaded_fields = {f["name"]: f for f in reloaded_schema["fields"]}
+        assert reloaded_fields["a"].get("metadata", {}).get(
+            "delta.columnMapping.physicalName") == "col-leftover"
 
     def setup(spark):
         init_table(spark, data_path + "/CPU")
         init_table(spark, data_path + "/GPU")
 
-    with_cpu_session(setup, conf=conf)
+    # Skip writing the version-0 checksum during setup so Delta reloads metadata from the
+    # rewritten version-0 JSON instead of serving stale metadata from a .crc file or failing
+    # checksum validation.
+    setup_conf = copy_and_update(conf, {
+        "spark.databricks.delta.writeChecksumFile.enabled": "false",
+    })
+    with_cpu_session(setup, conf=setup_conf)
 
     def append(spark, path):
         (spark.range(5)
