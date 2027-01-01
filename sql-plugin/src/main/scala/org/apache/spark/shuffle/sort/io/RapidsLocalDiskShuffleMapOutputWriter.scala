@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -266,7 +266,10 @@ class RapidsLocalDiskShuffleMapOutputWriter(
     }
     try {
       handleToClose.foreach(_.close())
-      if (tempFileToDelete != null && tempFileToDelete.exists() && !tempFileToDelete.delete()) {
+      // Delete directly only when no handle owns the file; otherwise unlinking could race a
+      // leased reader's first open.
+      if (handleToClose.isEmpty && tempFileToDelete != null &&
+          tempFileToDelete.exists() && !tempFileToDelete.delete()) {
         logWarning(s"Failed to delete temporary shuffle file at " +
           s"${tempFileToDelete.getAbsolutePath}")
       }

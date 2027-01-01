@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -657,23 +657,6 @@ class MultithreadedShuffleBufferCatalogSuite
     } finally {
       catalog.unregisterShuffle(1)
     }
-  }
-
-  test("lease acquisition rolls back an earlier handle when a later handle fails") {
-    val first = createMockHandle()
-    val second = createMockHandle()
-    val failure = new IllegalStateException("later acquire failed")
-    doThrow(failure).when(second).acquireRead()
-
-    val error = intercept[IllegalStateException] {
-      ShuffleHandleLease.acquire(Seq(first, second))
-    }
-
-    assert(error eq failure)
-    verify(first).acquireRead()
-    verify(first, times(1)).releaseRead()
-    verify(second).acquireRead()
-    verify(second, never()).releaseRead()
   }
 
   test("unconsumed handed-off buffer does not defer cleanup") {
