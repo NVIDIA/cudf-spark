@@ -1777,7 +1777,8 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       sourceCount: Int,
       forceFileOnly: Boolean = true,
       beforeMerge: Seq[RapidsLocalDiskShuffleMapOutputWriter] => Unit = _ => (),
-      beforePartition: (RapidsLocalDiskShuffleMapOutputWriter, Int) => Unit):
+      beforePartition: (RapidsLocalDiskShuffleMapOutputWriter, Int) => Unit,
+      beforeSourceAbort: Int => Unit = _ => ()):
       ArrayBuffer[RapidsLocalDiskShuffleMapOutputWriter] = {
     val sources = new ArrayBuffer[RapidsLocalDiskShuffleMapOutputWriter](sourceCount)
     shuffleExecutorComponents = new RapidsLocalDiskShuffleExecutorComponents(
@@ -1785,8 +1786,14 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       override def createMapOutputWriter(
           shuffleId: Int, mapTaskId: Long, numPartitions: Int): ShuffleMapOutputWriter = {
         if (sources.size < sourceCount) {
+          val sourceIndex = sources.size
           val source = new RapidsLocalDiskShuffleMapOutputWriter(
-            shuffleId, mapTaskId, numPartitions, blockResolver, conf)
+            shuffleId, mapTaskId, numPartitions, blockResolver, conf) {
+            override def abort(error: Throwable): Unit = {
+              beforeSourceAbort(sourceIndex)
+              super.abort(error)
+            }
+          }
           if (forceFileOnly) {
             source.setForceFileOnlyMode()
           }
@@ -1942,6 +1949,54 @@ class RapidsShuffleThreadedWriterSuite extends AnyFunSuite
       verify(blockResolver, never()).writeMetadataFileAndCommit(
         anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
       assertMergeSourcesClosed(handles)
+    }
+  }
+
+  test("merge observes stop(false) while earlier writers are still aborting") {
+    useUncompressedShuffleOutput()
+    val paused = new CountDownLatch(1)
+    val resume = new CountDownLatch(1)
+    val abortStarted = new CountDownLatch(1)
+    val releaseAbort = new CountDownLatch(1)
+    val sources = installMergeWriters(2, forceFileOnly = true,
+      beforePartition = (_, partition) => {
+        if (partition == 1) {
+          paused.countDown()
+          assert(resume.await(5, TimeUnit.SECONDS), "test did not resume merge")
+        }
+      },
+      beforeSourceAbort = sourceIndex => {
+        if (sourceIndex == 0) {
+          abortStarted.countDown()
+          assert(releaseAbort.await(5, TimeUnit.SECONDS), "test did not release source abort")
+        }
+      })
+    val writer = createWriter()
+    val stopResult = new FutureTask[Option[_]](() => writer.stop(false))
+    val stopThread = new Thread(stopResult, "paused-shuffle-stop")
+    stopThread.setDaemon(true)
+    var handles: Seq[SpillablePartialFileHandle] = Nil
+    try {
+      withPausedMerge(writer, paused, resume) { writing =>
+        handles = sources.map(_.getPartialFileHandle().get).toSeq
+        try {
+          stopThread.start()
+          assert(abortStarted.await(5, TimeUnit.SECONDS),
+            "stop(false) did not start aborting the earlier writers")
+          resume.countDown()
+          val failure = intercept[ExecutionException](writing.get(5, TimeUnit.SECONDS)).getCause
+          assert(failure.getClass == classOf[IOException])
+          assert(failure.getMessage == "Shuffle write aborted")
+          verify(blockResolver, never()).writeMetadataFileAndCommit(
+            anyInt(), anyLong(), any[Array[Long]](), any[Array[Long]](), any[File]())
+        } finally {
+          releaseAbort.countDown()
+        }
+      }
+      assert(stopResult.get(5, TimeUnit.SECONDS).isEmpty)
+      assertMergeSourcesClosed(handles)
+    } finally {
+      releaseAbort.countDown()
     }
   }
 

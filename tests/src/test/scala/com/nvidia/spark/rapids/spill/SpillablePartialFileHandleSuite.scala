@@ -1268,6 +1268,42 @@ class SpillablePartialFileHandleSuite
     }
   }
 
+  test("zero-length read validates the destination slice") {
+    val bytes = new Array[Byte](2)
+    withFinishedFileOnlyHandle(Array[Byte](1, 2, 3)) { (handle, _) =>
+      assertThrows[IndexOutOfBoundsException](handle.read(bytes, 3, 0))
+      assertThrows[IndexOutOfBoundsException](handle.read(bytes, -1, 0))
+      assertThrows[IndexOutOfBoundsException](handle.read(bytes, 1, 2))
+    }
+    val file = File.createTempFile("test-zero-read-bounds-", ".tmp")
+    withResource(createResidentHandle(file)) { handle =>
+      handle.write(Array[Byte](1, 2, 3), 0, 3)
+      handle.finishWrite()
+      assertThrows[IndexOutOfBoundsException](handle.read(bytes, 3, 0))
+    }
+  }
+
+  test("MEMORY_WITH_SPILL mode: readAt reads resident data with offsets and clamped length") {
+    val file = File.createTempFile("test-resident-read-at-", ".tmp")
+    withResource(createResidentHandle(file)) { handle =>
+      val payload = Array.tabulate[Byte](12)(i => (i + 1).toByte)
+      handle.write(payload, 0, payload.length)
+      handle.finishWrite()
+      assert(handle.isMemoryBased)
+      assert(!handle.isSpilled)
+
+      val dest = Array.fill[Byte](11)(0)
+      assert(handle.readAt(3, dest, 2, 20) == 9)
+      assert(dest.slice(2, 11).sameElements(payload.slice(3, 12)))
+      assert(dest(0) == 0 && dest(1) == 0)
+
+      val shortDest = Array.fill[Byte](4)(0)
+      assert(handle.readAt(0, shortDest, 1, 2) == 2)
+      assert(shortDest.slice(1, 3).sameElements(payload.slice(0, 2)))
+      assert(shortDest(0) == 0 && shortDest(3) == 0)
+    }
+  }
+
   test("unfinished writes take precedence over close, zero length and invalid positions") {
     val file = File.createTempFile("test-closed-unfinished-", ".tmp")
     withResource(SpillablePartialFileHandle.createFileOnly(file)) { handle =>

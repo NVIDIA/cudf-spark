@@ -1141,6 +1141,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
         // Each partial file is read from start to end across consecutive partitions, so its
         // sequential read position never needs resetting.
         (0 until numPartitions).foreach { partitionId =>
+          checkNotAborted()
           val partWriter = finalWriter.getPartitionWriter(partitionId)
 
           withResource(partWriter.openStream()) { os =>
@@ -1152,6 +1153,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                 val temp = new Array[Byte](fileBufferSize)
                 var remaining = partitionLength
                 while (remaining > 0) {
+                  checkNotAborted()
                   val bytesToRead = math.min(remaining, temp.length).toInt
                   val bytesRead = handle.read(temp, 0, bytesToRead)
                   if (bytesRead > 0) {
@@ -1181,8 +1183,15 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
       }
     }
 
-    // Commit final merged output
+    // Commit final merged output; stop(false) may have started while the copy was finishing.
+    checkNotAborted()
     commitAllPartitions(finalWriter, true)
+  }
+
+  private def checkNotAborted(): Unit = {
+    if (aborted) {
+      throw new IOException("Shuffle write aborted")
+    }
   }
 
   /**

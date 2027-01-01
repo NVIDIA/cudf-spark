@@ -437,9 +437,10 @@ class SpillablePartialFileHandle private (
   /**
    * Read sequentially after `finishWrite()`; throws `IllegalStateException` if writes are
    * unfinished. Not safe for concurrent readers. Returns -1 at EOF, or 0 for a zero-length read
-   * at a non-EOF position, before checking for physical close. A positive-length read on a
-   * physically closed handle throws `ClosedPartialFileHandleException`. A caller racing a close
-   * must hold a read lease to keep the backing file alive during the unlocked open, seek and read.
+   * at a non-EOF position, before checking for physical close. A positive-length read at a
+   * non-EOF position on a physically closed handle throws `ClosedPartialFileHandleException`;
+   * EOF still returns -1. A caller racing a close must hold a read lease to keep the backing
+   * file alive during the unlocked open, seek and read.
    */
   def read(bytes: Array[Byte], offset: Int, length: Int): Int = {
     if (!writeFinished) {
@@ -449,35 +450,17 @@ class SpillablePartialFileHandle private (
       return -1
     }
     if (length == 0) {
+      validateZeroLengthSlice(bytes, offset)
       return 0
     }
 
     val actualLength = SpillablePartialFileHandle.boundedReadLengthAsInt(
       length, totalBytesWritten - readPosition)
-    if (shouldUseFile) {
-      if (isPhysicallyClosed) {
-        throw new ClosedPartialFileHandleException
-      }
-    } else {
-      val readFromMemory = synchronized {
-        if (closed) {
-          throw new ClosedPartialFileHandleException
-        }
-        if (spilledToDisk) {
-          false
-        } else {
-          val buffer = host.getOrElse(
-            throw new IllegalStateException("Host buffer is null but spilledToDisk is false"))
-          buffer.getBytes(bytes, offset, readPosition, actualLength)
-          readPosition += actualLength
-          true
-        }
-      }
-      if (readFromMemory) {
-        return actualLength
-      }
-      // A late spill finished writing the file; open it only after dropping the handle monitor.
+    if (readFromMemoryOrCheckClosed(bytes, offset, actualLength, readPosition)) {
+      readPosition += actualLength
+      return actualLength
     }
+    // A late spill finished writing the file; open it only after dropping the handle monitor.
 
     ensureFileInputStreamOpen()
     val bytesRead = bufferedInputStream.get.read(bytes, offset, actualLength)
@@ -498,7 +481,8 @@ class SpillablePartialFileHandle private (
    * @param offset offset in destination buffer
    * @param length number of bytes to read (non-negative)
    * @return bytes read, -1 for an out-of-range position, or 0 for a valid zero-length read
-   * @throws ClosedPartialFileHandleException for a positive read on a physically closed handle
+   * @throws ClosedPartialFileHandleException for a positive read at a valid position before
+   *                                             EOF on a physically closed handle
    */
   def readAt(position: Long, bytes: Array[Byte], offset: Int, length: Int): Int = {
     if (!writeFinished) {
@@ -513,12 +497,41 @@ class SpillablePartialFileHandle private (
 
     val actualLength = SpillablePartialFileHandle.boundedReadLengthAsInt(
       length, totalBytesWritten - position)
+    if (readFromMemoryOrCheckClosed(bytes, offset, actualLength, position)) {
+      return actualLength
+    }
+
+    ensureFileChannelOpen()
+    fileChannel.get.read(ByteBuffer.wrap(bytes, offset, actualLength), position)
+  }
+
+  /**
+   * Validate the destination offset of a zero-length read. Matches the bounds check Java input
+   * streams perform before returning zero.
+   */
+  private def validateZeroLengthSlice(bytes: Array[Byte], offset: Int): Unit = {
+    if (offset < 0 || offset > bytes.length) {
+      throw new IndexOutOfBoundsException(
+        s"offset $offset does not fit in array of length ${bytes.length}")
+    }
+  }
+
+  /**
+   * Read from the resident host buffer at `position` when available. Returns false when the
+   * data must be read from the file; throws when a read on a closed handle is not allowed.
+   */
+  private def readFromMemoryOrCheckClosed(
+      bytes: Array[Byte],
+      offset: Int,
+      length: Int,
+      position: Long): Boolean = {
     if (shouldUseFile) {
       if (isPhysicallyClosed) {
         throw new ClosedPartialFileHandleException
       }
+      false
     } else {
-      val readFromMemory = synchronized {
+      synchronized {
         if (closed) {
           throw new ClosedPartialFileHandleException
         }
@@ -527,17 +540,11 @@ class SpillablePartialFileHandle private (
         } else {
           val buffer = host.getOrElse(
             throw new IllegalStateException("Host buffer is null but spilledToDisk is false"))
-          buffer.getBytes(bytes, offset, position, actualLength)
+          buffer.getBytes(bytes, offset, position, length)
           true
         }
       }
-      if (readFromMemory) {
-        return actualLength
-      }
     }
-
-    ensureFileChannelOpen()
-    fileChannel.get.read(ByteBuffer.wrap(bytes, offset, actualLength), position)
   }
 
   // Serialize the lazy file open without holding the handle monitor.
@@ -942,8 +949,10 @@ object SpillablePartialFileHandle extends Logging {
     acquireReadLease(handles)
 
   /**
-   * Run `body` while holding the group lease and return its result. Release failures propagate;
-   * if `body` throws, distinct release failures are suppressed on its error.
+   * Run `body` while holding the group lease and return its result. Exceptions thrown by
+   * `releaseRead()` propagate; if `body` throws, distinct release failures are suppressed on its
+   * error. When the last lease triggers physical close, that close uses the quiet path and logs
+   * failures instead of propagating them to the lease caller.
    */
   def withReadLeases[T](handles: Seq[SpillablePartialFileHandle])(body: => T): T = {
     val lease = acquireReadLease(handles)
