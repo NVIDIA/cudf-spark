@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2026, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,8 +21,10 @@ import java.util.concurrent.atomic.LongAdder
 
 import scala.collection.mutable
 
-import ai.rapids.cudf.{DefaultHostMemoryAllocator, HostMemoryAllocator, HostMemoryBuffer, MemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
+import ai.rapids.cudf.{DefaultHostMemoryAllocator, HostMemoryAllocator, HostMemoryBuffer, MemoryBuffer, PageableMemoryPool, PinnedMemoryPool, RawHostMemoryBufferAllocator}
+import com.nvidia.spark.rapids.Arm.closeOnExcept
 import com.nvidia.spark.rapids.HostAlloc.bookkeepHostMemoryFree
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.RmmRapidsRetryIterator.{BOOKKEEP_MEMORY, BOOKKEEP_MEMORY_CALLSTACK}
 import com.nvidia.spark.rapids.jni.{CpuRetryOOM, RmmSpark}
 import com.nvidia.spark.rapids.spill.SpillFramework
@@ -33,20 +35,42 @@ import org.apache.spark.sql.rapids.GpuTaskMetrics
 
 case class HostAllocResult(buffer: HostMemoryBuffer, isPinned: Boolean)
 
-private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLimit: Long)
+private abstract class HostAlloc(
+    protected val nonPinnedLimit: Long,
+    protected val pageableLimit: Long)
     extends HostMemoryAllocator with Logging {
-  private var currentNonPinnedAllocated: Long = 0L
-  private var currentPageableAllocated: Long = 0L
+  protected var currentNonPinnedAllocated: Long = 0L
+  protected var currentPageableAllocated: Long = 0L
+  protected var pendingNonPinnedAllocated: Long = 0L
   private val pinnedLimit: Long = PinnedMemoryPool.getTotalPoolSizeBytes
   // For now we are going to assume that we are the only ones calling into the pinned pool
   // That is not really true, but should be okay.
   private var currentPinnedAllocated: Long = 0L
-  private val isUnlimited = nonPinnedLimit < 0
+  val isUnlimited: Boolean = nonPinnedLimit < 0
   private val isPinnedOnly = nonPinnedLimit == 0
+
+  protected def usageBelowThresholdLocked(
+      threshold: Double,
+      additionalBytes: Long): Boolean = {
+    if (isUnlimited) {
+      threshold > 0.0
+    } else {
+      // Convert before summing so neither the demand nor the combined budget can wrap.
+      val limit = pinnedLimit.toDouble + pageableLimit + nonPinnedLimit
+      val projected = currentPinnedAllocated.toDouble + currentPageableAllocated +
+        currentNonPinnedAllocated + pendingNonPinnedAllocated + additionalBytes
+      limit > 0.0 && projected < threshold * limit
+    }
+  }
+
+  def isUsageBelowThreshold(threshold: Double, additionalBytes: Long): Boolean = synchronized {
+    usageBelowThresholdLocked(threshold, additionalBytes)
+  }
 
   // Expose for usage ratio calculation
   def getCurrentAllocated: Long = synchronized {
-    currentNonPinnedAllocated + currentPageableAllocated + currentPinnedAllocated
+    currentNonPinnedAllocated + currentPageableAllocated + currentPinnedAllocated +
+      pendingNonPinnedAllocated
   }
 
   def getTotalLimit: Long = {
@@ -142,26 +166,77 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
     bookkeepHostMemoryFree(ptr, amount)
   }
 
-  protected def tryAllocNonPinned(amount: Long): Option[HostMemoryBuffer] = {
-    val ret = if (isUnlimited) {
-      synchronized {
+  /**
+   * Reserve raw budget and, when `threshold` is set, verify projected usage under the same
+   * monitor. Budget or threshold refusal returns None. Native allocation outside the monitor
+   * also returns None when `declineRawRefusal` is set; a Java heap failure after native
+   * allocation frees the native address and propagates.
+   */
+  protected def tryAllocNonPinned(
+      amount: Long,
+      declineRawRefusal: Boolean = false,
+      threshold: Option[Double] = None): Option[HostMemoryBuffer] = {
+    val permitted = synchronized {
+      if (threshold.exists(t => !usageBelowThresholdLocked(t, amount))) {
+        false
+      } else if (isUnlimited || amount <= nonPinnedLimit - currentNonPinnedAllocated) {
         currentNonPinnedAllocated += amount
+        true
+      } else {
+        false
       }
-      Some(HostMemoryBuffer.allocateRaw(amount))
-    } else {
-      synchronized {
-        if ((currentNonPinnedAllocated + amount) <= nonPinnedLimit) {
-          currentNonPinnedAllocated += amount
-          Some(HostMemoryBuffer.allocateRaw(amount))
-        } else {
-          None
+    }
+    if (!permitted) return None
+    allocateRawReserved(amount, declineRawRefusal)
+  }
+
+  /** Allocate a raw buffer whose budget is already reserved in `currentNonPinnedAllocated`. */
+  protected final def allocateRawReserved(
+      amount: Long,
+      declineRawRefusal: Boolean): Option[HostMemoryBuffer] = {
+    var buffer: HostMemoryBuffer = null
+    try {
+      buffer = RawHostMemoryBufferAllocator.allocateRaw(amount, declineRawRefusal)
+      if (buffer == null) {
+        synchronized { currentNonPinnedAllocated -= amount }
+        None
+      } else {
+        val result = Some(buffer)
+        HostAlloc.addEventHandler(buffer, new OnRawCloseCallback(buffer.getAddress, amount))
+        result
+      }
+    } catch {
+      case t: Throwable =>
+        synchronized { currentNonPinnedAllocated -= amount }
+        buffer.safeClose(t)
+        throw t
+    }
+  }
+
+  def tryAllocNonPinnedNoSpill(
+      amount: Long,
+      threshold: Option[Double] = None): Option[HostMemoryBuffer] = {
+    if (!isUnlimited && amount > pageableLimit && amount > nonPinnedLimit) return None
+
+    val isRecursive = RmmSpark.preCpuAlloc(amount, false)
+    val result = try {
+      tryAllocNonPinned(amount, true, threshold)
+    } catch {
+      case t: Throwable =>
+        try RmmSpark.postCpuAllocFailed(false, false, isRecursive) catch {
+          case hookFailure: Throwable => if (hookFailure ne t) t.addSuppressed(hookFailure)
         }
-      }
+        throw t
     }
-    ret.foreach { b =>
-      HostAlloc.addEventHandler(b, new OnRawCloseCallback(b.getAddress, amount))
+    result match {
+      case Some(buffer) =>
+        closeOnExcept(buffer) { _ =>
+          postCpuAllocSuccess(buffer, amount, isPinned = false, blocking = false,
+            isRecursive = isRecursive)
+        }
+      case None => RmmSpark.postCpuAllocFailed(true, false, isRecursive)
     }
-    ret
+    result
   }
 
   private def canNeverSucceed(amount: Long, preferPinned: Boolean): Boolean = synchronized {
@@ -215,6 +290,23 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
     }
   }
 
+  private def postCpuAllocSuccess(
+      buffer: HostMemoryBuffer,
+      amount: Long,
+      isPinned: Boolean,
+      blocking: Boolean,
+      isRecursive: Boolean): Unit = {
+    val metrics = GpuTaskMetrics.get
+    metrics.incHostBytesAllocated(amount, isPinned)
+    if (BOOKKEEP_MEMORY) {
+      HostAlloc.bookkeepHostMemoryAlloc(buffer.getAddress, amount)
+    }
+    // Check retry coverage for host memory allocation
+    AllocationRetryCoverageTracker.checkHostAllocation()
+    logTrace(getHostAllocMetricsLogStr(metrics))
+    RmmSpark.postCpuAllocSuccess(buffer.getAddress, amount, blocking, isRecursive)
+  }
+
   private def tryAllocInternal(amount: Long,
       preferPinned: Boolean,
       blocking: Boolean): (Option[HostMemoryBuffer], Boolean) = {
@@ -249,16 +341,8 @@ private abstract class HostAlloc(nonPinnedLimit: Long, protected val pageableLim
       allocAttemptFinishedWithoutException = true
     } finally {
       ret match {
-        case Some(HostAllocResult(buffer: HostMemoryBuffer, isPinned: Boolean)) =>
-          val metrics = GpuTaskMetrics.get
-          metrics.incHostBytesAllocated(amount, isPinned)
-          if (BOOKKEEP_MEMORY) {
-            HostAlloc.bookkeepHostMemoryAlloc(buffer.getAddress, amount)
-          }
-          // Check retry coverage for host memory allocation
-          AllocationRetryCoverageTracker.checkHostAllocation()
-          logTrace(getHostAllocMetricsLogStr(metrics))
-          RmmSpark.postCpuAllocSuccess(buffer.getAddress, amount, blocking, isRecursive)
+        case Some(HostAllocResult(buffer, isPinned)) =>
+          postCpuAllocSuccess(buffer, amount, isPinned, blocking, isRecursive)
         case None =>
           // shouldRetry should indicate if spill did anything for us and we should try again.
           shouldRetry = RmmSpark.postCpuAllocFailed(allocAttemptFinishedWithoutException,
@@ -323,14 +407,71 @@ private class PooledHostAlloc(nonPinnedLimit: Long, poolLimit: Long)
     }
   }
 
-  override protected def tryAllocNonPinned(amount: Long): Option[HostMemoryBuffer] = {
-    // Pool sub-allocations use the reserved pool budget, not the raw budget.
-    val pooled = Option(PageableMemoryPool.tryAllocate(amount))
-    pooled.foreach { b =>
-      trackPageableAllocation(amount)
-      HostAlloc.addEventHandler(b, new OnPooledCloseCallback(b.getAddress, amount))
+  override protected def tryAllocNonPinned(
+      amount: Long,
+      declineRawRefusal: Boolean,
+      threshold: Option[Double]): Option[HostMemoryBuffer] = {
+    // Reserve projected usage atomically before trying either arena so concurrent threshold
+    // checks cannot all pass the same snapshot.
+    val pendingReserved = synchronized {
+      if (threshold.exists(t => !usageBelowThresholdLocked(t, amount))) {
+        false
+      } else {
+        pendingNonPinnedAllocated += amount
+        true
+      }
     }
-    pooled.orElse(super.tryAllocNonPinned(amount))
+    if (!pendingReserved) return None
+
+    var pendingReservation = true
+    try {
+      // Pool sub-allocations use the reserved pool budget, not the raw budget.
+      val pooled = Option(PageableMemoryPool.tryAllocate(amount))
+      if (pooled.isDefined) {
+        closeOnExcept(pooled) { _ =>
+          pooled.foreach { b =>
+            HostAlloc.addEventHandler(b, new OnPooledCloseCallback(b.getAddress, amount))
+            synchronized {
+              pendingNonPinnedAllocated -= amount
+              pendingReservation = false
+              currentPageableAllocated += amount
+            }
+          }
+        }
+        pooled
+      } else {
+        val rawReserved = synchronized {
+          if (isUnlimited || amount <= nonPinnedLimit - currentNonPinnedAllocated) {
+            pendingNonPinnedAllocated -= amount
+            pendingReservation = false
+            currentNonPinnedAllocated += amount
+            true
+          } else {
+            false
+          }
+        }
+        if (rawReserved) {
+          allocateRawReserved(amount, declineRawRefusal)
+        } else {
+          synchronized {
+            if (pendingReservation) {
+              pendingNonPinnedAllocated -= amount
+              pendingReservation = false
+            }
+          }
+          None
+        }
+      }
+    } catch {
+      case t: Throwable =>
+        synchronized {
+          if (pendingReservation) {
+            pendingNonPinnedAllocated -= amount
+            pendingReservation = false
+          }
+        }
+        throw t
+    }
   }
 }
 
@@ -363,6 +504,19 @@ object HostAlloc extends Logging {
   }
 
   /**
+   * Try one non-pinned allocation without spilling or retrying. Budget or raw allocation
+   * refusal returns None; other failures propagate.
+   */
+  private[rapids] def tryAllocNonPinnedNoSpill(
+      amount: Long,
+      threshold: Option[Double] = None): Option[HostMemoryBuffer] = {
+    getSingleton.tryAllocNonPinnedNoSpill(amount, threshold)
+  }
+
+  /** Whether the allocator runs in unlimited mode (`nonPinnedLimit < 0`). */
+  def isUnlimited: Boolean = getSingleton.isUnlimited
+
+  /**
    * Get current host memory usage ratio (0.0 to 1.0).
    * Returns current allocated / limit.
    */
@@ -382,6 +536,14 @@ object HostAlloc extends Logging {
    */
   def isUsageBelowThreshold(threshold: Double): Boolean = {
     getUsageRatio() < threshold
+  }
+
+  /**
+   * Check projected host usage against a fraction of the current allocator's limit. This is a
+   * snapshot, not a reservation. Unlimited allocators return `threshold > 0.0`.
+   */
+  private[rapids] def isUsageBelowThreshold(threshold: Double, additionalBytes: Long): Boolean = {
+    getSingleton.isUsageBelowThreshold(threshold, additionalBytes)
   }
 
   def addEventHandler(buff: HostMemoryBuffer,
