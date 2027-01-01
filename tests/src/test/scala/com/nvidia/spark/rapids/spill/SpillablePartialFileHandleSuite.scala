@@ -1283,4 +1283,47 @@ class SpillablePartialFileHandleSuite extends AnyFunSuite with BeforeAndAfterEac
       }
     }
   }
+
+  test("spillForCommit rejects unfinished and closed memory handles and returns zero for FILE_ONLY") {
+    val file = File.createTempFile("test-commit-contract-", ".tmp")
+    val unfinished = SpillablePartialFileHandle.createMemoryWithSpill(64, 64, 0.5, file)
+    try {
+      unfinished.write(1)
+      assertThrows[IllegalStateException](unfinished.spillForCommit())
+    } finally {
+      unfinished.close()
+    }
+
+    val closedFile = File.createTempFile("test-commit-closed-", ".tmp")
+    val closed = SpillablePartialFileHandle.createMemoryWithSpill(64, 64, 0.5, closedFile)
+    closed.write(1)
+    closed.finishWrite()
+    closed.close()
+    assertThrows[IllegalStateException](closed.spillForCommit())
+
+    val fileOnlyFile = File.createTempFile("test-commit-file-only-", ".tmp")
+    withResource(SpillablePartialFileHandle.createFileOnly(fileOnlyFile)) { handle =>
+      handle.write(1)
+      handle.finishWrite()
+      assert(handle.spillForCommit() == 0L)
+    }
+  }
+
+  test("createMemoryWithSpill falls back to spilled mode when the initial buffer is declined") {
+    withRawBudget(64) {
+      val file = File.createTempFile("test-declined-initial-", ".tmp")
+      withResource(
+        SpillablePartialFileHandle.createMemoryWithSpill(128, 128, 0.5, file)) { handle =>
+        assert(handle.isMemoryBased)
+        assert(handle.isSpilled)
+        assert(hostStore.numHandles == 0)
+        val payload = Array.tabulate[Byte](10)(i => (i + 1).toByte)
+        handle.write(payload, 0, payload.length)
+        handle.finishWrite()
+        val actual = new Array[Byte](payload.length)
+        assert(handle.readAt(0L, actual, 0, actual.length) == actual.length)
+        assert(actual.sameElements(payload))
+      }
+    }
+  }
 }

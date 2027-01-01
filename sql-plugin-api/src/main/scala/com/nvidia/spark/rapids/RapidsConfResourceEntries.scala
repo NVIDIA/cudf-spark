@@ -365,9 +365,11 @@ val GPU_COREDUMP_PIPE_PATTERN = conf("spark.cudf.gpu.coreDump.pipePattern")
         "Setting this too high may cause other threads holding the GPU semaphore to block on " +
         "spilling, which wastes valuable GPU resources. Setting it too low reduces the " +
         "shuffle write optimization benefit. A value around 0.5-0.6 typically provides " +
-        "optimal performance. As a guideline, ensure that (1 - threshold) * total_host_mem " +
-        "is greater than num_threads * gpu_batch_size to leave enough memory for other " +
-        "threads to operate without forcing spills.")
+        "optimal performance. This threshold gates partial-file admissions atomically, but it " +
+        "is best-effort because other host allocations can also consume the remaining memory. " +
+        "As a guideline, ensure that (1 - threshold) * total_host_mem is greater than " +
+        "num_threads * gpu_batch_size to leave enough memory for other threads to operate " +
+        "without forcing spills.")
     .startupOnly()
     .internal()
     .doubleConf

@@ -915,6 +915,41 @@ class HostAllocSuite extends AnyFunSuite with BeforeAndAfterEach with
     }
   }
 
+  test("threshold counts pinned and pageable pool terms in the combined budget") {
+    PinnedMemoryPool.initialize(1024)
+    HostAlloc.initialize(512)
+    withResource(HostAlloc.alloc(64, preferPinned = true)) { _ =>
+      assert(HostAlloc.isUsageBelowThreshold(0.5, 703L))
+      assert(!HostAlloc.isUsageBelowThreshold(0.5, 704L))
+    }
+    PinnedMemoryPool.shutdown()
+
+    PageableMemoryPool.initialize(1024, 1)
+    try {
+      HostAlloc.initialize(512)
+      withResource(HostAlloc.alloc(64, preferPinned = false)) { _ =>
+        assert(HostAlloc.isUsageBelowThreshold(0.5, 703L))
+        assert(!HostAlloc.isUsageBelowThreshold(0.5, 704L))
+      }
+    } finally {
+      PageableMemoryPool.shutdown()
+      HostAlloc.initialize(-1)
+    }
+  }
+
+  test("threshold admission reserves budget atomically and releases refusals") {
+    HostAlloc.initialize(1024)
+    withResource(HostAlloc.tryAllocNonPinnedNoSpill(256, Some(0.5))) { _ =>
+      assert(HostAlloc.getUsageRatio() == 0.25)
+      assert(HostAlloc.tryAllocNonPinnedNoSpill(256, Some(0.5)).isEmpty)
+      assert(HostAlloc.getUsageRatio() == 0.25)
+      withResource(HostAlloc.tryAllocNonPinnedNoSpill(255, Some(0.5))) { _ =>
+        assert(HostAlloc.getUsageRatio() == 511.0 / 1024.0)
+      }
+    }
+    assert(HostAlloc.getUsageRatio() == 0.0)
+  }
+
   test("projected usage includes the full request without overflow") {
     HostAlloc.initialize(1024)
     withResource(HostAlloc.tryAllocNonPinnedNoSpill(512)) { result =>

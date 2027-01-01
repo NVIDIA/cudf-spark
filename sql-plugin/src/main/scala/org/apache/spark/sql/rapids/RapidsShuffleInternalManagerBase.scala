@@ -1165,6 +1165,7 @@ abstract class RapidsShuffleThreadedWriterBase[K, V](
                       s"expected $partitionLength bytes, got ${partitionLength - remaining}")
                 }
               }
+              handle.closeReadStream()
             }
           }
         }

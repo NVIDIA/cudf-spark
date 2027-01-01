@@ -134,10 +134,10 @@ class SpillablePartialFileHandle private (
   private var currentGen: PartialFileHostHandle = null
   private var spillInProgress: Boolean = false
 
-  private def registerInitialBuffer(capacity: Long): Boolean = {
+  private def registerInitialBuffer(capacity: Long, threshold: Option[Double]): Boolean = {
     val store = SpillFramework.hostStoreIfInitialized
     if (store == null) return false
-    val buffer = HostAlloc.tryAllocNonPinnedNoSpill(capacity).orNull
+    val buffer = HostAlloc.tryAllocNonPinnedNoSpill(capacity, threshold).orNull
     if (buffer == null) return false
 
     val tracked = closeOnExcept(buffer) { _ =>
@@ -212,11 +212,11 @@ class SpillablePartialFileHandle private (
         // Ensure newCapacity doesn't exceed maxBufferSize
         newCapacity = math.min(newCapacity, maxBufferSize)
 
-        // Both generations count toward the peak until the copy and swap complete.
+        // Both generations count toward the peak until the copy and swap complete. The
+        // threshold check and budget reservation happen atomically in HostAlloc.
         def tryAllocate(capacity: Long): Option[HostMemoryBuffer] = {
-          if (capacity <= Int.MaxValue && HostAlloc.isUsageBelowThreshold(memoryThreshold,
-              capacity)) {
-            HostAlloc.tryAllocNonPinnedNoSpill(capacity)
+          if (capacity <= Int.MaxValue) {
+            HostAlloc.tryAllocNonPinnedNoSpill(capacity, Some(memoryThreshold))
           } else {
             None
           }
@@ -722,6 +722,22 @@ class SpillablePartialFileHandle private (
     }
   }
 
+  /**
+   * Close the sequential read stream without closing the handle, preserving `readPosition`.
+   * Merge uses this after each batch segment so many partial files do not keep one descriptor
+   * open per batch. Sequential reads are single-threaded, so no reader is active here.
+   */
+  def closeReadStream(): Unit = {
+    val (bis, fis) = synchronized {
+      val result = (bufferedInputStream, fileInputStream)
+      bufferedInputStream = None
+      fileInputStream = None
+      result
+    }
+    tryClose(bis, "bufferedInputStream")
+    tryClose(fis, "fileInputStream")
+  }
+
   // ----- Shuffle read-lease lifecycle ----------------------------------------------------------
   // Shuffle cleanup (`MultithreadedShuffleBufferCatalog.unregisterShuffle`) can request a close
   // while retained buffers, input streams, or Netty file regions are still reading this handle.
@@ -970,7 +986,7 @@ object SpillablePartialFileHandle {
       priority = priority,
       syncWrites = syncWrites,
       capacityHintProvider = capacityHintProvider)
-    if (!handle.registerInitialBuffer(initialCapacity)) handle.spilledToDisk = true
+    if (!handle.registerInitialBuffer(initialCapacity, None)) handle.spilledToDisk = true
     handle
   }
 
@@ -988,14 +1004,13 @@ object SpillablePartialFileHandle {
       syncWrites: Boolean = false,
       capacityHintProvider: Option[(Long, Long) => Long] = None):
   Option[SpillablePartialFileHandle] = {
-    if (!canSpillCapacity(initialCapacity, maxBufferSize) ||
-        !HostAlloc.isUsageBelowThreshold(memoryThreshold, initialCapacity)) {
+    if (!canSpillCapacity(initialCapacity, maxBufferSize)) {
       return None
     }
 
     val handle = new SpillablePartialFileHandle(PartialFileStorageMode.MEMORY_WITH_SPILL,
       spillFile, maxBufferSize, memoryThreshold, priority, syncWrites, capacityHintProvider)
     val result = Some(handle)
-    if (handle.registerInitialBuffer(initialCapacity)) result else None
+    if (handle.registerInitialBuffer(initialCapacity, Some(memoryThreshold))) result else None
   }
 }

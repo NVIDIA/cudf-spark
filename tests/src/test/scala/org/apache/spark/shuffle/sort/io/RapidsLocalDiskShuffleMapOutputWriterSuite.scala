@@ -23,7 +23,7 @@ import java.util.Arrays
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
-import ai.rapids.cudf.{HostMemoryBuffer, PageableMemoryPool, PinnedMemoryPool}
+import ai.rapids.cudf.{PageableMemoryPool, PinnedMemoryPool, RawHostMemoryBufferAllocator}
 import com.nvidia.spark.rapids.{HostAlloc, RapidsConf, ShimLoader}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.spill.SpillFramework
@@ -341,9 +341,13 @@ class RapidsLocalDiskShuffleMapOutputWriterSuite extends AnyFunSuite with Mockit
     val unexpected = new IllegalStateException("injected allocator failure")
     for (failure <- Seq(refusal, unexpected)) {
       withWriter(bufferingConf(), rawBudget = 1024) { (writer, resolver) =>
-        withResource(mockStatic(classOf[HostMemoryBuffer], (invocation: InvocationOnMock) => {
-          if (invocation.getMethod.getName == "allocateRaw") throw failure
-          invocation.callRealMethod()
+        withResource(mockStatic(classOf[RawHostMemoryBufferAllocator],
+            (invocation: InvocationOnMock) => {
+          if (invocation.getMethod.getName == "allocateRaw") {
+            if (failure eq refusal) null else throw failure
+          } else {
+            invocation.callRealMethod()
+          }
         })) { _ =>
           if (failure eq refusal) assertCommittedBytes(writer, resolver, fileOnly = true)
           else assert(intercept[IllegalStateException](writer.getPartitionWriter(0)) eq unexpected)
