@@ -17,8 +17,9 @@
 package org.apache.spark.sql.rapids
 
 import java.io.{FilterInputStream, IOException, OutputStream}
-import java.util.concurrent.{Callable, CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue,
-  ExecutionException, Executors, ExecutorService, Future, FutureTask, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{Callable, CancellationException, CompletableFuture,
+  ConcurrentHashMap, ConcurrentLinkedQueue, ExecutionException, Executors, ExecutorService,
+  Future, FutureTask, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.JavaConverters._
@@ -1541,7 +1542,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       futures.clear()
 
       var entry = queued.poll()
-      while (entry != null) {
+      while (entry ne null) {
         attemptCleanup { releaseCharge(entry.bytes) }
         attemptCleanup { entry.record._2.safeClose() }
         entry = queued.poll()
@@ -1614,6 +1615,18 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
 
     private val pendingIts = new mutable.Queue[BlockState]()
 
+    private def recordSettledTask(
+        task: DecodeTask,
+        start: Long,
+        pending: Option[BlockState]): Option[BlockState] = {
+      activeDecodeTasks.remove(task)
+      val elapsed = System.nanoTime() - start
+      deserWaitTimeNs.foreach(_ += elapsed)
+      deserializationTimeNs.foreach(_ += elapsed)
+      shuffleReadTimeNs.foreach(_ += elapsed)
+      pending
+    }
+
     private def settleFuture(
         task: DecodeTask,
         future: Future[Option[BlockState]]): Option[BlockState] = {
@@ -1622,7 +1635,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         val pending = try {
           future.get()
         } catch {
-          case e: ExecutionException if e.getCause != null =>
+          case e: ExecutionException if e.getCause ne null =>
             e.getCause match {
               case failure: FetchFailedException =>
                 // Do not install the task context on workers: cleanup-induced failures
@@ -1632,22 +1645,52 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
               case cause => throw cause
             }
         }
-        activeDecodeTasks.remove(task)
-        val elapsed = System.nanoTime() - start
-        deserWaitTimeNs.foreach(_ += elapsed)
-        deserializationTimeNs.foreach(_ += elapsed)
-        shuffleReadTimeNs.foreach(_ += elapsed)
-        pending
+        recordSettledTask(task, start, pending)
+      }
+    }
+
+    private def trySettleFuture(
+        task: DecodeTask,
+        future: Future[Option[BlockState]]): Option[Option[BlockState]] = {
+      NvtxRegistry.BATCH_WAIT {
+        val start = System.nanoTime()
+        try {
+          Some(recordSettledTask(task, start, future.get()))
+        } catch {
+          case _: ExecutionException => None
+          case _: CancellationException => None
+          case _: InterruptedException =>
+            Thread.currentThread().interrupt()
+            None
+        }
       }
     }
 
     // A completed worker may have returned a paused block while queued batches kept
-    // awaitNextBatch from dequeuing its future. Settle completed futures before opening
-    // more streams so paused blocks keep priority and open streams stay bounded.
+    // awaitNextBatch from dequeuing its future. Settle completed futures one at a time
+    // before opening more streams so paused blocks keep priority and open streams stay
+    // bounded. Failed futures stay queued so awaitNextBatch and cleanup can surface them.
     private def drainCompletedFutures(): Unit = {
-      val completed = futures.dequeueAll { case (_, future) => future.isDone }
-      completed.foreach { case (task, future) =>
-        settleFuture(task, future).foreach(pendingIts.enqueue(_))
+      if (futures.isEmpty) {
+        return
+      }
+      var continue = true
+      while (continue) {
+        val completed = futures.iterator.find { case (_, future) => future.isDone }
+        completed match {
+          case Some((task, future)) =>
+            trySettleFuture(task, future) match {
+              case Some(pending) =>
+                futures.dequeueFirst { case (queuedTask, queuedFuture) =>
+                  (queuedTask eq task) && (queuedFuture eq future)
+                }
+                pending.foreach(pendingIts.enqueue(_))
+              case None =>
+                continue = false
+            }
+          case None =>
+            continue = false
+        }
       }
     }
 
@@ -1796,7 +1839,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     }
 
     private def popFetchedIfAvailable(): Unit = {
-      drainCompletedFutures()
+      if (pendingIts.isEmpty) {
+        drainCompletedFutures()
+      }
       // If fetcherIterator is not exhausted, we try and get as many
       // ready results.
       if (pendingIts.nonEmpty) {
