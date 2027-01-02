@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,8 +17,9 @@
 package org.apache.spark.sql.rapids
 
 import java.io.{FilterInputStream, IOException, OutputStream}
-import java.util.concurrent.{Callable, CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue,
-  ExecutionException, Executors, ExecutorService, Future, FutureTask, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{Callable, CancellationException, CompletableFuture,
+  ConcurrentHashMap, ConcurrentLinkedQueue, ExecutionException, Executors, ExecutorService,
+  Future, FutureTask, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.JavaConverters._
@@ -1401,7 +1402,16 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       }
     }
 
-    private val queued = new LinkedBlockingQueue[(Int, ColumnarBatch)]
+    // Each queued batch owns the exact charge acquired for its decoded payload until dequeue.
+    private case class QueuedEntry(record: (Int, ColumnarBatch), bytes: Long)
+
+    private def releaseCharge(bytes: Long): Unit = {
+      if (bytes > 0) {
+        limiter.release(bytes)
+      }
+    }
+
+    private val queued = new LinkedBlockingQueue[QueuedEntry]
     private val outputQueueClosed = new AtomicBoolean(false)
     private val activeDecodeTasks = new ConcurrentHashMap[DecodeTask, java.lang.Boolean]()
     private val futures = new mutable.Queue[(DecodeTask, Future[Option[BlockState]])]()
@@ -1531,10 +1541,11 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         }
       futures.clear()
 
-      var batch = queued.poll()
-      while (batch != null) {
-        attemptCleanup { batch._2.safeClose() }
-        batch = queued.poll()
+      var entry = queued.poll()
+      while (entry ne null) {
+        attemptCleanup { releaseCharge(entry.bytes) }
+        attemptCleanup { entry.record._2.safeClose() }
+        entry = queued.poll()
       }
 
       // A failed close must not prevent releasing the remaining buffers, file descriptors,
@@ -1604,6 +1615,85 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
 
     private val pendingIts = new mutable.Queue[BlockState]()
 
+    private def recordSettledTask(
+        task: DecodeTask,
+        start: Long,
+        pending: Option[BlockState]): Option[BlockState] = {
+      activeDecodeTasks.remove(task)
+      val elapsed = System.nanoTime() - start
+      deserWaitTimeNs.foreach(_ += elapsed)
+      deserializationTimeNs.foreach(_ += elapsed)
+      shuffleReadTimeNs.foreach(_ += elapsed)
+      pending
+    }
+
+    private def settleFuture(
+        task: DecodeTask,
+        future: Future[Option[BlockState]]): Option[BlockState] = {
+      NvtxRegistry.BATCH_WAIT {
+        val start = System.nanoTime()
+        val pending = try {
+          future.get()
+        } catch {
+          case e: ExecutionException if e.getCause ne null =>
+            e.getCause match {
+              case failure: FetchFailedException =>
+                // Do not install the task context on workers: cleanup-induced failures
+                // must not replace the original task failure with a fetch failure.
+                context.setFetchFailed(failure)
+                throw failure
+              case cause => throw cause
+            }
+        }
+        recordSettledTask(task, start, pending)
+      }
+    }
+
+    private def trySettleFuture(
+        task: DecodeTask,
+        future: Future[Option[BlockState]]): Option[Option[BlockState]] = {
+      NvtxRegistry.BATCH_WAIT {
+        val start = System.nanoTime()
+        try {
+          Some(recordSettledTask(task, start, future.get()))
+        } catch {
+          case _: ExecutionException => None
+          case _: CancellationException => None
+          case _: InterruptedException =>
+            Thread.currentThread().interrupt()
+            None
+        }
+      }
+    }
+
+    // A completed worker may have returned a paused block while queued batches kept
+    // awaitNextBatch from dequeuing its future. Settle completed futures one at a time
+    // before opening more streams so paused blocks keep priority and open streams stay
+    // bounded. Failed futures stay queued so awaitNextBatch and cleanup can surface them.
+    private def drainCompletedFutures(): Unit = {
+      if (futures.isEmpty) {
+        return
+      }
+      var continue = true
+      while (continue) {
+        val completed = futures.iterator.find { case (_, future) => future.isDone }
+        completed match {
+          case Some((task, future)) =>
+            trySettleFuture(task, future) match {
+              case Some(pending) =>
+                futures.dequeueFirst { case (queuedTask, queuedFuture) =>
+                  (queuedTask eq task) && (queuedFuture eq future)
+                }
+                pending.foreach(pendingIts.enqueue(_))
+              case None =>
+                continue = false
+            }
+          case None =>
+            continue = false
+        }
+      }
+    }
+
     // A completed worker may return no output (or its last output was already consumed).
     // Settle it before promising another batch; never take() from an exhausted queue.
     private def awaitNextBatch(): Boolean = {
@@ -1611,30 +1701,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           fetcherIterator.hasNext)) {
         popFetchedIfAvailable()
         if (futures.nonEmpty) {
-          NvtxRegistry.BATCH_WAIT {
-            val start = System.nanoTime()
-            val pending = try {
-              val (task, future) = futures.dequeue()
-              val result = future.get()
-              activeDecodeTasks.remove(task)
-              result
-            } catch {
-              case e: ExecutionException if e.getCause != null =>
-                e.getCause match {
-                  case failure: FetchFailedException =>
-                    // Do not install the task context on workers: cleanup-induced failures
-                    // must not replace the original task failure with a fetch failure.
-                    context.setFetchFailed(failure)
-                    throw failure
-                  case cause => throw cause
-                }
-            }
-            val elapsed = System.nanoTime() - start
-            deserWaitTimeNs.foreach(_ += elapsed)
-            deserializationTimeNs.foreach(_ += elapsed)
-            shuffleReadTimeNs.foreach(_ += elapsed)
-            pending.foreach(pendingIts.enqueue(_))
-          }
+          val (task, future) = futures.dequeue()
+          settleFuture(task, future).foreach(pendingIts.enqueue(_))
         }
       }
       !queued.isEmpty
@@ -1646,7 +1714,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
         val result = if (fallbackIter != null) {
           fallbackIter.next()
         } else {
-          val res = queued.remove()
+          val entry = queued.remove()
+          releaseCharge(entry.bytes)
+          val res = entry.record
           closeOnExcept(res._2) { _ =>
             popFetchedIfAvailable()
             res
@@ -1673,7 +1743,7 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
       def cleanup(): Unit = synchronized {
         if (!started && !finished) {
           finished = true
-          limiter.release(acquiredSize)
+          releaseCharge(acquiredSize)
           blockState.close()
         } else if (finished) {
           blockState.close()
@@ -1719,28 +1789,35 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
 
     private def decodeBlock(blockState: BlockState, acquiredSize: Long): Option[BlockState] = {
       var success = false
-      // Track the size we need to release (starts with the pre-acquired size)
-      var sizeToRelease = acquiredSize
+      // The pre-acquired charge belongs to the batch being decoded until it is queued.
+      var remainingCharge = acquiredSize
       try {
-        var currentBatchSize = blockState.getNextBatchSize
         var didFit = true
         while (!outputQueueClosed.get() && blockState.hasNext && didFit) {
           val batch = blockState.next()
-          queued.offer(batch)
+          val entry = closeOnExcept(batch._2) { _ =>
+            val queuedEntry = QueuedEntry(batch, remainingCharge)
+            queued.add(queuedEntry)
+            remainingCharge = 0L
+            queuedEntry
+          }
           // Either cleanup takes ownership via poll(), or this worker removes its late
           // publication. Cancellation alone cannot prevent publication by a running worker.
-          if (outputQueueClosed.get() && queued.remove(batch)) {
-            batch._2.safeClose()
+          if (outputQueueClosed.get() && queued.remove(entry)) {
+            releaseCharge(entry.bytes)
+            entry.record._2.safeClose()
           }
-          // peek at the next batch
-          currentBatchSize = blockState.getNextBatchSize
-          limiterAcquireCount.foreach(_ += 1)
-          didFit = limiter.acquire(currentBatchSize)
-          if (didFit) {
-            // Successfully acquired, add to sizeToRelease for later release
-            sizeToRelease += currentBatchSize
-          } else {
-            limiterAcquireFailCount.foreach(_ += 1)
+          if (!outputQueueClosed.get() && blockState.hasNext) {
+            // peek at the next batch
+            val currentBatchSize = blockState.getNextBatchSize
+            limiterAcquireCount.foreach(_ += 1)
+            didFit = limiter.acquire(currentBatchSize)
+            if (didFit) {
+              // The next batch owns the newly acquired charge until it is queued.
+              remainingCharge = currentBatchSize
+            } else {
+              limiterAcquireFailCount.foreach(_ += 1)
+            }
           }
         }
         success = true
@@ -1750,8 +1827,8 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
           None // no further batches
         }
       } finally {
-        // Release limiter immediately after deserialization completes
-        limiter.release(sizeToRelease)
+        // Release only a charge for a batch that was never published to the queue.
+        releaseCharge(remainingCharge)
         // Close blockState (Netty buffer) immediately if:
         // - failed (success = false), or
         // - all batches processed (success = true and returned None)
@@ -1762,6 +1839,9 @@ abstract class RapidsShuffleThreadedReaderBase[K, C](
     }
 
     private def popFetchedIfAvailable(): Unit = {
+      if (pendingIts.isEmpty) {
+        drainCompletedFutures()
+      }
       // If fetcherIterator is not exhausted, we try and get as many
       // ready results.
       if (pendingIts.nonEmpty) {

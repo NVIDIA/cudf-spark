@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,7 +21,7 @@ package org.apache.spark.sql.rapids
 
 import java.io.{ByteArrayInputStream, InputStream}
 import java.util.concurrent.{Callable, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.reflect.ClassTag
 
@@ -36,6 +36,8 @@ import org.scalatest.time.{Seconds, Span}
 import org.apache.spark.{MapOutputTracker, TaskContext}
 import org.apache.spark.serializer.{DeserializationStream, SerializerInstance, SerializerManager}
 import org.apache.spark.shuffle.FetchFailedException
+import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.rapids.execution.GpuShuffleExchangeExecBase
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.storage.{BlockId, BlockManager, RapidsShuffleBlockFetcherIterator,
   ShuffleBlockId}
@@ -53,6 +55,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       closeStream: Int => Unit = _ => (),
       closeBatch: () => Unit = () => (),
       onExhausted: () => Unit = () => (),
+      onFetcherHasNext: (Int, Boolean) => Unit = (_, _) => (),
       extraReportedResults: Int = 0,
       batchSize: Long = 1L,
       batchesPerBlock: Int = 1,
@@ -66,6 +69,9 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     val decoded = new AtomicInteger
     val limiter = new BytesInFlightLimiter(budget)
     val estimates = new AtomicInteger
+    val limiterAcquireCount = new SQLMetric("sum", 0)
+    val limiterAcquireFailCount = new SQLMetric("sum", 0)
+    val limiterPendingBlockCount = new SQLMetric("sum", 0)
     private val estimator = if (!estimatorEnabled) NoopCodecWorkspaceEstimator else {
       new CodecWorkspaceEstimator {
         override def estimate(in: InputStream): CodecWorkspaceEstimate = {
@@ -109,7 +115,16 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
     private val dependency = mock(classOf[GpuShuffleDependency[Int, Int, Int]])
     when(dependency.serializer).thenReturn(serializer)
-    private val handle = new ShuffleHandleWithMetrics[Int, Int, Int](1, Map.empty, dependency)
+    private val handle = new ShuffleHandleWithMetrics[Int, Int, Int](
+      1,
+      Map(
+        GpuShuffleExchangeExecBase.METRIC_THREADED_READER_LIMITER_ACQUIRE_COUNT ->
+          limiterAcquireCount,
+        GpuShuffleExchangeExecBase.METRIC_THREADED_READER_LIMITER_ACQUIRE_FAIL_COUNT ->
+          limiterAcquireFailCount,
+        GpuShuffleExchangeExecBase.METRIC_THREADED_READER_LIMITER_PENDING_BLOCK_COUNT ->
+          limiterPendingBlockCount),
+      dependency)
     private val reader = new RapidsShuffleThreadedReaderBase[Int, Int](handle, context,
       context.taskMetrics.createTempShuffleReadMetrics(), 1024,
       mock(classOf[SerializerManager]), mock(classOf[BlockManager]),
@@ -118,7 +133,9 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
     private val fetcher = mock(classOf[RapidsShuffleBlockFetcherIterator])
     when(fetcher.hasNext).thenAnswer { _ =>
-      val available = opened.get < blocks
+      val openedBlocks = opened.get
+      val available = openedBlocks < blocks
+      onFetcherHasNext(openedBlocks, available)
       if (!available) onExhausted()
       available
     }
@@ -147,6 +164,8 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
         assert(prepare.isDefined == estimatorEnabled)
         fetcher
       }, serializer, limiter, estimator)
+
+    def openedBlocks: Int = opened.get
 
     def complete(): Unit = context.markTaskCompleted(None)
 
@@ -238,6 +257,234 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
     }
   }
 
+  test("queued decoded batches retain their byte charge until dequeue") {
+    withReaderPool {
+      // Two batches fill the budget; the third pauses until a dequeue releases a charge.
+      val f = new Fixture(blocks = 1, batchesPerBlock = 3, batchSize = 10L, budget = 20L,
+        estimatorEnabled = false)
+      try {
+        assert(f.iterator.hasNext)
+        assert(f.decoded.get == 2)
+        assert(f.limiter.getBytesInFlight == 20L)
+        assert(f.limiterAcquireCount.value == 3L)
+        assert(f.limiterAcquireFailCount.value == 1L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        joinWorkers()
+        assert(f.decoded.get == 3)
+        assert(f.limiter.getBytesInFlight == 20L)
+        assert(f.limiterAcquireCount.value == 4L)
+        assert(f.limiterAcquireFailCount.value == 1L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 10L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 0L)
+        assert(!f.iterator.hasNext)
+        assert(f.limiter.getBytesInFlight == 0L)
+      } finally f.complete()
+      f.assertReleased(3)
+    }
+  }
+
+  test("completed futures resume paused blocks before opening more streams") {
+    withReaderPool {
+      val release = new CountDownLatch(1)
+      val firstDecode = new AtomicBoolean(true)
+      val f = new Fixture(blocks = 2, batchesPerBlock = 4, batchSize = 10L, budget = 30L,
+        estimatorEnabled = false, extraReportedResults = 1,
+        decode = () => {
+          if (firstDecode.compareAndSet(true, false)) {
+            await(release)
+          }
+        },
+        onExhausted = () => release.countDown())
+      try {
+        assert(f.iterator.hasNext)
+        joinWorkers()
+        assert(f.decoded.get == 3)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        joinWorkers()
+        assert(f.decoded.get == 4)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        joinWorkers()
+        // Both paused blocks were sitting in completed futures; draining them must
+        // resubmit paused blocks as dequeue releases charges.
+        assert(f.decoded.get == 5)
+        var consumed = 2
+        while (f.iterator.hasNext) {
+          withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+          consumed += 1
+        }
+        assert(consumed == 8)
+      } finally f.complete()
+      f.assertReleased(8)
+    }
+  }
+
+  test("retained queued batch charge blocks next stream codec reservation until dequeue") {
+    withReaderPool {
+      // Block 0's stream is closed, but its retained batch charge still prevents block 1
+      // from reserving the same codec workspace until the batch is dequeued.
+      val f = new Fixture(blocks = 2, batchSize = 1L, budget = 100L, estimatorEnabled = true)
+      try {
+        assert(f.iterator.hasNext)
+        joinWorkers()
+        assert(f.decoded.get == 1)
+        assert(f.streamCloses.get == 1)
+        assert(f.estimates.get == 1)
+        assert(f.limiter.getBytesInFlight == 1L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        joinWorkers()
+        assert(f.decoded.get == 2)
+        assert(f.streamCloses.get == 2)
+        assert(f.estimates.get == 1)
+        assert(f.limiter.getBytesInFlight == 1L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 0L)
+        assert(!f.iterator.hasNext)
+      } finally f.complete()
+      f.assertReleased(2)
+    }
+  }
+
+  test("consecutive oversized batches pause and resume without deadlock") {
+    withReaderPool {
+      val f = new Fixture(blocks = 1, batchesPerBlock = 3, batchSize = 10L, budget = 5L,
+        estimatorEnabled = false)
+      try {
+        assert(f.iterator.hasNext)
+        assert(f.decoded.get == 1)
+        assert(f.limiter.getBytesInFlight == 10L)
+        for (expected <- 2 to 3) {
+          withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+          joinWorkers()
+          assert(f.decoded.get == expected)
+        }
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 0L)
+        assert(!f.iterator.hasNext)
+        assert(f.limiterAcquireCount.value == 5L)
+        assert(f.limiterAcquireFailCount.value == 2L)
+      } finally f.complete()
+      f.assertReleased(3)
+    }
+  }
+
+  test("zero-byte batches do not perturb byte accounting") {
+    withReaderPool {
+      val release = new CountDownLatch(1)
+      val firstDecode = new AtomicBoolean(true)
+      val f = new Fixture(blocks = 2, batchesPerBlock = 2, batchSize = 0L, budget = 10L,
+        estimatorEnabled = false, extraReportedResults = 1,
+        decode = () => {
+          if (firstDecode.compareAndSet(true, false)) {
+            await(release)
+          }
+        },
+        onExhausted = () => release.countDown())
+      try {
+        assert(f.iterator.hasNext)
+        joinWorkers()
+        assert(f.decoded.get == 4)
+        assert(f.limiter.getBytesInFlight == 0L)
+        for (_ <- 0 until 4) {
+          withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+          assert(f.limiter.getBytesInFlight == 0L)
+        }
+        assert(!f.iterator.hasNext)
+        assert(f.limiterAcquireCount.value == 4L)
+        assert(f.limiterAcquireFailCount.value == 0L)
+        assert(f.limiterPendingBlockCount.value == 0L)
+      } finally f.complete()
+      f.assertReleased(4)
+    }
+  }
+
+  test("draining completed paused blocks takes priority over opening another stream") {
+    withReaderPool {
+      // At most two codec workspaces fit. Once a dequeue frees bytes, the completed paused
+      // block must resume before the fetcher opens block 2 for its codec reservation.
+      val release = new CountDownLatch(1)
+      val firstDecode = new AtomicBoolean(true)
+      val f = new Fixture(blocks = 3, batchesPerBlock = 2, batchSize = 10L, budget = 220L,
+        estimatorEnabled = true,
+        decode = () => {
+          if (firstDecode.compareAndSet(true, false)) {
+            await(release)
+          }
+        },
+        onFetcherHasNext = (openedBlocks, available) => {
+          if (openedBlocks == 2 && available) {
+            release.countDown()
+          }
+        })
+      try {
+        assert(f.iterator.hasNext)
+        joinWorkers()
+        assert(f.decoded.get == 2)
+        assert(f.openedBlocks == 2)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        joinWorkers()
+        assert(f.decoded.get == 3)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        joinWorkers()
+        assert(f.decoded.get == 4)
+        assert(f.openedBlocks == 2)
+        assert(f.streamCloses.get == 2)
+        var consumed = 2
+        while (f.iterator.hasNext) {
+          withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+          consumed += 1
+        }
+        assert(consumed == 6)
+      } finally f.complete()
+      f.assertReleased(6)
+    }
+  }
+
+  test("over-budget fetched block waits in pending queue until dequeue frees charge") {
+    withReaderPool {
+      val f = new Fixture(blocks = 2, batchSize = 10L, budget = 15L,
+        estimatorEnabled = false)
+      try {
+        assert(f.iterator.hasNext)
+        assert(f.limiterPendingBlockCount.value == 1L)
+        assert(f.limiterAcquireCount.value == 2L)
+        assert(f.limiterAcquireFailCount.value == 1L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        joinWorkers()
+        assert(f.decoded.get == 2)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 0L)
+        assert(!f.iterator.hasNext)
+        assert(f.limiterAcquireCount.value == 3L)
+        assert(f.limiterAcquireFailCount.value == 1L)
+      } finally f.complete()
+      f.assertReleased(2)
+    }
+  }
+
+  test("exception in a later batch releases only its unpublished charge") {
+    withReaderPool {
+      val decodeCalls = new AtomicInteger
+      val f = new Fixture(blocks = 1, batchesPerBlock = 2, batchSize = 10L, budget = 1024L,
+        estimatorEnabled = false, decode = () => {
+          if (decodeCalls.incrementAndGet() == 2) {
+            throw new IllegalStateException("decode failed")
+          }
+        })
+      try {
+        val thrown = intercept[IllegalStateException](f.iterator.hasNext)
+        assert(thrown.getMessage == "decode failed")
+        assert(f.decoded.get == 1)
+        // The first batch was already published, so its charge stays held until dequeue.
+        assert(f.limiter.getBytesInFlight == 10L)
+        withResource(f.iterator.next()._2.asInstanceOf[ColumnarBatch]) { _ => () }
+        assert(f.limiter.getBytesInFlight == 0L)
+      } finally f.complete()
+      f.assertReleased(1)
+    }
+  }
+
   test("worker fetch failure is unwrapped and registered on the consuming task") {
     withReaderPool {
       val failure = new java.util.concurrent.atomic.AtomicReference[FetchFailedException]
@@ -261,6 +508,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       try {
         assert(f.iterator.hasNext)
         joinWorkers()
+        assert(f.limiter.getBytesInFlight == 1L)
       } finally f.complete()
       assert(!f.iterator.hasNext)
       f.assertReleased(1)
@@ -349,6 +597,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       val f = new Fixture(blocks = 2, closeBatch = () => throw failure)
       assert(f.iterator.hasNext)
       joinWorkers()
+      assert(f.limiter.getBytesInFlight == 2L)
       val thrown = intercept[Exception](f.complete())
       assert(thrown.getMessage.contains("batch close failed"))
       f.assertReleased(2)
@@ -364,7 +613,7 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
       val release = new CountDownLatch(1)
       var completed = false
       var f: Fixture = null
-      f = new Fixture(extraReportedResults = 1, decode = () => {
+      f = new Fixture(batchesPerBlock = 2, extraReportedResults = 1, decode = () => {
         entered.countDown()
         // Native decoding need not stop when Future.cancel interrupts the worker.
         var released = false
@@ -395,6 +644,8 @@ class RapidsShuffleThreadedReaderLifecycleSuite extends AnyFunSuite with TimeLim
         assert(!f.iterator.hasNext)
         assert(f.decoded.get == 1)
         assert(f.context.fetchFailed.isEmpty)
+        assert(f.limiterAcquireCount.value == 1L)
+        assert(f.limiterAcquireFailCount.value == 0L)
         f.assertReleased(1)
       } finally {
         release.countDown()
