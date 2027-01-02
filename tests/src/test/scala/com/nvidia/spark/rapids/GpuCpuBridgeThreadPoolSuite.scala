@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -56,6 +56,21 @@ class GpuCpuBridgeThreadPoolSuite extends AnyFunSuite {
     val future = new ComparableFutureTask(task)
     assert(future.priority === Long.MaxValue)
     assert(future.submitTime === 123L)
+  }
+
+  test("the CPU bridge JVM hook uses the captured executor role") {
+    try {
+      GpuCpuBridgeThreadPool.setClusterExecutor(true)
+      var stopped = false
+      GpuCpuBridgeThreadPool.runShutdownHook { stopped = true }
+      assert(!stopped)
+
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
+      GpuCpuBridgeThreadPool.runShutdownHook { stopped = true }
+      assert(stopped)
+    } finally {
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
+    }
   }
 
   test("CPU bridge keeps a below-threshold batch sequential") {

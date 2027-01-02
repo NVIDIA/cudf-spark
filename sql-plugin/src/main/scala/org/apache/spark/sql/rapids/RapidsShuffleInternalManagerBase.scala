@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -2120,8 +2120,8 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
 
   private lazy val localBlockManagerId = blockManager.blockManagerId
 
-  // Used to prevent stopping multiple times RAPIDS Shuffle Manager internals.
-  // see the `stop` method
+  // Prevents stopping the RAPIDS Shuffle Manager internals more than once and records the
+  // cluster-executor exit skip. See the `stop` method.
   private var stopped: Boolean = false
 
   // Code that expects the shuffle catalog to be initialized gets it this way,
@@ -2498,6 +2498,17 @@ class RapidsShuffleInternalManagerBase(conf: SparkConf, val isDriver: Boolean)
   def shuffleBlockResolver: ShuffleBlockResolver = resolver
 
   override def stop(): Unit = synchronized {
+    // Use the driver role captured when SparkEnv constructed this manager, not the mutable
+    // global environment: a nested context can replace or clear it before this executor exits.
+    // Non-driver executors exit immediately and can still have tasks using the shuffle pools.
+    if (!isDriver) {
+      if (!stopped) {
+        stopped = true
+        logWarning("Skipping RAPIDS shuffle manager teardown on cluster executor exit")
+      }
+      return
+    }
+
     Utils.tryWithSafeFinally {
       wrapped.stop()
     } {

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2021-2026, NVIDIA CORPORATION.
+ * Copyright (c) 2021-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -172,6 +172,8 @@ class RapidsShuffleHeartbeatEndpoint(pluginContext: PluginContext, conf: RapidsC
   private[this] val heartbeatIntervalMillis =
     conf.shuffleTransportEarlyStartHeartbeatInterval
 
+  @volatile private var closed = false
+
   private[this] val executorService: ScheduledExecutorService =
     Executors.newSingleThreadScheduledExecutor(
       GpuDeviceManager.wrapThreadFactory(new ThreadFactoryBuilder()
@@ -193,10 +195,18 @@ class RapidsShuffleHeartbeatEndpoint(pluginContext: PluginContext, conf: RapidsC
 
     @scala.annotation.nowarn("cat=deprecation&origin=org.apache.spark.SparkEnv.shuffleManager")
     override def run(): Unit = {
+      if (closed) {
+        return
+      }
       try {
         // Try to get shuffle manager if we don't have it yet
         if (shuffleManagerOpt.isEmpty) {
-          val shuffleManager = SparkEnv.get.shuffleManager
+          val env = SparkEnv.get
+          if (env == null) {
+            logDebug("SparkEnv not available yet, will retry on next heartbeat")
+            return
+          }
+          val shuffleManager = env.shuffleManager
           if (shuffleManager == null) {
             logDebug("Shuffle manager not available yet, will retry on next heartbeat")
             return
@@ -214,33 +224,48 @@ class RapidsShuffleHeartbeatEndpoint(pluginContext: PluginContext, conf: RapidsC
           }
         }
 
+        if (closed) {
+          return
+        }
         shuffleManagerOpt.foreach { rapidsShuffleManager =>
-          val serverId = rapidsShuffleManager.getServerId
-          if (!registered) {
-            // Try to register
-            logInfo(s"Registering executor $serverId with driver")
-            ctx.ask(RapidsExecutorStartupMsg(serverId)) match {
-              case RapidsExecutorUpdateMsg(peers) =>
-                updatePeers(rapidsShuffleManager, peers)
-                registered = true
-              case other =>
-                logWarning(s"Unexpected response from driver: $other, " +
-                  "will retry on next heartbeat")
-            }
-          } else {
-            // Already registered, send heartbeat
-            logTrace("Performing executor heartbeat to driver")
-            ctx.ask(RapidsExecutorHeartbeatMsg(serverId)) match {
-              case RapidsExecutorUpdateMsg(peers) =>
-                updatePeers(rapidsShuffleManager, peers)
-              case other =>
-                logWarning(s"Unexpected response from driver: $other")
+          if (!closed) {
+            val serverId = rapidsShuffleManager.getServerId
+            if (!registered) {
+              // Try to register
+              logInfo(s"Registering executor $serverId with driver")
+              val response = ctx.ask(RapidsExecutorStartupMsg(serverId))
+              if (!closed) {
+                response match {
+                  case RapidsExecutorUpdateMsg(peers) =>
+                    updatePeers(rapidsShuffleManager, peers)
+                    registered = true
+                  case other =>
+                    logWarning(s"Unexpected response from driver: $other, " +
+                      "will retry on next heartbeat")
+                }
+              }
+            } else {
+              // Already registered, send heartbeat
+              logTrace("Performing executor heartbeat to driver")
+              val response = ctx.ask(RapidsExecutorHeartbeatMsg(serverId))
+              if (!closed) {
+                response match {
+                  case RapidsExecutorUpdateMsg(peers) =>
+                    updatePeers(rapidsShuffleManager, peers)
+                  case other =>
+                    logWarning(s"Unexpected response from driver: $other")
+                }
+              }
             }
           }
         }
       } catch {
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
         case t: Throwable =>
-          logError("Error during shuffle heartbeat", t)
+          if (!closed) {
+            logError("Error during shuffle heartbeat", t)
+          }
       }
     }
   }
@@ -253,22 +278,25 @@ class RapidsShuffleHeartbeatEndpoint(pluginContext: PluginContext, conf: RapidsC
     }
   }
 
-  def registerShuffleHeartbeat(): Unit = {
-    // Detect driver mode (local mode) using executor ID instead of shuffle manager
-    val executorId = SparkEnv.get.executorId
-    if (executorId == "driver") {
-      logDebug("Local mode detected. Skipping shuffle heartbeat registration.")
-    } else {
-      // Start the heartbeat loop - it will handle registration on first successful tick
-      executorService.scheduleWithFixedDelay(
-        new HeartbeatTask(pluginContext),
-        0,
-        heartbeatIntervalMillis,
-        TimeUnit.MILLISECONDS)
+  def registerShuffleHeartbeat(): Unit = synchronized {
+    if (!closed) {
+      // Detect driver mode (local mode) using executor ID instead of shuffle manager
+      val executorId = SparkEnv.get.executorId
+      if (executorId == "driver") {
+        logDebug("Local mode detected. Skipping shuffle heartbeat registration.")
+      } else {
+        // Start the heartbeat loop - it will handle registration on first successful tick
+        executorService.scheduleWithFixedDelay(
+          new HeartbeatTask(pluginContext),
+          0,
+          heartbeatIntervalMillis,
+          TimeUnit.MILLISECONDS)
+      }
     }
   }
 
-  override def close(): Unit = {
-    executorService.shutdown()
+  override def close(): Unit = synchronized {
+    closed = true
+    executorService.shutdownNow()
   }
 }

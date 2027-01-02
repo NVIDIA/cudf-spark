@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -108,6 +108,7 @@ object GpuCpuBridgeThreadPool extends Logging {
   @volatile private var threadPool: Option[ThreadPoolExecutor] = None
   @volatile private var hasShutdown: Boolean = false
   @volatile private var shutdownHookRegistered: Boolean = false
+  @volatile private var clusterExecutor: Boolean = false
   private val lock = new Object()
   
   /**
@@ -203,10 +204,11 @@ object GpuCpuBridgeThreadPool extends Logging {
               
               threadPool = Some(newPool)
               
-              // Register JVM shutdown hook only once
+              // Register the JVM shutdown hook once; it uses the executor role captured at
+              // plugin initialization.
               if (!shutdownHookRegistered) {
                 Runtime.getRuntime.addShutdownHook(new Thread("gpu-cpu-bridge-shutdown") {
-                  override def run(): Unit = shutdown()
+                  override def run(): Unit = runShutdownHook { shutdown() }
                 })
                 shutdownHookRegistered = true
               }
@@ -273,6 +275,22 @@ object GpuCpuBridgeThreadPool extends Logging {
     }
   }
   
+  /** Sets the executor role captured by `RapidsExecutorPlugin.init`. */
+  private[rapids] def setClusterExecutor(value: Boolean): Unit = {
+    clusterExecutor = value
+  }
+
+  /**
+   * Runs `stopPool` unless this JVM is a cluster executor, where tasks can still use the shared
+   * pool while the process exits. The role is captured at initialization, not re-read from the
+   * mutable global environment.
+   */
+  private[rapids] def runShutdownHook(stopPool: => Unit): Unit = {
+    if (!clusterExecutor) {
+      stopPool
+    }
+  }
+
   /**
    * Shutdown the thread pool gracefully.
    * After calling this method, any attempts to get the thread pool will throw an exception.

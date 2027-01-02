@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * Copyright (c) 2019-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -81,6 +81,20 @@ object TrampolineUtil {
     sparkConf.get(EXECUTOR_ID).map(_ == SparkContext.DRIVER_IDENTIFIER)
       .getOrElse(isDriver(SparkEnv.get))
   }
+
+  /**
+   * True when `executorId` is a non-empty, non-driver executor ID. A null or empty ID keeps
+   * local-mode teardown behavior.
+   */
+  def isClusterExecutorId(executorId: String): Boolean =
+    executorId != null && executorId.nonEmpty && executorId != SparkContext.DRIVER_IDENTIFIER
+
+  /**
+   * True only for a cluster executor with a non-empty, non-driver executor ID. A null
+   * environment, the driver, or a null or empty ID keeps local-mode teardown behavior.
+   */
+  def isClusterExecutor(env: SparkEnv): Boolean =
+    env != null && isClusterExecutorId(env.executorId)
 
   /**
    * Return true if the provided predicate function returns true for any

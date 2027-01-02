@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -55,15 +55,19 @@ class UcxCatalogReclaimer(
     if (!isClosed()) {
       ask(RapidsShuffleReclaimPollMsg(executorId)) match {
         case RapidsShuffleReclaimResponseMsg(requests, broadcastIds) =>
-          if (requests.nonEmpty) {
-            logDebug(s"Received ${requests.length} shuffles to reclaim: " +
-              s"${requests.map(_.shuffleId).mkString(", ")}")
-          }
-          reclaimRequests(requests, isClosed)
-          if (broadcastIds.nonEmpty) {
-            logDebug(s"Received ${broadcastIds.length} cleaned broadcasts to release: " +
-              s"${broadcastIds.mkString(", ")}")
-            releaseBroadcasts(broadcastIds, isClosed)
+          if (isClosed()) {
+            logDebug("Ignoring late shuffle reclaim reply after endpoint closed")
+          } else {
+            if (requests.nonEmpty) {
+              logDebug(s"Received ${requests.length} shuffles to reclaim: " +
+                s"${requests.map(_.shuffleId).mkString(", ")}")
+            }
+            reclaimRequests(requests, isClosed)
+            if (broadcastIds.nonEmpty && !isClosed()) {
+              logDebug(s"Received ${broadcastIds.length} cleaned broadcasts to release: " +
+                s"${broadcastIds.mkString(", ")}")
+              releaseBroadcasts(broadcastIds, isClosed)
+            }
           }
 
         case other =>

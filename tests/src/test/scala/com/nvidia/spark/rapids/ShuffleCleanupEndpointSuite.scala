@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,14 +16,15 @@
 
 package com.nvidia.spark.rapids
 
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ScheduledThreadPoolExecutor,
-  TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ScheduledExecutorService,
+  ScheduledThreadPoolExecutor, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.JavaConverters._
 
+import com.nvidia.spark.rapids.TestUtils.{mockSparkEnv, withSparkEnv}
 import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.{doAnswer, times, verify, when}
+import org.mockito.Mockito.{doAnswer, never, times, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
@@ -203,6 +204,88 @@ class ShuffleCleanupEndpointSuite extends AnyFunSuite {
     withEndpoint(ctx, None, newScheduler()) { endpoint =>
       // the hook stays registered in this JVM, and finds the endpoint closed at exit
       assert(endpoint.isShutdownHookAdded)
+    }
+  }
+
+  test("the shuffle cleanup hook uses the endpoint's executor role") {
+    Seq("1" -> false, "driver" -> true, "" -> true).foreach { case (id, expected) =>
+      val ctx = mock[PluginContext]
+      when(ctx.executorID()).thenReturn(id)
+      val endpoint = new ShuffleCleanupEndpoint(ctx,
+        executorService = mock[ScheduledExecutorService])
+      Seq(mockSparkEnv("driver"), null, mockSparkEnv("1")).foreach { env =>
+        var cleaned = false
+        withSparkEnv(env) {
+          endpoint.runShutdownHook { cleaned = true }
+        }
+        assert(cleaned == expected)
+      }
+    }
+  }
+
+  test("the shuffle cleanup hook skips closed endpoints and swallows cleanup failures") {
+    val ctx = mock[PluginContext]
+    when(ctx.executorID()).thenReturn("driver")
+    val endpoint = new ShuffleCleanupEndpoint(ctx,
+      executorService = mock[ScheduledExecutorService])
+    endpoint.runShutdownHook {
+      throw new IllegalStateException("injected cleanup failure")
+    }
+
+    var cleaned = false
+    endpoint.runShutdownHook { cleaned = true }
+    assert(cleaned)
+
+    endpoint.close()
+    var cleanedAfterClose = false
+    endpoint.runShutdownHook { cleanedAfterClose = true }
+    assert(!cleanedAfterClose)
+  }
+
+  test("closeWithoutCleanup closes and cancels polling without final cleanup") {
+    val ctx = mock[PluginContext]
+    when(ctx.executorID()).thenReturn("driver")
+    val scheduler = mock[ScheduledExecutorService]
+    val endpoint = new ShuffleCleanupEndpoint(ctx, executorService = scheduler)
+    endpoint.closeWithoutCleanup()
+    verify(scheduler, times(1)).shutdownNow()
+    verify(scheduler, never()).shutdown()
+    var cleaned = false
+    endpoint.runShutdownHook { cleaned = true }
+    assert(!cleaned)
+  }
+
+  test("a closed MULTITHREADED endpoint ignores a late cleanup reply") {
+    val asked = new CountDownLatch(1)
+    val reply = new CountDownLatch(1)
+    val sent = new ConcurrentLinkedQueue[AnyRef]()
+    val ctx = mock[PluginContext]
+    when(ctx.executorID()).thenReturn("1")
+    doAnswer(_ => {
+      asked.countDown()
+      awaitIgnoringInterrupts(reply)
+      RapidsShuffleCleanupResponseMsg(Array[Int](1))
+    }).when(ctx).ask(any[AnyRef]())
+    doAnswer(invocation => {
+      sent.add(invocation.getArgument[AnyRef](0))
+      null
+    }).when(ctx).send(any[AnyRef]())
+    val scheduler = newScheduler()
+    val endpoint = new ShuffleCleanupEndpoint(ctx, pollIntervalMs = 10,
+      executorService = scheduler)
+    try {
+      endpoint.start()
+      assert(asked.await(awaitSeconds, TimeUnit.SECONDS), "the poll never asked the driver")
+      endpoint.closeWithoutCleanup()
+      reply.countDown()
+      assert(scheduler.awaitTermination(awaitSeconds, TimeUnit.SECONDS),
+        "the poll thread never ended")
+      assert(sent.isEmpty)
+      verify(ctx, times(1)).ask(any[AnyRef]())
+    } finally {
+      reply.countDown()
+      endpoint.close()
+      scheduler.shutdownNow()
     }
   }
 

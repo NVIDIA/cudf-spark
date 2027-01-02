@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import com.nvidia.spark.rapids.jni.RmmSpark
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.rapids.{GpuBroadcastReleaser, GpuShuffleEnv}
+import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 /**
  * Executor-side endpoint for shuffle cleanup coordination.
@@ -49,9 +50,13 @@ class ShuffleCleanupEndpoint(
   extends Logging with AutoCloseable {
 
   private val executorId: String = pluginContext.executorID()
+  private val isClusterExecutor: Boolean = TrampolineUtil.isClusterExecutorId(executorId)
 
   private val pollTask = new Runnable {
     override def run(): Unit = {
+      if (closed) {
+        return
+      }
       try {
         ucxReclaimer match {
           case Some(reclaimer) => reclaimer.poll(executorId, pluginContext.ask, () => closed)
@@ -91,24 +96,30 @@ class ShuffleCleanupEndpoint(
       pollIntervalMs,
       TimeUnit.MILLISECONDS)
     
-    // Add shutdown hook to ensure finalCleanup is called on JVM termination. A UCX endpoint has
-    // no final cleanup, so it adds no hook.
+    // Add the JVM shutdown hook to run final cleanup; a UCX endpoint has no final cleanup.
     synchronized {
-    if (!shutdownHookAdded && ucxReclaimer.isEmpty) {
-      shutdownHookAdded = true
-      Runtime.getRuntime.addShutdownHook(new Thread("rapids-shuffle-cleanup-shutdown") {
-        override def run(): Unit = {
-          if (!closed) {
-            logInfo("Shutdown hook triggered, performing final cleanup")
-            try {
-              finalCleanup()
-            } catch {
-              case e: Exception =>
-                logWarning("Error during shutdown hook cleanup", e)
-            }
-          }
-        }
-      })
+      if (!shutdownHookAdded && ucxReclaimer.isEmpty) {
+        shutdownHookAdded = true
+        Runtime.getRuntime.addShutdownHook(new Thread("rapids-shuffle-cleanup-shutdown") {
+          override def run(): Unit = runShutdownHook { finalCleanup() }
+        })
+      }
+    }
+  }
+
+  /**
+   * Runs `cleanup` unless the endpoint is closed or its owning executor is a cluster executor,
+   * where tasks may still be using the shuffle catalog. The role comes from the endpoint's
+   * plugin context, not the mutable global environment.
+   */
+  private[rapids] def runShutdownHook(cleanup: => Unit): Unit = {
+    if (!closed && !isClusterExecutor) {
+      logInfo("Shutdown hook triggered, performing final cleanup")
+      try {
+        cleanup
+      } catch {
+        case e: Exception =>
+          logWarning("Error during shutdown hook cleanup", e)
       }
     }
   }
@@ -117,8 +128,15 @@ class ShuffleCleanupEndpoint(
    * Poll driver for shuffles to clean up and process them.
    */
   private def pollAndCleanup(): Unit = {
+    if (closed) {
+      return
+    }
     // Ask driver for shuffles that need cleanup
     val response = pluginContext.ask(RapidsShuffleCleanupPollMsg(executorId))
+    if (closed) {
+      logDebug("Ignoring late shuffle cleanup reply after endpoint closed")
+      return
+    }
 
     response match {
       case RapidsShuffleCleanupResponseMsg(shuffleIds) if shuffleIds.nonEmpty =>
@@ -139,6 +157,9 @@ class ShuffleCleanupEndpoint(
    * Process cleanup for the given shuffle IDs and report statistics.
    */
   private def processCleanup(shuffleIds: Array[Int]): Unit = {
+    if (closed) {
+      return
+    }
     val catalog = GpuShuffleEnv.getMultithreadedCatalog
     if (catalog.isEmpty) {
       logDebug("MultithreadedShuffleBufferCatalog not available, skipping cleanup")
@@ -151,7 +172,9 @@ class ShuffleCleanupEndpoint(
     val mtCatalog = catalog.get
     val statsBuffer = new ArrayBuffer[ShuffleCleanupStats]()
 
-    shuffleIds.foreach { shuffleId =>
+    var index = 0
+    while (index < shuffleIds.length && !closed) {
+      val shuffleId = shuffleIds(index)
       try {
         val stats = mtCatalog.unregisterShuffle(shuffleId)
         stats match {
@@ -171,9 +194,10 @@ class ShuffleCleanupEndpoint(
           // Report zero stats on error
           statsBuffer += ShuffleCleanupStats(shuffleId, 0, 0)
       }
+      index += 1
     }
 
-    if (statsBuffer.nonEmpty) {
+    if (!closed && statsBuffer.nonEmpty) {
       reportStats(statsBuffer.toArray)
     }
   }
@@ -194,12 +218,33 @@ class ShuffleCleanupEndpoint(
     }
   }
 
-  override def close(): Unit = {
-    if (closed) {
+  override def close(): Unit = close(performFinalCleanup = true)
+
+  /**
+   * Marks the endpoint closed and cancels its polling without sweeping the catalog. Used on a
+   * cluster executor exit, where tasks can still hold shuffle data; the process exits after
+   * shutdown.
+   */
+  private[rapids] def closeWithoutCleanup(): Unit = close(performFinalCleanup = false)
+
+  private def close(performFinalCleanup: Boolean): Unit = {
+    val alreadyClosed = synchronized {
+      if (closed) {
+        true
+      } else {
+        closed = true
+        false
+      }
+    }
+    if (alreadyClosed) {
       return
     }
-    closed = true
     logInfo(s"Shutting down ShuffleCleanupEndpoint on executor $executorId")
+
+    if (!performFinalCleanup) {
+      executorService.shutdownNow()
+      return
+    }
 
     // Stop the scheduled polling first
     executorService.shutdown()
@@ -264,8 +309,8 @@ class ShuffleCleanupEndpoint(
   }
 
   /**
-   * Perform final cleanup of all shuffles in the catalog.
-   * Called during executor shutdown to ensure no data is left behind.
+   * Cleans all remaining shuffles when the endpoint closes or a non-cluster shutdown hook runs,
+   * so no catalog data is left behind.
    */
   private def finalCleanup(): Unit = {
     val catalog = GpuShuffleEnv.getMultithreadedCatalog
