@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2026, NVIDIA CORPORATION.
+ * Copyright (c) 2026-2027, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -111,6 +111,23 @@ class UcxCatalogReclaimerSuite extends AnyFunSuite {
     }, () => true)
     assert(asked.isEmpty, asked)
     assert(sent.isEmpty, sent)
+  }
+
+  test("a closed reclaimer's poll ignores a late reply") {
+    val record = new ArrayBuffer[String]()
+    var closed = false
+    val reclaimer = new UcxCatalogReclaimer(
+      (id, w, _) => {
+        record += s"reclaim $id"
+        removed(id, w)
+      },
+      result => record += s"send ${result.shuffleId}",
+      (ids, _) => record += s"release ${ids.mkString(",")}")
+    reclaimer.poll("1", _ => {
+      closed = true
+      RapidsShuffleReclaimResponseMsg(requests(1), Array(7L))
+    }, () => closed)
+    assert(record.isEmpty, record)
   }
 
   test("a poll given an empty reply or an unexpected one reclaims nothing and sends nothing") {

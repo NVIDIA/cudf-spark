@@ -54,6 +54,9 @@ class ShuffleCleanupEndpoint(
 
   private val pollTask = new Runnable {
     override def run(): Unit = {
+      if (closed) {
+        return
+      }
       try {
         ucxReclaimer match {
           case Some(reclaimer) => reclaimer.poll(executorId, pluginContext.ask, () => closed)
@@ -125,8 +128,15 @@ class ShuffleCleanupEndpoint(
    * Poll driver for shuffles to clean up and process them.
    */
   private def pollAndCleanup(): Unit = {
+    if (closed) {
+      return
+    }
     // Ask driver for shuffles that need cleanup
     val response = pluginContext.ask(RapidsShuffleCleanupPollMsg(executorId))
+    if (closed) {
+      logDebug("Ignoring late shuffle cleanup reply after endpoint closed")
+      return
+    }
 
     response match {
       case RapidsShuffleCleanupResponseMsg(shuffleIds) if shuffleIds.nonEmpty =>
@@ -147,6 +157,9 @@ class ShuffleCleanupEndpoint(
    * Process cleanup for the given shuffle IDs and report statistics.
    */
   private def processCleanup(shuffleIds: Array[Int]): Unit = {
+    if (closed) {
+      return
+    }
     val catalog = GpuShuffleEnv.getMultithreadedCatalog
     if (catalog.isEmpty) {
       logDebug("MultithreadedShuffleBufferCatalog not available, skipping cleanup")
@@ -159,7 +172,9 @@ class ShuffleCleanupEndpoint(
     val mtCatalog = catalog.get
     val statsBuffer = new ArrayBuffer[ShuffleCleanupStats]()
 
-    shuffleIds.foreach { shuffleId =>
+    var index = 0
+    while (index < shuffleIds.length && !closed) {
+      val shuffleId = shuffleIds(index)
       try {
         val stats = mtCatalog.unregisterShuffle(shuffleId)
         stats match {
@@ -179,9 +194,10 @@ class ShuffleCleanupEndpoint(
           // Report zero stats on error
           statsBuffer += ShuffleCleanupStats(shuffleId, 0, 0)
       }
+      index += 1
     }
 
-    if (statsBuffer.nonEmpty) {
+    if (!closed && statsBuffer.nonEmpty) {
       reportStats(statsBuffer.toArray)
     }
   }
@@ -202,12 +218,33 @@ class ShuffleCleanupEndpoint(
     }
   }
 
-  override def close(): Unit = {
-    if (closed) {
+  override def close(): Unit = close(performFinalCleanup = true)
+
+  /**
+   * Marks the endpoint closed and cancels its polling without sweeping the catalog. Used on a
+   * cluster executor exit, where tasks can still hold shuffle data; the process exits after
+   * shutdown.
+   */
+  private[rapids] def closeWithoutCleanup(): Unit = close(performFinalCleanup = false)
+
+  private def close(performFinalCleanup: Boolean): Unit = {
+    val alreadyClosed = synchronized {
+      if (closed) {
+        true
+      } else {
+        closed = true
+        false
+      }
+    }
+    if (alreadyClosed) {
       return
     }
-    closed = true
     logInfo(s"Shutting down ShuffleCleanupEndpoint on executor $executorId")
+
+    if (!performFinalCleanup) {
+      executorService.shutdownNow()
+      return
+    }
 
     // Stop the scheduled polling first
     executorService.shutdown()

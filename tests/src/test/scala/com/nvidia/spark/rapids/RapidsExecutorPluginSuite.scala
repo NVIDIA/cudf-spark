@@ -21,12 +21,12 @@ import java.util.Collections
 import scala.collection.mutable.ArrayBuffer
 
 import com.nvidia.spark.rapids.TestUtils.{mockSparkEnv, withSparkEnv}
-import org.mockito.Mockito.verifyNoInteractions
+import org.mockito.Mockito.{times, verify, verifyNoInteractions}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.SparkEnv
-import org.apache.spark.api.plugin.PluginContext
+import org.apache.spark.api.plugin.{ExecutorPlugin, PluginContext}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 
 class RapidsExecutorPluginSuite extends AnyFunSuite {
@@ -48,6 +48,18 @@ class RapidsExecutorPluginSuite extends AnyFunSuite {
 
     override private[rapids] def shutdownAsyncProfiler(): Unit = {
       calls += "async profiler"
+    }
+  }
+
+  private class RecordingExtensionPlugin extends ExecutorPlugin {
+    var shutdowns = 0
+
+    override def init(
+        pluginContext: PluginContext,
+        extraConf: java.util.Map[String, String]): Unit = ()
+
+    override def shutdown(): Unit = {
+      shutdowns += 1
     }
   }
 
@@ -74,6 +86,34 @@ class RapidsExecutorPluginSuite extends AnyFunSuite {
           }
           assert(plugin.calls.toSeq == expected)
       }
+    } finally {
+      GpuCpuBridgeThreadPool.setClusterExecutor(false)
+    }
+  }
+
+  test("cluster executor shutdown closes shuffle endpoints and notifies extra plugins") {
+    try {
+      val extension = new RecordingExtensionPlugin
+      val cleanupEndpoint = mock[ShuffleCleanupEndpoint]
+      val ucxEndpoint = mock[ShuffleCleanupEndpoint]
+      val heartbeatEndpoint = mock[RapidsShuffleHeartbeatEndpoint]
+      val plugin = new RecordingExecutorPlugin {
+        override private[rapids] lazy val extraExecutorPlugins: Seq[ExecutorPlugin] =
+          Seq(extension)
+      }
+      plugin.shuffleCleanupEndpoint = cleanupEndpoint
+      plugin.ucxReclaimEndpoint = ucxEndpoint
+      plugin.rapidsShuffleHeartbeatEndpoint = heartbeatEndpoint
+      withSparkEnv(mockSparkEnv("1")) {
+        plugin.init(mock[PluginContext], Collections.emptyMap[String, String]())
+        SparkEnv.set(null)
+        plugin.shutdown()
+      }
+      verify(cleanupEndpoint, times(1)).closeWithoutCleanup()
+      verify(ucxEndpoint, times(1)).closeWithoutCleanup()
+      verify(heartbeatEndpoint, times(1)).close()
+      assert(extension.shutdowns == 1)
+      assert(plugin.calls.toSeq == Seq("profiler"))
     } finally {
       GpuCpuBridgeThreadPool.setClusterExecutor(false)
     }

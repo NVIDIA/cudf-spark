@@ -24,7 +24,7 @@ import scala.collection.JavaConverters._
 
 import com.nvidia.spark.rapids.TestUtils.{mockSparkEnv, withSparkEnv}
 import org.mockito.ArgumentMatchers.any
-import org.mockito.Mockito.{doAnswer, times, verify, when}
+import org.mockito.Mockito.{doAnswer, never, times, verify, when}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatestplus.mockito.MockitoSugar.mock
 
@@ -240,6 +240,53 @@ class ShuffleCleanupEndpointSuite extends AnyFunSuite {
     var cleanedAfterClose = false
     endpoint.runShutdownHook { cleanedAfterClose = true }
     assert(!cleanedAfterClose)
+  }
+
+  test("closeWithoutCleanup closes and cancels polling without final cleanup") {
+    val ctx = mock[PluginContext]
+    when(ctx.executorID()).thenReturn("driver")
+    val scheduler = mock[ScheduledExecutorService]
+    val endpoint = new ShuffleCleanupEndpoint(ctx, executorService = scheduler)
+    endpoint.closeWithoutCleanup()
+    verify(scheduler, times(1)).shutdownNow()
+    verify(scheduler, never()).shutdown()
+    var cleaned = false
+    endpoint.runShutdownHook { cleaned = true }
+    assert(!cleaned)
+  }
+
+  test("a closed MULTITHREADED endpoint ignores a late cleanup reply") {
+    val asked = new CountDownLatch(1)
+    val reply = new CountDownLatch(1)
+    val sent = new ConcurrentLinkedQueue[AnyRef]()
+    val ctx = mock[PluginContext]
+    when(ctx.executorID()).thenReturn("1")
+    doAnswer(_ => {
+      asked.countDown()
+      awaitIgnoringInterrupts(reply)
+      RapidsShuffleCleanupResponseMsg(Array[Int](1))
+    }).when(ctx).ask(any[AnyRef]())
+    doAnswer(invocation => {
+      sent.add(invocation.getArgument[AnyRef](0))
+      null
+    }).when(ctx).send(any[AnyRef]())
+    val scheduler = newScheduler()
+    val endpoint = new ShuffleCleanupEndpoint(ctx, pollIntervalMs = 10,
+      executorService = scheduler)
+    try {
+      endpoint.start()
+      assert(asked.await(awaitSeconds, TimeUnit.SECONDS), "the poll never asked the driver")
+      endpoint.closeWithoutCleanup()
+      reply.countDown()
+      assert(scheduler.awaitTermination(awaitSeconds, TimeUnit.SECONDS),
+        "the poll thread never ended")
+      assert(sent.isEmpty)
+      verify(ctx, times(1)).ask(any[AnyRef]())
+    } finally {
+      reply.countDown()
+      endpoint.close()
+      scheduler.shutdownNow()
+    }
   }
 
   test("a closed UCX endpoint starts no further reclaim") {

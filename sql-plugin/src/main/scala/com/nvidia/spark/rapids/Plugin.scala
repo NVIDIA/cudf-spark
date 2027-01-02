@@ -686,7 +686,13 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
   var rapidsShuffleHeartbeatEndpoint: RapidsShuffleHeartbeatEndpoint = null
   var shuffleCleanupEndpoint: ShuffleCleanupEndpoint = null
   var ucxReclaimEndpoint: ShuffleCleanupEndpoint = null
-  private lazy val extraExecutorPlugins =
+  /**
+   * Extra executor plugins loaded from `spark-rapids-extra-plugins`. RAPIDS calls their `init`
+   * and `shutdown` callbacks because Spark only calls the outer plugin. On cluster executor exit
+   * tasks may still be running, so an extra plugin's shutdown callback must defer destructive
+   * cleanup of resources shared with tasks and only flush notifications or stop its own workers.
+   */
+  private[rapids] lazy val extraExecutorPlugins: Seq[ExecutorPlugin] =
     RapidsPluginUtils.extraPlugins.map(_.executorPlugin()).filterNot(_ == null)
 
   private val activeTaskInfo = new ConcurrentHashMap[Thread, ActiveTaskMetrics]()
@@ -886,15 +892,18 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
   /**
    * On a cluster executor, skip destructive teardown of RAPIDS native memory, spill, shuffle,
    * and pools: Spark's `Executor.stop()` does not wait for running tasks, and the executor
-   * process exits right after shutdown. Profilers and extra executor plugins still shut down so
-   * they can flush or release their own resources. Local mode and a driver environment keep the
-   * full teardown.
+   * process exits right after shutdown. Stop cleanup pollers and heartbeats without sweeping the
+   * catalog, and still shut down profilers and extra executor plugins so they can flush or send
+   * final notifications. Local mode and a driver environment keep the full teardown.
    */
   override def shutdown(): Unit = {
     if (shouldSkipShutdownTeardown) {
       logWarning("Skipping destructive RAPIDS teardown on cluster executor exit; " +
         "Spark tasks can still be running")
       RapidsPluginUtils.safeShutdown(Seq(
+        () => Option(rapidsShuffleHeartbeatEndpoint).foreach(_.close()),
+        () => Option(ucxReclaimEndpoint).foreach(_.closeWithoutCleanup()),
+        () => Option(shuffleCleanupEndpoint).foreach(_.closeWithoutCleanup()),
         () => shutdownProfiler(),
         () => shutdownAsyncProfilerIfEnabled()) ++
         extraExecutorPlugins.map(plugin => () => plugin.shutdown()))
